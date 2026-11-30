@@ -37,7 +37,7 @@ const startShape = {
   configId: z
     .string()
     .optional()
-    .describe("指定配置 id，须存在且启用；省略时按已启用配置路由（AGY 配置在 Gemini 额度耗尽时按其 Claude 备用模型派发，两个额度组都耗尽时跳过该配置，无可选配置时返回 AGY_QUOTA_REACHED）"),
+    .describe("指定配置 id，须存在且启用。故障后为同一任务回退默认配置时，传完整 worker_context 的 settings.defaultConfigId、原 taskRole 和新 requestId。省略 configId 时按已启用配置路由（AGY 配置在 Gemini 额度耗尽时按其 Claude 备用模型派发，两个额度组都耗尽时跳过该配置，无可选配置时返回 AGY_QUOTA_REACHED）"),
   type: z.enum(["pi", "codex", "agy"]).optional(),
   taskRole: z
     .enum(taskRoleValues)

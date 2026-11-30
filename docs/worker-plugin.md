@@ -103,6 +103,8 @@ Worker 或后续 Worker。用户明确要求只委派部分工作时，按指定
 `configId`/`type` 优先，但必须已启用且类型一致。满载
 仍按原有 FIFO 排队；省略 `taskRole` 的新建任务发送原提示词，`worker_resume` 保持原配置且不重复注入角色提示；
 同一 `requestId` 的幂等重放保持原结果。
+同一任务因故障回退到默认配置时，用完整 `worker_context` 的 `settings.defaultConfigId` 作为新 `worker_start` 的
+`configId`，传原 `taskRole` 和新 `requestId`，新 Worker 仍会收到原角色的职责与回报指引。
 `ui_design` 只负责界面布局、视觉样式和交互设计；技术方案、架构设计、任务拆分和实施计划由主会话完成。
 `plan_research` 负责现状调研、可选方案对比并提供事实依据与建议，最终方案由主会话确定。
 `plan_review` 只审核主会话已有产物，方案决策与修订仍由主会话负责。方案审核只用于计划阶段形成的整体

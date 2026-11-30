@@ -900,6 +900,62 @@ test("MCP worker_start accepts an agy config and runs it end to end", async (t) 
   assert.equal(done.run.effort, "low");
 });
 
+test("MCP worker_start can fall back to the configured default and keep the original task role", async (t) => {
+  const { service, data } = createService(t, temporaryRoot("worker-mcp-default-fallback-"));
+  service.updateSettings({
+    configs: [
+      ...service.settings().configs,
+      {
+        id: "agy-development",
+        name: "AGY development",
+        type: "agy",
+        enabled: true,
+        roles: ["development"],
+        concurrency: 1,
+        hardTimeoutSeconds: 60,
+        model: "gemini-3.8-flash-low",
+        effort: "low",
+      },
+    ],
+    defaultConfigId: "pi-default",
+  });
+  const host = await mcpServer(service, "owner-token");
+  t.after(host.close);
+  const client = new Client({ name: "worker-test", version: "1.0.0" });
+  t.after(() => client.close());
+  await client.connect(new StreamableHTTPClientTransport(host.url, {
+    requestInit: { headers: { authorization: "Bearer owner-token" } },
+  }));
+
+  const { settings } = text(
+    await client.callTool({ name: "worker_context", arguments: {} }),
+  ) as { settings: { defaultConfigId: string } };
+  const { type: _omittedType, ...input } = startInput({
+    taskRole: "development",
+    requestId: "mcp-role-routed-start",
+  });
+  const routed = text(await client.callTool({ name: "worker_start", arguments: input })) as {
+    worker: WorkerRecord;
+  };
+  assert.equal(routed.worker.configId, "agy-development");
+  assert.equal((await service.wait(routed.worker.id, 10)).run.status, "completed");
+
+  const fallback = text(await client.callTool({
+    name: "worker_start",
+    arguments: { ...input, configId: settings.defaultConfigId, requestId: "mcp-role-default-fallback" },
+  })) as { worker: WorkerRecord };
+  const { worker, run } = await service.wait(fallback.worker.id, 10);
+  assert.equal(run.status, "completed");
+  assert.equal(worker.configId, "pi-default");
+  assert.equal(worker.taskRole, input.taskRole);
+  const { prompt } = JSON.parse(
+    fs.readFileSync(path.join(data, "logs", worker.id, run.id, "spec.json"), "utf8"),
+  ) as { prompt: string };
+  assert.match(prompt, /^角色：开发。职责：实现改动并自测。/);
+  assert.match(prompt, /结论 … \| 验证 … \| 证据 …/);
+  assert.ok(prompt.endsWith("\n\n" + input.prompt));
+});
+
 test('worker_get view:"status" is worker_get-only, omits heavy fields, and preserves compact/full', async (t) => {
   const root = temporaryRoot("worker-mcp-status-view-");
   const releaseFile = path.join(root, "release");

@@ -27,7 +27,8 @@ description: 通过 MCP 委派 CloudCLI Worker 或管理已有 Worker，在用�
 - 每次启动/续接用新 `requestId`，仅同操作同载荷重试复用；不重复派发同一目标。新建按主要交付物选单一 `taskRole`（沿用内置职责与短最终回报规则，交接不重复；省略角色须手写短最终回报约定）；`writePaths` 相对 cwd，只读为 `[]`。
 - `worker_start` 显式选 `workspace.mode`：`existing` 写入不重叠，`worktree` 隔离并可指定 `baseRef`；脏源默认拒绝，仅已授权、不依赖未提交改动且记录基线后传 `allowDirtySource: true`。
 - `worker_resume` 沿用原 workerId/cwd/home/原生会话与模型/effort（除非用户覆盖），不传 `taskRole` 且原样发送提示词，只交接变化部分并手写短最终回报约定（首非空行无 Markdown、≤240 字，`结论 … | 验证 … | 证据 …`）；只读任务不能续接为写入任务，其余范围或契约变化由主代理决定。有答案续接原 Worker，长详情按需读取。
-- 配置仅在用户明确选择时传入，省略按已启用配置路由，`type` 仅过滤引擎；`start`/`resume` 默认省略 `timeoutSeconds`（按配置硬超时，长任务按可验收阶段续接）。配置排序与超时覆盖/`null` 细则见 [routing.md](references/routing.md)。
+- 常规派发仅在用户明确选择时传配置，省略按已启用配置路由，`type` 仅过滤引擎。同一任务因故障回退到默认配置时，从完整 `worker_context` 取 `settings.defaultConfigId`，作为新 `worker_start` 的 `configId`，保留原 `taskRole` 并使用新 `requestId`。
+- `start`/`resume` 默认省略 `timeoutSeconds`（按配置硬超时，长任务按可验收阶段续接）。配置排序与超时覆盖/`null` 细则见 [routing.md](references/routing.md)。
 
 ## 视图与回包
 
