@@ -1,22 +1,25 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { WorkerType } from "./shared/index.js";
+import { nativeHome } from "./native.js";
+import type { WorkerStore } from "./store.js";
 
 /** Native session transcripts are independent of the one-day terminal history retention. */
 const NATIVE_SESSION_RETENTION_MS = 3 * 86_400_000;
 
-const DSH_SESSION_FILE = /^session(?:\.v[1-9]\d*)?\.jsonl(?:\.zstd)?$/;
 const PI_SESSION_FILE = /\.jsonl$/;
+/** AGY keeps one SQLite main database per conversation, named by its UUID. */
+const AGY_SESSION_FILE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.db$/i;
 
 type NativeSessionRoot = {
   directory: string;
-  type: WorkerType;
+  type: "pi" | "agy";
   label: string;
 };
 
 export type ActiveNativeSession = {
-  type: WorkerType;
+  type: "pi" | "agy";
   sessionsRoot: string;
   nativeSessionId: string | null;
   nativeSessionFile: string | null;
@@ -27,6 +30,7 @@ type NativeSessionSweep = {
   environment: NodeJS.ProcessEnv;
   now: number;
   activeRuns: ActiveNativeSession[];
+  agySessions: Pick<WorkerStore, "agySessionIds" | "forgetAgySession">;
   log?: (message: string) => void;
 };
 
@@ -37,7 +41,7 @@ type NativeSessionSweepSummary = {
   failed: number;
 };
 
-/** Every root the Worker plugin creates or reads native sessions from, without duplicates. */
+/** Every root the Worker plugin cleans native sessions from, without duplicates. */
 export function nativeSessionRoots(
   dataDirectory: string,
   environment: NodeJS.ProcessEnv,
@@ -46,35 +50,26 @@ export function nativeSessionRoots(
     environment.HOME?.trim() ||
     environment.USERPROFILE?.trim() ||
     os.homedir();
-  const configured = environment.CODEX_DSH_SESSIONS_ROOT?.trim();
-  const roots: NativeSessionRoot[] = [];
-  if (configured)
-    roots.push({
-      directory: path.resolve(configured),
-      type: "dsh",
-      label: "CODEX_DSH_SESSIONS_ROOT",
-    });
-  else
-    roots.push({
-      directory: path.resolve(path.join(home, "tmp", "codex-dsh-sessions")),
-      type: "dsh",
-      label: "DSH default",
-    });
-  roots.push({
-    directory: path.resolve(path.join(home, ".pi", "agent", "sessions")),
-    type: "pi",
-    label: "Pi default",
-  });
-  roots.push({
-    directory: path.resolve(path.join(dataDirectory, "sessions", "dsh")),
-    type: "dsh",
-    label: "Worker DSH",
-  });
-  roots.push({
-    directory: path.resolve(path.join(dataDirectory, "sessions", "pi")),
-    type: "pi",
-    label: "Worker Pi",
-  });
+  const roots: NativeSessionRoot[] = [
+    {
+      directory: path.resolve(path.join(home, ".pi", "agent", "sessions")),
+      type: "pi",
+      label: "Pi default",
+    },
+    {
+      directory: path.resolve(path.join(dataDirectory, "sessions", "pi")),
+      type: "pi",
+      label: "Worker Pi",
+    },
+    {
+      directory: path.resolve(
+        nativeHome("agy", dataDirectory, environment).home,
+        "conversations",
+      ),
+      type: "agy",
+      label: "AGY conversations",
+    },
+  ];
   const seen = new Set<string>();
   return roots.filter((root) => {
     if (seen.has(root.directory)) return false;
@@ -83,29 +78,21 @@ export function nativeSessionRoots(
   });
 }
 
-/** Deletes native transcripts older than three days while retaining referenced active sessions. */
+/** Deletes Pi and AGY native sessions older than three days while retaining referenced active sessions. */
 export function sweepNativeSessions(
   options: NativeSessionSweep,
 ): NativeSessionSweepSummary {
   const roots = nativeSessionRoots(options.dataDirectory, options.environment);
   const protectedFiles = new Set<string>();
-  const protectedDirectories = new Set<string>();
   const protectedRoots = new Set<string>();
-  const protectedDshIds = new Map<string, Set<string>>();
   for (const run of options.activeRuns) {
     let located = false;
     if (run.nativeSessionFile) {
-      const file = path.resolve(run.nativeSessionFile);
-      protectedFiles.add(file);
-      // DSH generations and compressed siblings share the session-id directory.
-      if (run.type === "dsh") protectedDirectories.add(path.dirname(file));
+      protectedFiles.add(path.resolve(run.nativeSessionFile));
       located = true;
     }
-    if (run.type === "dsh" && run.nativeSessionId && path.basename(run.nativeSessionId) === run.nativeSessionId) {
-      const directory = path.resolve(run.sessionsRoot);
-      let ids = protectedDshIds.get(directory);
-      if (!ids) protectedDshIds.set(directory, ids = new Set());
-      ids.add(run.nativeSessionId);
+    if (run.type === "agy" && run.nativeSessionId && path.basename(run.nativeSessionId) === run.nativeSessionId) {
+      protectedFiles.add(path.resolve(run.sessionsRoot, run.nativeSessionId + ".db"));
       located = true;
     }
     // A recovered run without a usable identity must keep its own native root intact.
@@ -130,6 +117,15 @@ export function sweepNativeSessions(
           `native session cleanup root is not a directory: ${root.label} ${root.directory}`,
         );
         continue;
+      }
+      if (root.type === "agy") {
+        // Resolve HOME itself to allow OS aliases, then require the standard path below it.
+        const userHome = path.resolve(root.directory, "../../..");
+        const expected = path.join(
+          fs.realpathSync(userHome),
+          path.relative(userHome, root.directory),
+        );
+        if (fs.realpathSync(root.directory) !== expected) continue;
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
@@ -162,29 +158,30 @@ export function sweepNativeSessions(
       );
       return;
     }
+    const agyHome = root.type === "agy" ? path.dirname(directory) : null;
+    const ownedAgyIds = agyHome ? options.agySessions.agySessionIds(agyHome) : null;
+    // AGY databases with -wal/-shm siblings may still be open; SQLite owns those files.
+    const names = agyHome ? new Set(entries.map((entry) => entry.name)) : null;
     for (const entry of entries) {
       const file = path.join(directory, entry.name);
       // Never traverse links, even when a linked entry names a session file.
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
-        // DSH stores sessions directly under the root or below an encoded cwd.
-        const protectedDshId = root.type === "dsh" && (
-          protectedDshIds.get(directory)?.has(entry.name) ||
-          protectedDshIds.get(path.dirname(directory))?.has(entry.name)
-        );
-        sweepDirectory(
-          root,
-          file,
-          inheritedProtection ||
-            protectedDirectories.has(file) ||
-            protectedRoots.has(file) ||
-            Boolean(protectedDshId),
-        );
+        // AGY conversations are flat; only Pi stores sessions below encoded cwd directories.
+        if (root.type === "pi")
+          sweepDirectory(root, file, inheritedProtection || protectedRoots.has(file));
         continue;
       }
-      const pattern = root.type === "dsh" ? DSH_SESSION_FILE : PI_SESSION_FILE;
+      const pattern = root.type === "agy" ? AGY_SESSION_FILE : PI_SESSION_FILE;
       if (!entry.isFile() || !pattern.test(entry.name)) continue;
-      if (inheritedProtection || protectedFiles.has(file)) {
+      const sessionId = entry.name.slice(0, -".db".length);
+      if (
+        inheritedProtection ||
+        protectedFiles.has(file) ||
+        (ownedAgyIds && !ownedAgyIds.has(sessionId)) ||
+        names?.has(entry.name + "-wal") ||
+        names?.has(entry.name + "-shm")
+      ) {
         summary.skipped++;
         continue;
       }
@@ -195,6 +192,7 @@ export function sweepNativeSessions(
         }
         fs.unlinkSync(file);
         summary.deleted++;
+        if (agyHome) options.agySessions.forgetAgySession(agyHome, sessionId);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
         summary.failed++;

@@ -367,16 +367,22 @@ provider 会折叠进完整模型 ID，并按大小写不敏感的前缀去重�
 
 ## 原生会话保留与清理
 
-原生 DSH/Pi 会话文件按既有规则独立保留 3 天，按文件修改时间计算；插件启动时清理一次，之后每 24 小时清理一次。旧的 DSH 数据库行不会因列表隐藏而被改写或删除。
-范围包括 `CODEX_DSH_SESSIONS_ROOT`（默认 `$HOME/tmp/codex-dsh-sessions`）、`$HOME/.pi/agent/sessions`，
-以及插件数据目录下的 `sessions/dsh`、`sessions/pi`。DSH 的历史 generation 和 `.zstd` 文件也参与清理。
-Codex 原生 session 目录不纳入这一 DSH/Pi 批量 retention 删除，不会按上述 3 天规则被清扫；其保留由固定
-home 下的 Codex 自身行为与配置决定。agy 的会话由 Antigravity CLI 自己的 `~/.gemini/antigravity-cli` 管理，
-同样不纳入插件的 3 天批量删除；插件只记录 `conversation_id` 并在续接时传回。恰好达到 3 天的文件仍保留；排队、启动、运行、停止中或状态未知的
-Worker 引用的原生会话会跳过。DSH 即使尚无文件路径也按已记录的原生 ID 保护会话目录，Pi 在启动前记录
-文件路径；恢复记录仍无法确定会话身份时，保留该运行所属会话根，待确认停止后再参与清理。
-`HOME` 缺失时依次使用 `USERPROFILE` 和系统用户目录定位共享会话目录。
-清理保留锁文件和其他非会话文件，失败项记录到插件日志并在下次清理时重试。插件停用期间不执行清理。
+插件启动时清理一次 Pi 和 agy 的原生会话，之后每 24 小时清理一次。按文件修改时间计算，只删除超过
+3 天的文件，恰好 3 天的仍保留。
+
+- Pi 扫描 `$HOME/.pi/agent/sessions` 和插件数据目录下的 `sessions/pi`，清理其中的 `.jsonl` 会话文件。
+- agy 只清理 `~/.gemini/antigravity-cli/conversations/` 顶层中由当前 Worker 实例记录、且属于当前
+  CLI home 的 `<UUID>.db`。归属记录独立于运行历史和日志，启动时会从仍存在的旧运行补录。其他 Worker
+  实例、外部 CLI 和归属未知的会话会保留。有 `-wal` 或 `-shm` 伴随文件的数据库也会保留。若 HOME 下的
+  路径通过符号链接指向别处，则跳过该 agy 目录。
+- 旧 DSH 原生会话保留在 `CODEX_DSH_SESSIONS_ROOT`（默认 `$HOME/tmp/codex-dsh-sessions`）和插件数据目录的
+  `sessions/dsh`，包括历史 generation 和 `.zstd` 文件。
+- Codex 原生会话由固定 home 下的 Codex 自行管理。
+
+排队、启动、运行、停止中或状态未知的 Worker 引用的会话文件会跳过。Pi 在启动前记录文件路径。agy 从 run
+记录的 home 下定位 `conversations`，兼容把 `sessionsRoot` 存为插件占位路径的旧记录。恢复时没有会话身份的
+活动 run 会保护其整个会话根目录。`HOME` 缺失时 Pi 依次使用 `USERPROFILE` 和系统用户目录，agy 使用系统用户目录。
+清理会跳过符号链接和非会话文件，失败项写入插件日志并在下次清理时重试。插件停用期间暂停清理。
 
 ## 并发、排队与去重
 
@@ -439,7 +445,7 @@ Antigravity（`agy`，新任务与续接均走 ACP；历史 `stream-json` 日志
     `cachedReadTokens`、`cachedWriteTokens`、`totalTokens`）作为本轮（`scope: "run"`）用量；`totalTokens` 原样
     采用不重算，真实 0 保留，缺失或非法字段保持 `null` 并标记 `partial: true`。
   - agy 的配置目录与会话存储由 CLI 自己管理（本机为 `~/.gemini/antigravity-cli`），插件不注入 home、不复制
-    凭据，也不把 agy 会话纳入插件的 3 天批量删除。
+    凭据。`conversations/` 下的数据库按[原生会话保留规则](#原生会话保留与清理)定期清理。
 - **历史 `--print` / `stream-json` 路径（仅历史日志读取与升级前遗留排队记录）：**
   - 早期非 ACP 运行（`agy --print=<提示词> --output-format stream-json --dangerously-skip-permissions`，基于
     `agy 1.5.14`）的既有事件日志仍由 `parseAgy` 保留读取与恢复（按 `init`/`step_update`/`result`/`denied_actions`
@@ -469,7 +475,6 @@ Codex：
   `--sandbox workspace-write` 等 exec 级参数。
 - 固定首次 run 记录的 home 与 worker cwd；续接不更换 cwd/home，并使用记录的 `thread_id`。当前原生实现用
   `CODEX_HOME` 注入固定 home。
-- Codex 原生 session 目录不参与上述 DSH/Pi 3 天批量 retention 删除。
 
 真实的模型与 effort 能力以执行器配置为准；插件不虚构未支持参数。原始事件与 stderr 落盘保存，日志按页
 读取。
@@ -547,10 +552,11 @@ Codex 的进程停止同样等待 Worker 清理确认；失败时保留暂停的
 
 Worker 设置中的“日志和运行记录保留天数”同时控制日志和运行记录，默认 1 天，按每次运行的结束时间计算，
 1 天为 24 小时。插件启动恢复完成后、保存设置后立即检查，运行期间每分钟检查一次。仅删除到期的
-`completed`、`failed`、`cancelled`、`interrupted` 运行及其日志、退出证据、关联通知和请求去重记录；
-排队、启动、运行、停止中及状态未知的运行不会被删除。同一 worker 仍有运行记录时保留 worker，否则删除
-worker 记录。原生会话、分支和工作目录不会被自动删除；记录到期删除后无法再通过该 worker ID 续接或清理 worktree。
-已经入队的续接使用该 run 在接受时保存的原生会话信息，旧运行记录到期不会改变其会话身份。
+`completed`、`failed`、`cancelled`、`interrupted` 运行及其日志、退出证据、关联通知和请求去重记录。
+排队、启动、运行、停止中及状态未知的运行均保留。旧 DSH Worker、运行、日志和通知在过期后也保留。
+同一 worker 仍有运行记录时保留 worker，否则删除 worker 记录。分支和工作目录均保留，原生会话按上文的
+规则单独清理。worker 记录到期删除后无法再通过该 ID 续接或清理 worktree。已经入队的续接使用该 run 在接受时
+保存的原生会话信息，旧运行记录到期不会改变其会话身份。
 
 ## 数据与边界
 

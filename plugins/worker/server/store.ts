@@ -74,6 +74,11 @@ export class WorkerStore {
         body TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS runs_worker ON runs(worker_id);
+      CREATE TABLE IF NOT EXISTS agy_sessions (
+        home TEXT NOT NULL,
+        native_session_id TEXT NOT NULL,
+        PRIMARY KEY(home, native_session_id)
+      );
       CREATE TABLE IF NOT EXISTS owners (id TEXT PRIMARY KEY, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS notifications (
         id TEXT PRIMARY KEY,
@@ -543,10 +548,40 @@ export class WorkerStore {
       .run(run.id, run.workerId, run.status, JSON.stringify(run));
   }
 
-  saveRun(run: WorkerRun): void {
-    this.db
-      .prepare("UPDATE runs SET status=?, body=? WHERE id=?")
-      .run(run.status, JSON.stringify(run), run.id);
+  saveRun(run: WorkerRun, newAgySessionId: string | null = null): void {
+    const update = this.db.prepare("UPDATE runs SET status=?, body=? WHERE id=?");
+    const save = () => update.run(run.status, JSON.stringify(run), run.id);
+    if (newAgySessionId === null) {
+      save();
+      return;
+    }
+    this.transaction(() => {
+      save();
+      this.db.prepare("INSERT OR IGNORE INTO agy_sessions(home, native_session_id) VALUES(?,?)")
+        .run(run.home, newAgySessionId);
+    });
+  }
+
+  /** Records pre-upgrade AGY identities before run history can expire. */
+  backfillAgySessions(): void {
+    this.db.exec(`
+      INSERT OR IGNORE INTO agy_sessions(home, native_session_id)
+      SELECT json_extract(r.body, '$.home'), json_extract(r.body, '$.nativeSessionId')
+        FROM runs r JOIN workers w ON w.id = r.worker_id
+       WHERE json_extract(w.body, '$.type') = 'agy'
+         AND json_extract(r.body, '$.home') <> ''
+         AND json_extract(r.body, '$.nativeSessionId') <> ''
+    `);
+  }
+
+  agySessionIds(home: string): Set<string> {
+    return new Set(this.db.prepare("SELECT native_session_id FROM agy_sessions WHERE home=?")
+      .pluck().all(home) as string[]);
+  }
+
+  forgetAgySession(home: string, nativeSessionId: string): void {
+    this.db.prepare("DELETE FROM agy_sessions WHERE home=? AND native_session_id=?")
+      .run(home, nativeSessionId);
   }
 
   run(id: string): WorkerRun | null {
@@ -670,7 +705,10 @@ export class WorkerStore {
   expiredRuns(before: number): WorkerRun[] {
     const rows = this.db
       .prepare(
-        "SELECT body FROM runs WHERE status IN ('completed','failed','cancelled','interrupted')",
+        `SELECT r.body FROM runs r
+           JOIN workers w ON w.id=r.worker_id
+          WHERE r.status IN ('completed','failed','cancelled','interrupted')
+            AND COALESCE(json_extract(w.body,'$.type'),'') <> 'dsh'`,
       )
       .all() as RunRow[];
     return rows

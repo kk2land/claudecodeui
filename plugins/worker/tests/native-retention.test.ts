@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
+import Database from "better-sqlite3";
 import { WorkerService } from "../server/service.js";
-import { WorkerStore } from "../server/store.js";
+import type { WorkerStore } from "../server/store.js";
 import {
   createService,
+  agyFixture,
   startInput,
   waitFor,
   waitStatus,
@@ -16,14 +19,26 @@ import {
   nativeSessionRoots,
   sweepNativeSessions,
 } from "../server/native-retention.js";
-import type { WorkerRecord, WorkerRun, WorkerStatus } from "../shared/contracts.js";
+import type { WorkerConfig, WorkerRecord, WorkerRun, WorkerStatus } from "../shared/contracts.js";
 import type { ActiveNativeSession } from "../server/native-retention.js";
 
 const DAY = 86_400_000;
 const NOW = new Date(2026, 9, 31, 12, 0, 0, 0).getTime();
+const AGY_CONVERSATIONS = path.join(".gemini", "antigravity-cli", "conversations");
+const AGY_CONFIG: WorkerConfig = {
+  id: "agy-default",
+  name: "agy#1",
+  type: "agy",
+  enabled: true,
+  roles: [],
+  concurrency: 1,
+  hardTimeoutSeconds: 600,
+  model: null,
+  effort: null,
+};
 
 function temporaryRoot(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
 function write(file: string, content = "session"): string {
@@ -44,76 +59,98 @@ function environment(root: string, extra: Record<string, string> = {}): NodeJS.P
 function cleanup(
   data: string,
   env: NodeJS.ProcessEnv,
-  activeRuns: ActiveNativeSession[] = [],
-  now = NOW,
-  log?: (message: string) => void,
+  options: {
+    activeRuns?: ActiveNativeSession[];
+    agyFiles?: string[];
+    log?: (message: string) => void;
+  } = {},
 ) {
+  const agyIds = new Set(options.agyFiles?.map((file) => path.basename(file, ".db")));
   return sweepNativeSessions({
     dataDirectory: data,
     environment: env,
-    now,
-    activeRuns,
-    log,
+    now: NOW,
+    activeRuns: options.activeRuns ?? [],
+    agySessions: {
+      agySessionIds: () => agyIds,
+      forgetAgySession: (_home, id) => { agyIds.delete(id); },
+    },
+    log: options.log,
   });
 }
 
-test("native cleanup deletes only strict older-than-three-days files across every root", (t) => {
+test("native cleanup applies the strict three-day cutoff to Pi and AGY and preserves DSH files", (t) => {
   const root = temporaryRoot("worker-native-retention-");
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
   const home = path.join(root, "home");
+  const agyRoot = path.join(home, AGY_CONVERSATIONS);
+  fs.mkdirSync(agyRoot, { recursive: true });
+  const withWal = path.join(agyRoot, randomUUID() + ".db");
+  const openDatabase = new Database(withWal);
+  t.after(() => {
+    openDatabase.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  // Exclusive locking leaves only the WAL sidecar. Test SHM-only separately.
+  openDatabase.pragma("locking_mode = EXCLUSIVE");
+  openDatabase.pragma("journal_mode = WAL");
+  openDatabase.exec("CREATE TABLE messages (id INTEGER PRIMARY KEY)");
+  assert.ok(fs.existsSync(withWal + "-wal"));
+  assert.equal(fs.existsSync(withWal + "-shm"), false);
+
   const configured = path.join(root, "custom-dsh");
   const env = environment(root, { CODEX_DSH_SESSIONS_ROOT: configured });
   const old = NOW - 3 * DAY - 1;
   const boundary = NOW - 3 * DAY;
 
-  const defaultDsh = write(
-    path.join(home, "tmp", "codex-dsh-sessions", "unused", "session.jsonl"),
-  );
-  age(defaultDsh, old);
   const custom = path.join(configured, "session-a");
-  const generations = [
+  const dshFiles = [
     write(path.join(custom, "session.jsonl")),
     write(path.join(custom, "session.v1.jsonl")),
     write(path.join(custom, "session.v12.jsonl.zstd")),
+    write(path.join(data, "sessions", "dsh", "worker-a", "session.jsonl")),
   ];
-  for (const file of generations) age(file, old);
-  const boundaryFile = write(path.join(custom, "session.v2.jsonl"));
-  age(boundaryFile, boundary);
-  const newer = write(path.join(custom, "session.v3.jsonl"));
-  age(newer, NOW - DAY);
-  const lock = write(path.join(custom, "session.jsonl.lock"));
-  age(lock, old);
-  const unrelated = write(path.join(custom, "notes.jsonl"));
-  age(unrelated, old);
-  const outside = write(path.join(root, "outside.jsonl"));
-  age(outside, old);
-  const linked = path.join(custom, "session.v99.jsonl");
-  fs.symlinkSync(outside, linked);
-
-  const piRoot = path.join(home, ".pi", "agent", "sessions");
+  const piRoot = path.join(home, ".pi", "agent", "sessions", "encoded-project");
   const pi = write(path.join(piRoot, "pi-session.jsonl"));
-  age(pi, old);
-  const piLock = write(path.join(piRoot, "pi-session.jsonl.lock"));
-  age(piLock, old);
-  const piOther = write(path.join(piRoot, "pi-session.txt"));
-  age(piOther, old);
-
-  const workerDsh = write(path.join(data, "sessions", "dsh", "worker-a", "session.jsonl"));
-  age(workerDsh, old);
+  const piBoundary = write(path.join(piRoot, "boundary.jsonl"));
   const workerPi = write(path.join(data, "sessions", "pi", "worker-pi.jsonl"));
-  age(workerPi, old);
+  const agy = write(path.join(agyRoot, randomUUID() + ".db"));
+  const agyBoundary = write(path.join(agyRoot, randomUUID() + ".db"));
+  const agyNewer = write(path.join(agyRoot, randomUUID() + ".db"));
+  const withShm = write(path.join(agyRoot, randomUUID() + ".db"));
+  const outside = write(path.join(root, "outside.db"));
+  const linked = path.join(agyRoot, randomUUID() + ".db");
+  fs.symlinkSync(outside, linked);
+  const linkTime = new Date(old);
+  fs.lutimesSync(linked, linkTime, linkTime);
 
-  const summary = cleanup(data, env);
+  const expired = [pi, workerPi, agy];
+  const preservedOld = [
+    ...dshFiles,
+    write(path.join(piRoot, "pi-session.jsonl.lock")),
+    write(path.join(piRoot, "pi-session.txt")),
+    withWal,
+    withWal + "-wal",
+    withShm,
+    write(withShm + "-shm"),
+    write(path.join(agyRoot, "settings.db")),
+    write(path.join(agyRoot, "nested", randomUUID() + ".db")),
+    outside,
+  ];
+  for (const file of [...expired, ...preservedOld]) age(file, old);
+  age(piBoundary, boundary);
+  age(agyBoundary, boundary);
+  age(agyNewer, NOW - DAY);
 
-  assert.deepEqual(summary, { roots: 4, deleted: 6, skipped: 2, failed: 0 });
-  for (const file of [...generations, pi, workerDsh, workerPi])
-    assert.equal(fs.existsSync(file), false, file);
-  for (const file of [defaultDsh, boundaryFile, newer, lock, unrelated, outside, linked, piLock, piOther])
-    assert.equal(fs.existsSync(file), true, file);
+  const agyFiles = [agy, agyBoundary, agyNewer, withWal, withShm, linked];
+  assert.deepEqual(cleanup(data, env, { agyFiles }), { roots: 3, deleted: 3, skipped: 5, failed: 0 });
+  for (const file of expired) assert.equal(fs.existsSync(file), false, file);
+  for (const file of [...preservedOld, piBoundary, agyBoundary, agyNewer])
+    assert.ok(fs.existsSync(file), file);
+  assert.ok(fs.lstatSync(linked).isSymbolicLink());
 });
 
-test("default roots, no roots, and duplicate roots behave as configured", (t) => {
+test("default roots exclude DSH and missing roots are harmless", (t) => {
   const root = temporaryRoot("worker-native-roots-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
@@ -123,20 +160,12 @@ test("default roots, no roots, and duplicate roots behave as configured", (t) =>
   assert.deepEqual(
     nativeSessionRoots(data, env).map((item) => [item.type, item.directory]),
     [
-      ["dsh", path.join(home, "tmp", "codex-dsh-sessions")],
       ["pi", path.join(home, ".pi", "agent", "sessions")],
-      ["dsh", path.join(data, "sessions", "dsh")],
       ["pi", path.join(data, "sessions", "pi")],
+      ["agy", path.join(home, AGY_CONVERSATIONS)],
     ],
   );
-  const duplicate = nativeSessionRoots(data, {
-    HOME: home,
-    CODEX_DSH_SESSIONS_ROOT: path.join(data, "sessions", "dsh"),
-  });
-  assert.equal(duplicate.length, 3);
-  assert.equal(new Set(duplicate.map((item) => item.directory)).size, 3);
-
-  assert.deepEqual(cleanup(data, env), { roots: 4, deleted: 0, skipped: 0, failed: 0 });
+  assert.deepEqual(cleanup(data, env), { roots: 3, deleted: 0, skipped: 0, failed: 0 });
 
   const defaultFile = write(
     path.join(home, "tmp", "codex-dsh-sessions", "session-default", "session.jsonl"),
@@ -144,113 +173,119 @@ test("default roots, no roots, and duplicate roots behave as configured", (t) =>
   age(defaultFile, NOW - 3 * DAY - 1);
   const piFile = write(path.join(home, ".pi", "agent", "sessions", "default.jsonl"));
   age(piFile, NOW - 3 * DAY - 1);
-  assert.deepEqual(cleanup(data, env), { roots: 4, deleted: 2, skipped: 0, failed: 0 });
-  assert.equal(fs.existsSync(defaultFile), false);
+  assert.deepEqual(cleanup(data, env), { roots: 3, deleted: 1, skipped: 0, failed: 0 });
+  assert.ok(fs.existsSync(defaultFile));
   assert.equal(fs.existsSync(piFile), false);
 });
 
-test("DSH protects the whole active session directory; Pi protects only the exact file", (t) => {
+test("Pi protects only the referenced file and AGY protects only the database matching the session ID", (t) => {
   const root = temporaryRoot("worker-native-protected-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
   const env = environment(root);
-  const dshRoot = path.join(data, "sessions", "dsh");
+  const agyRoot = path.join(root, "home", AGY_CONVERSATIONS);
   const piRoot = path.join(data, "sessions", "pi");
   const old = NOW - 3 * DAY - 1;
 
-  const activeDsh = [
-    write(path.join(dshRoot, "active", "session.jsonl")),
-    write(path.join(dshRoot, "active", "session.v4.jsonl.zstd")),
-  ];
-  const inactiveDsh = write(path.join(dshRoot, "inactive", "session.jsonl"));
+  const agyId = randomUUID();
+  const activeAgy = write(path.join(agyRoot, agyId + ".db"));
+  const inactiveAgy = write(path.join(agyRoot, randomUUID() + ".db"));
   const activePi = write(path.join(piRoot, "active.jsonl"));
   const inactivePi = write(path.join(piRoot, "inactive.jsonl"));
-  for (const file of [...activeDsh, inactiveDsh, activePi, inactivePi]) age(file, old);
+  for (const file of [activeAgy, inactiveAgy, activePi, inactivePi]) age(file, old);
 
-  const summary = cleanup(data, env, [
-    {
-      type: "dsh",
-      sessionsRoot: dshRoot,
-      nativeSessionId: null,
-      nativeSessionFile: activeDsh[0]!,
-    },
-    {
-      type: "pi",
-      sessionsRoot: piRoot,
-      nativeSessionId: null,
-      nativeSessionFile: activePi,
-    },
-  ]);
+  const summary = cleanup(data, env, {
+    agyFiles: [activeAgy, inactiveAgy],
+    activeRuns: [
+      {
+        type: "agy",
+        sessionsRoot: agyRoot,
+        nativeSessionId: agyId,
+        nativeSessionFile: null,
+      },
+      {
+        type: "pi",
+        sessionsRoot: piRoot,
+        nativeSessionId: null,
+        nativeSessionFile: activePi,
+      },
+    ],
+  });
 
-  assert.deepEqual(summary, { roots: 4, deleted: 2, skipped: 3, failed: 0 });
-  assert.ok(fs.existsSync(activeDsh[0]!));
-  assert.ok(fs.existsSync(activeDsh[1]!));
-  assert.equal(fs.existsSync(inactiveDsh), false);
+  assert.deepEqual(summary, { roots: 3, deleted: 2, skipped: 2, failed: 0 });
+  assert.ok(fs.existsSync(activeAgy));
+  assert.equal(fs.existsSync(inactiveAgy), false);
   assert.ok(fs.existsSync(activePi));
   assert.equal(fs.existsSync(inactivePi), false);
 });
 
-test("all active run statuses keep their native references while terminal runs do not", (t) => {
+test("the scheduled sweep protects active Pi and AGY references in every active status", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const root = temporaryRoot("worker-native-status-");
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
-  const env = environment(root);
-  const store = new WorkerStore(data);
-  t.after(() => store.close());
+  const service = new WorkerService({
+    dataDirectory: data,
+    environment: environment(root),
+    now: () => NOW,
+  });
+  t.after(async () => {
+    finishActive(service);
+    await service.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  service.recoverFromDisk();
+  await flushPromises();
+  t.mock.timers.tick(DAY - 1);
+
   const old = NOW - 3 * DAY - 1;
-  const dshRoot = path.join(data, "sessions", "dsh");
+  const agyRoot = path.join(root, "home", AGY_CONVERSATIONS);
+  const agyPlaceholder = path.join(data, "sessions", "agy");
+  const agyHome = path.dirname(agyRoot);
   const piRoot = path.join(data, "sessions", "pi");
   const statuses: WorkerStatus[] = ["queued", "starting", "running", "stopping", "unknown"];
+  const activeFiles: string[] = [];
   for (const status of statuses) {
-    seedRun(store, status, status, "dsh", path.join(dshRoot, status), "session.jsonl");
-    seedRun(store, "pi-" + status, status, "pi", piRoot, status + ".jsonl");
+    const agyId = randomUUID();
+    seedRun(service.store, "agy-" + status, status, "agy", agyPlaceholder, null, {
+      sessionId: agyId,
+      home: agyHome,
+    });
+    seedRun(service.store, "pi-" + status, status, "pi", piRoot, status + ".jsonl");
+    activeFiles.push(write(path.join(agyRoot, agyId + ".db")), path.join(piRoot, status + ".jsonl"));
   }
-  seedRun(store, "pi-terminal", "completed", "pi", piRoot, "terminal.jsonl");
-  seedRun(
-    store,
-    "dsh-terminal",
-    "completed",
-    "dsh",
-    path.join(dshRoot, "terminal"),
-    "session.jsonl",
-  );
-  for (const file of walkFiles(dshRoot).concat(walkFiles(piRoot))) age(file, old);
-
-  const activeRuns = store.activeRuns().flatMap((run) => {
-    const worker = store.worker(run.workerId);
-    return worker
-      ? [{
-          type: worker.type,
-          sessionsRoot: run.sessionsRoot,
-          nativeSessionId: run.nativeSessionId,
-          nativeSessionFile: run.nativeSessionFile,
-        }]
-      : [];
+  const terminalAgyId = randomUUID();
+  seedRun(service.store, "agy-terminal", "completed", "agy", agyPlaceholder, null, {
+    sessionId: terminalAgyId,
+    home: agyHome,
   });
-  const summary = cleanup(data, env, activeRuns);
-
-  const activeReferences = [
-    ...statuses.map((status) => path.join(dshRoot, status, "session.jsonl")),
-    ...statuses.map((status) => path.join(piRoot, status + ".jsonl")),
+  seedRun(service.store, "pi-terminal", "completed", "pi", piRoot, "terminal.jsonl");
+  const terminalFiles = [
+    write(path.join(agyRoot, terminalAgyId + ".db")),
+    path.join(piRoot, "terminal.jsonl"),
   ];
-  for (const file of activeReferences) assert.ok(fs.existsSync(file), file);
-  assert.equal(fs.existsSync(path.join(piRoot, "terminal.jsonl")), false);
-  assert.equal(fs.existsSync(path.join(dshRoot, "terminal", "session.jsonl")), false);
-  assert.equal(summary.deleted, 2);
-  assert.equal(summary.failed, 0);
+  service.store.backfillAgySessions();
+  for (const file of [...activeFiles, ...terminalFiles]) age(file, old);
+
+  t.mock.timers.tick(1);
+  await flushPromises();
+
+  for (const file of activeFiles) assert.ok(fs.existsSync(file), file);
+  for (const file of terminalFiles) assert.equal(fs.existsSync(file), false, file);
+  assert.equal(service.store.run("agy-terminal")?.status, "completed");
+  assert.equal(service.store.run("pi-terminal")?.status, "completed");
 });
 
 test("one failing root is logged and does not abort remaining roots", (t) => {
   const root = temporaryRoot("worker-native-failure-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
-  const broken = write(path.join(root, "broken-root"));
-  const env = environment(root, { CODEX_DSH_SESSIONS_ROOT: broken });
-  const file = write(path.join(data, "sessions", "dsh", "healthy", "session.jsonl"));
+  const env = environment(root);
+  write(path.join(root, "home", ".pi", "agent", "sessions"));
+  const file = write(path.join(data, "sessions", "pi", "healthy.jsonl"));
   age(file, NOW - 3 * DAY - 1);
   const messages: string[] = [];
 
-  const summary = cleanup(data, env, [], NOW, (message) => messages.push(message));
+  const summary = cleanup(data, env, { log: (message) => messages.push(message) });
 
   assert.equal(summary.deleted, 1);
   assert.equal(summary.failed, 1);
@@ -267,7 +302,8 @@ function serviceAt(
   const data = options.data ?? path.join(root, "data");
   const service = new WorkerService({
     dataDirectory: data,
-    environment: environment(root),
+    environment: { ...environment(root), PATH: process.env.PATH },
+    executablePaths: { agy: agyFixture },
     now: options.now,
   });
   t.after(async () => {
@@ -281,7 +317,7 @@ test("startup sweeps immediately and every fresh service sweeps again", async (t
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
   const firstFile = write(
-    path.join(data, "sessions", "dsh", "first-start", "session.jsonl"),
+    path.join(data, "sessions", "pi", "first-start.jsonl"),
   );
   age(firstFile, NOW - 3 * DAY - 1);
   const first = serviceAt(t, root);
@@ -290,12 +326,155 @@ test("startup sweeps immediately and every fresh service sweeps again", async (t
   await first.service.close();
 
   const restartFile = write(
-    path.join(data, "sessions", "dsh", "second-start", "session.jsonl"),
+    path.join(data, "sessions", "pi", "second-start.jsonl"),
   );
   age(restartFile, NOW - 3 * DAY - 1);
   const second = serviceAt(t, root);
   second.service.recoverFromDisk();
   await waitUntil(() => !fs.existsSync(restartFile));
+});
+
+test("startup cleans only its own AGY databases when two Worker stores share HOME", async (t) => {
+  const root = temporaryRoot("worker-native-shared-home-");
+  const { service: first, data: firstData } = serviceAt(t, root, {
+    data: path.join(root, "first-data"),
+    now: () => NOW,
+  });
+  const resumedId = randomUUID();
+  const { service: second, env } = createService(
+    t, root, { TEST_AGY_SESSION_ID: resumedId }, { now: () => NOW },
+  );
+  second.updateSettings({ configs: [AGY_CONFIG], defaultConfigId: AGY_CONFIG.id });
+  const original = await second.start("owner-1", startInput({ type: "agy" }));
+  await waitStatus(second, original.worker.id, ["completed"]);
+  delete env.TEST_AGY_SESSION_ID;
+  const blocker = await second.start("owner-1", startInput({
+    type: "agy",
+    prompt: "[scenario:sleep:30000] occupy the slot",
+  }));
+  await waitStatus(second, blocker.worker.id, ["running"]);
+  const queued = await second.resume("owner-1", {
+    workerId: original.worker.id,
+    prompt: "resume the original conversation",
+    requestId: "queued-resume",
+  });
+  assert.equal(queued.run.status, "queued");
+  assert.equal(queued.run.nativeSessionId, resumedId);
+
+  const agyRoot = path.join(root, "home", AGY_CONVERSATIONS);
+  const agyHome = path.dirname(agyRoot);
+  const ownedId = randomUUID();
+  const externalId = randomUUID();
+  const previousHomeId = randomUUID();
+  fs.mkdirSync(agyRoot, { recursive: true });
+  const databaseFiles = [ownedId, resumedId, externalId, previousHomeId].map((id) => {
+    const file = path.join(agyRoot, id + ".db");
+    const db = new Database(file);
+    db.exec("CREATE TABLE messages (id INTEGER PRIMARY KEY)");
+    db.close();
+    age(file, NOW - 3 * DAY - 1);
+    return file;
+  });
+  const [ownedFile, ...preservedFiles] = databaseFiles;
+  seedRun(first.store, "legacy-agy", "completed", "agy", path.join(firstData, "sessions", "agy"), null, {
+    sessionId: ownedId,
+    home: agyHome,
+    finishedAt: NOW - 2 * DAY,
+  });
+  seedRun(first.store, "previous-home", "completed", "agy", agyRoot, null, {
+    sessionId: previousHomeId,
+    home: path.join(root, "previous-home", ".gemini", "antigravity-cli"),
+  });
+  assert.equal(first.store.agySessionIds(agyHome).size, 0);
+  assert.ok(second.store.agySessionIds(agyHome).has(resumedId));
+
+  first.recoverFromDisk();
+  await waitUntil(() => !fs.existsSync(ownedFile!));
+  assert.equal(first.store.run("legacy-agy"), null);
+  assert.equal(first.store.agySessionIds(agyHome).size, 0);
+  for (const file of preservedFiles) assert.ok(fs.existsSync(file), file);
+  assert.equal(second.store.run(queued.run.id)?.status, "queued");
+  await first.close();
+});
+
+test("a new ACP session remains eligible after one-day history retention and restart", async (t) => {
+  const root = temporaryRoot("worker-native-agy-acp-");
+  let now = NOW;
+  const sessionId = randomUUID();
+  const { service, data } = createService(
+    t, root, { TEST_AGY_SESSION_ID: sessionId }, { now: () => now },
+  );
+  service.updateSettings({ configs: [AGY_CONFIG], defaultConfigId: AGY_CONFIG.id });
+  const started = await service.start("owner-1", startInput({
+    type: "agy",
+    prompt: "[scenario:sleep:30000] wait for cancellation",
+  }));
+  const run = await waitFor(
+    () => service.store.run(started.run.id),
+    (value) => value?.nativeSessionId === sessionId,
+  );
+  assert.equal(run?.status, "running");
+  const agyRoot = path.join(root, "home", AGY_CONVERSATIONS);
+  const agyHome = path.dirname(agyRoot);
+  assert.deepEqual(service.store.agySessionIds(agyHome), new Set([sessionId]));
+  const file = write(path.join(agyRoot, sessionId + ".db"));
+  age(file, NOW);
+
+  await service.cancel({ workerIds: [started.worker.id] }, "ui", "owner-1");
+  await waitStatus(service, started.worker.id, ["cancelled"]);
+  const logs = path.join(data, "logs", started.worker.id, started.run.id);
+  assert.ok(fs.existsSync(path.join(logs, "events.log")));
+  now += 2 * DAY;
+  service.updateSettings({ configs: [AGY_CONFIG], defaultConfigId: AGY_CONFIG.id, retentionDays: 1 });
+  assert.equal(service.store.run(started.run.id), null);
+  assert.equal(fs.existsSync(logs), false);
+  assert.ok(fs.existsSync(file));
+  await service.close();
+
+  now += 2 * DAY;
+  const { service: restarted } = serviceAt(t, root, { data, now: () => now });
+  assert.deepEqual(restarted.store.agySessionIds(agyHome), new Set([sessionId]));
+  restarted.recoverFromDisk();
+  await waitUntil(() => !fs.existsSync(file));
+  assert.equal(restarted.store.agySessionIds(agyHome).size, 0);
+  await restarted.close();
+});
+
+test("AGY refuses links below HOME and allows aliases above HOME", async (t) => {
+  const parts = [".gemini", "antigravity-cli", "conversations"];
+  for (const [index, part] of parts.entries()) {
+    await t.test(part, (t) => {
+      const root = temporaryRoot("worker-native-agy-link-");
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const env = environment(root);
+      const home = env.HOME!;
+      const outside = write(path.join(root, "outside", ...parts.slice(index + 1), randomUUID() + ".db"));
+      age(outside, NOW - 3 * DAY - 1);
+      const link = path.join(home, ...parts.slice(0, index + 1));
+      fs.mkdirSync(path.dirname(link), { recursive: true });
+      fs.symlinkSync(path.join(root, "outside"), link, "dir");
+      const pi = write(path.join(home, ".pi", "agent", "sessions", "pi.jsonl"));
+      age(pi, NOW - 3 * DAY - 1);
+
+      const summary = cleanup(path.join(root, "data"), env, { agyFiles: [outside] });
+      assert.equal(summary.deleted, 1);
+      assert.equal(summary.failed, 0);
+      assert.equal(fs.existsSync(pi), false);
+      assert.ok(fs.existsSync(outside));
+    });
+  }
+
+  await t.test("alias above HOME", (t) => {
+    const root = temporaryRoot("worker-native-agy-alias-");
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const file = write(path.join(root, "actual", "home", AGY_CONVERSATIONS, randomUUID() + ".db"));
+    age(file, NOW - 3 * DAY - 1);
+    fs.symlinkSync(path.join(root, "actual"), path.join(root, "alias"), "dir");
+
+    const summary = cleanup(path.join(root, "data"), environment(path.join(root, "alias")), { agyFiles: [file] });
+    assert.equal(summary.deleted, 1);
+    assert.equal(fs.existsSync(file), false);
+  });
 });
 
 test("the 24-hour interval is measured from startup, not calendar 03:00", async (t) => {
@@ -314,10 +493,16 @@ test("the 24-hour interval is measured from startup, not calendar 03:00", async 
   t.after(async () => {
     await service.close();
   });
+  const agyRoot = path.join(root, "home", AGY_CONVERSATIONS);
+  const sessionId = randomUUID();
+  seedRun(service.store, "scheduled-agy", "completed", "agy", agyRoot, null, {
+    sessionId,
+    home: path.dirname(agyRoot),
+  });
   service.recoverFromDisk();
   await flushPromises();
 
-  const file = write(path.join(data, "sessions", "dsh", "interval", "session.jsonl"));
+  const file = write(path.join(agyRoot, sessionId + ".db"));
   age(file, Date.now() - 3 * DAY - 1);
   // The next calendar 03:00 is 15 hours after startup and must not sweep.
   t.mock.timers.tick(15 * 60 * 60 * 1000);
@@ -366,7 +551,7 @@ test("repeated recovery starts only one immediate sweep and one 24-hour timer", 
     1,
   );
 
-  const file = write(path.join(data, "sessions", "dsh", "repeat", "session.jsonl"));
+  const file = write(path.join(data, "sessions", "pi", "repeat.jsonl"));
   age(file, Date.now() - 3 * DAY - 1);
   t.mock.timers.tick(DAY);
   await flushPromises();
@@ -386,7 +571,7 @@ test("close awaits the in-flight sweep and clears the 24-hour timer", async (t) 
   const root = temporaryRoot("worker-native-close-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
-  const file = write(path.join(data, "sessions", "dsh", "closing", "session.jsonl"));
+  const file = write(path.join(data, "sessions", "pi", "closing.jsonl"));
   age(file, Date.now() - 3 * DAY - 1);
   const service = new WorkerService({
     dataDirectory: data,
@@ -398,7 +583,7 @@ test("close awaits the in-flight sweep and clears the 24-hour timer", async (t) 
   assert.equal(fs.existsSync(file), false);
 
   const afterClose = write(
-    path.join(data, "sessions", "dsh", "closed", "session.jsonl"),
+    path.join(data, "sessions", "pi", "closed.jsonl"),
   );
   age(afterClose, Date.now() - 3 * DAY - 1);
   t.mock.timers.tick(DAY);
@@ -406,49 +591,13 @@ test("close awaits the in-flight sweep and clears the 24-hour timer", async (t) 
   assert.ok(fs.existsSync(afterClose));
 });
 
-
-test("known DSH IDs protect encoded-cwd session directories without a file path", (t) => {
-  const root = temporaryRoot("worker-native-dsh-id-");
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const data = path.join(root, "data");
-  const env = environment(root);
-  const dshRoot = path.join(data, "sessions", "dsh");
-  const queued = write(
-    path.join(dshRoot, "encoded-project", "queued-session", "session.jsonl"),
-  );
-  const unknown = write(
-    path.join(dshRoot, "encoded-project", "unknown-session", "session.v4.jsonl.zstd"),
-  );
-  age(queued, NOW - 3 * DAY - 1);
-  age(unknown, NOW - 3 * DAY - 1);
-
-  const summary = cleanup(data, env, [
-    {
-      type: "dsh",
-      sessionsRoot: dshRoot,
-      nativeSessionId: "queued-session",
-      nativeSessionFile: null,
-    },
-    {
-      type: "dsh",
-      sessionsRoot: dshRoot,
-      nativeSessionId: "unknown-session",
-      nativeSessionFile: null,
-    },
-  ]);
-
-  assert.equal(summary.deleted, 0);
-  assert.equal(summary.skipped, 2);
-  assert.ok(fs.existsSync(queued));
-  assert.ok(fs.existsSync(unknown));
-});
-
-test("recovery protects a known DSH session id when nativeSessionFile is null", async (t) => {
+test("recovery protects a known AGY ID in the recorded home with a legacy sessionsRoot", async (t) => {
   const root = temporaryRoot("worker-native-recover-id-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
   const env = environment(root);
-  const dshRoot = path.join(data, "sessions", "dsh");
+  const agyRoot = path.join(root, "home", AGY_CONVERSATIONS);
+  const placeholder = path.join(data, "sessions", "agy");
   const service = new WorkerService({
     dataDirectory: data,
     environment: env,
@@ -458,18 +607,24 @@ test("recovery protects a known DSH session id when nativeSessionFile is null", 
     finishActive(service);
     await service.close();
   });
-  const sessionFile = write(
-    path.join(dshRoot, "encoded-project", "old-session", "session.v4.jsonl.zstd"),
-  );
+  const sessionId = randomUUID();
+  const sessionFile = write(path.join(agyRoot, sessionId + ".db"));
+  const terminalId = randomUUID();
+  const terminalFile = write(path.join(agyRoot, terminalId + ".db"));
   age(sessionFile, NOW - 3 * DAY - 1);
+  age(terminalFile, NOW - 3 * DAY - 1);
+  seedRun(service.store, "terminal-id", "completed", "agy", placeholder, null, {
+    sessionId: terminalId,
+    home: path.dirname(agyRoot),
+  });
   seedRun(
     service.store,
     "recovered-id",
-    "unknown",
-    "dsh",
-    dshRoot,
+    "running",
+    "agy",
+    placeholder,
     null,
-    "old-session",
+    { sessionId, home: path.dirname(agyRoot) },
   );
   const messages = captureCleanupLogs(t);
 
@@ -477,17 +632,20 @@ test("recovery protects a known DSH session id when nativeSessionFile is null", 
   await waitUntil(() => messages.some((message) => message.includes("deleted=")));
 
   assert.ok(fs.existsSync(sessionFile));
+  assert.equal(fs.existsSync(terminalFile), false);
   const run = service.store.run("recovered-id")!;
   assert.equal(run.status, "unknown");
-  assert.equal(run.nativeSessionId, "old-session");
+  assert.equal(run.nativeSessionId, sessionId);
+  assert.equal(run.sessionsRoot, placeholder);
 });
 
-test("recovery without identity protects its sessionsRoot but not unrelated roots", async (t) => {
+test("AGY recovery without an identity protects the recorded conversations root", async (t) => {
   const root = temporaryRoot("worker-native-recover-root-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
   const env = environment(root);
-  const dshRoot = path.join(data, "sessions", "dsh");
+  const agyRoot = path.join(root, "home", AGY_CONVERSATIONS);
+  const placeholder = path.join(data, "sessions", "agy");
   const piRoot = path.join(data, "sessions", "pi");
   const service = new WorkerService({
     dataDirectory: data,
@@ -498,19 +656,25 @@ test("recovery without identity protects its sessionsRoot but not unrelated root
     finishActive(service);
     await service.close();
   });
-  const dshFile = write(
-    path.join(dshRoot, "encoded-project", "unknown-session", "session.jsonl"),
-  );
+  const terminalId = randomUUID();
+  const agyFile = write(path.join(agyRoot, terminalId + ".db"));
   const piFile = write(path.join(piRoot, "unrelated.jsonl"));
-  age(dshFile, NOW - 3 * DAY - 1);
+  age(agyFile, NOW - 3 * DAY - 1);
   age(piFile, NOW - 3 * DAY - 1);
-  seedRun(service.store, "no-identity", "unknown", "dsh", dshRoot, null, null);
+  seedRun(service.store, "terminal-id", "completed", "agy", placeholder, null, {
+    sessionId: terminalId,
+    home: path.dirname(agyRoot),
+  });
+  seedRun(service.store, "no-identity", "unknown", "agy", placeholder, null, {
+    sessionId: null,
+    home: path.dirname(agyRoot),
+  });
   const messages = captureCleanupLogs(t);
 
   service.recoverFromDisk();
   await waitUntil(() => messages.some((message) => message.includes("deleted=")));
 
-  assert.ok(fs.existsSync(dshFile));
+  assert.ok(fs.existsSync(agyFile));
   assert.equal(fs.existsSync(piFile), false);
 });
 
@@ -539,14 +703,14 @@ test("Pi launch persists its session file before finalize and cleanup protects i
   await waitFor(() => fs.existsSync(run.nativeSessionFile!), Boolean);
   age(run.nativeSessionFile!, NOW - 3 * DAY - 1);
 
-  const summary = cleanup(data, env, [
-    {
+  const summary = cleanup(data, env, {
+    activeRuns: [{
       type: "pi",
       sessionsRoot: run.sessionsRoot,
       nativeSessionId: run.nativeSessionId,
       nativeSessionFile: run.nativeSessionFile,
-    },
-  ]);
+    }],
+  });
   assert.equal(summary.deleted, 0);
   assert.ok(fs.existsSync(run.nativeSessionFile!));
   await waitStatus(service, started.worker.id, ["completed"]);
@@ -565,7 +729,7 @@ test("invalid Pi protocol values do not crash live identity tracking", async (t)
   assert.equal(completed.latestRun?.nativeSessionId, "session-fixture-1");
 });
 
-test("native roots fall back from HOME to USERPROFILE and OS home", (t) => {
+test("Pi and AGY roots follow their home resolution rules", (t) => {
   const root = temporaryRoot("worker-native-home-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
@@ -574,31 +738,17 @@ test("native roots fall back from HOME to USERPROFILE and OS home", (t) => {
   const envHome = path.join(root, "env-home");
   t.mock.method(os, "homedir", () => osHome);
 
-  assert.deepEqual(
-    nativeSessionRoots(data, {}).map((item) => item.directory).slice(0, 2),
-    [
-      path.join(osHome, "tmp", "codex-dsh-sessions"),
-      path.join(osHome, ".pi", "agent", "sessions"),
-    ],
-  );
-  assert.deepEqual(
-    nativeSessionRoots(data, { USERPROFILE: profileHome })
-      .map((item) => item.directory)
-      .slice(0, 2),
-    [
-      path.join(profileHome, "tmp", "codex-dsh-sessions"),
-      path.join(profileHome, ".pi", "agent", "sessions"),
-    ],
-  );
-  assert.deepEqual(
-    nativeSessionRoots(data, { HOME: envHome, USERPROFILE: profileHome })
-      .map((item) => item.directory)
-      .slice(0, 2),
-    [
-      path.join(envHome, "tmp", "codex-dsh-sessions"),
-      path.join(envHome, ".pi", "agent", "sessions"),
-    ],
-  );
+  for (const [env, piHome, agyHome] of [
+    [{}, osHome, osHome],
+    [{ USERPROFILE: profileHome }, profileHome, osHome],
+    [{ HOME: envHome, USERPROFILE: profileHome }, envHome, envHome],
+  ] as const) {
+    assert.deepEqual(nativeSessionRoots(data, env).map((item) => item.directory), [
+      path.join(piHome, ".pi", "agent", "sessions"),
+      path.join(data, "sessions", "pi"),
+      path.join(agyHome, AGY_CONVERSATIONS),
+    ]);
+  }
 });
 
 function seedRun(
@@ -608,8 +758,9 @@ function seedRun(
   type: WorkerRecord["type"],
   sessionsRoot: string,
   sessionFile: string | null,
-  sessionId: string | null = id,
+  identity: { sessionId?: string | null; home?: string; finishedAt?: number } = {},
 ): void {
+  const { sessionId = id, home = store.directory, finishedAt = NOW - DAY / 2 } = identity;
   const workerId = "worker-" + id;
   const worker: WorkerRecord = {
     id: workerId,
@@ -633,12 +784,12 @@ function seedRun(
     requestId: id,
     status,
     startedAt: new Date(NOW - 7 * DAY).toISOString(),
-    finishedAt: status === "completed" ? new Date(NOW - 7 * DAY).toISOString() : null,
+    finishedAt: status === "completed" ? new Date(finishedAt).toISOString() : null,
     model: null,
     provider: null,
     effort: null,
     timeoutSeconds: null,
-    home: store.directory,
+    home,
     sessionsRoot,
     nativeSessionId: sessionId,
     nativeSessionFile:
@@ -674,17 +825,6 @@ function captureCleanupLogs(t: TestContext): string[] {
     return true;
   });
   return messages;
-}
-
-function walkFiles(directory: string): string[] {
-  if (!fs.existsSync(directory)) return [];
-  const files: string[] = [];
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-    const full = path.join(directory, entry.name);
-    if (entry.isDirectory()) files.push(...walkFiles(full));
-    else if (entry.isFile()) files.push(full);
-  }
-  return files;
 }
 
 async function flushPromises(): Promise<void> {
@@ -726,6 +866,7 @@ test("native retention leaves a non-default PI_CODING_AGENT_DIR untouched", (t) 
     dataDirectory: data,
     environment: env,
     now,
+    agySessions: { agySessionIds: () => new Set(), forgetAgySession: () => {} },
     activeRuns: [
       {
         type: "pi",

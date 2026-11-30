@@ -2238,7 +2238,7 @@ export class WorkerService {
     trackProgress("agy", event, handle.progress);
     const identityChanged = event.type === "acp_session" && !run.nativeSessionId;
     if (identityChanged) run.nativeSessionId = event.sessionId;
-    this.recordProgress(handle, run, identityChanged);
+    this.recordProgress(handle, run, identityChanged, "agy");
   }
 
   private onEventLine(handle: RunHandle, line: string): void {
@@ -2300,13 +2300,14 @@ export class WorkerService {
         }
       }
     }
-    this.recordProgress(handle, run, identityChanged);
+    this.recordProgress(handle, run, identityChanged, worker?.type);
   }
 
   private recordProgress(
     handle: RunHandle,
     run: WorkerRun,
     identityChanged: boolean,
+    type: WorkerType | undefined,
   ): void {
     run.progress.steps = handle.progress.steps ? handle.progress.steps : null;
     run.progress.phase = handle.progress.phase;
@@ -2327,7 +2328,7 @@ export class WorkerService {
       handle.progress.phase === "error";
     if (important || timestamp - handle.lastProgressSave >= 250) {
       handle.lastProgressSave = timestamp;
-      this.store.saveRun(run);
+      this.store.saveRun(run, identityChanged && type === "agy" ? run.nativeSessionId : null);
       this.emitChanged(run.workerId);
     }
   }
@@ -2547,6 +2548,9 @@ export class WorkerService {
           "原生执行器退出码 " + String(evidence.exitCode),
       );
     }
+    const newAgySessionId = worker.type === "agy" && !run.nativeSessionId
+      ? parsed?.nativeSessionId ?? null
+      : null;
     if (parsed) {
       run.nativeSessionId = parsed.nativeSessionId ?? run.nativeSessionId;
       run.nativeSessionFile = parsed.nativeSessionFile ?? run.nativeSessionFile;
@@ -2563,7 +2567,7 @@ export class WorkerService {
       error && status !== "completed" ? { code: error.code, message: error.message } : null;
     run.progress.phase = status;
     run.progress.currentTool = null;
-    this.store.saveRun(run);
+    this.store.saveRun(run, newAgySessionId);
     // Settle a rate-limit cooldown before dispatch can release the next queued item.
     if (worker.type === "agy" && status === "failed")
       this.registerAgyCooldown(
@@ -3592,6 +3596,7 @@ export class WorkerService {
     } finally {
       this.recovering = false;
     }
+    this.store.backfillAgySessions();
     this.pruneHistory();
     this.startNativeSessionCleanup();
     this.startAgyQuotaPolling();
@@ -3631,16 +3636,18 @@ export class WorkerService {
           dataDirectory: this.options.dataDirectory,
           environment: this.environment,
           now: this.now(),
+          agySessions: this.store,
           activeRuns: this.store.activeRuns().flatMap((run) => {
-            const worker = this.store.worker(run.workerId);
-            return worker
-              ? [{
-                  type: worker.type,
-                  sessionsRoot: run.sessionsRoot,
-                  nativeSessionId: run.nativeSessionId,
-                  nativeSessionFile: run.nativeSessionFile,
-                }]
-              : [];
+            const type = this.store.worker(run.workerId)?.type;
+            if (type !== "pi" && type !== "agy") return [];
+            return [{
+              type,
+              // AGY conversations live under the recorded CLI home, whatever sessionsRoot was stored.
+              sessionsRoot:
+                type === "agy" ? path.join(run.home, "conversations") : run.sessionsRoot,
+              nativeSessionId: run.nativeSessionId,
+              nativeSessionFile: run.nativeSessionFile,
+            }];
           }),
           log: (message) => this.logNativeSessionCleanup(message),
         });

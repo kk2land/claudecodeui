@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
@@ -70,10 +71,10 @@ function dshRun(
   };
 }
 
-test("retired DSH workers and notifications stay out of every list without rewriting rows", async (t) => {
+test("retired DSH records stay hidden and survive startup retention with their logs", async (t) => {
   const root = temporaryRoot("worker-dsh-hidden-");
-  const { service } = createService(t, root);
-  const project = path.join(root, "project");
+  const now = Date.parse("2026-10-31T00:00:00.000Z");
+  const { service, project, data } = createService(t, root, {}, { now: () => now });
   const queuedWorker = dshRecord("dsh-queued", project);
   const queued = dshRun(queuedWorker.id, "dsh-queued-run", "queued");
   service.store.createWorker(
@@ -89,7 +90,7 @@ test("retired DSH workers and notifications stay out of every list without rewri
     finishedWorker.id,
     "dsh-finished-run",
     "completed",
-    new Date().toISOString(),
+    new Date(now - 2 * 86_400_000).toISOString(),
   );
   service.store.createWorker(
     finishedWorker,
@@ -111,8 +112,12 @@ test("retired DSH workers and notifications stay out of every list without rewri
     batchId: null,
   };
   service.store.saveNotification(notification);
+  const logs = path.join(data, "logs", finishedWorker.id, finished.id);
+  fs.mkdirSync(logs, { recursive: true });
+  const eventLog = path.join(logs, "events.log");
+  fs.writeFileSync(eventLog, "historical DSH event\n");
 
-  const raw = new Database(path.join(root, "data", "worker.db"), { readonly: true });
+  const raw = new Database(path.join(data, "worker.db"), { readonly: true });
   const snapshots = () => ({
     workers: raw
       .prepare("SELECT id,body FROM workers WHERE id LIKE 'dsh-%' ORDER BY id")
@@ -128,6 +133,7 @@ test("retired DSH workers and notifications stay out of every list without rewri
   try {
     service.recoverFromDisk();
     assert.deepEqual(snapshots(), before);
+    assert.equal(fs.readFileSync(eventLog, "utf8"), "historical DSH event\n");
   } finally {
     raw.close();
   }
