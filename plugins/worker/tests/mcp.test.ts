@@ -899,3 +899,293 @@ test("MCP worker_start accepts an agy config and runs it end to end", async (t) 
   assert.equal(done.run.model, "gemini-3.8-flash-low");
   assert.equal(done.run.effort, "low");
 });
+
+test('worker_get view:"status" is worker_get-only, omits heavy fields, and preserves compact/full', async (t) => {
+  const root = temporaryRoot("worker-mcp-status-view-");
+  const releaseFile = path.join(root, "release");
+  const summaryLine =
+    "结论 已实现 worker_get status 视图 | 验证 node --test plugins/worker/tests/mcp.test.ts 通过 | 证据 plugins/worker/server/mcp.ts:299";
+  const { service, env } = createService(t, root, {
+    TEST_SCENARIO: "hold",
+    TEST_RELEASE_FILE: releaseFile,
+    TEST_FINAL_TEXT: `Waiting for checks...\n${summaryLine}\n\n补充细节不进入 status 视图。`,
+  });
+  const host = await mcpServer(service, "owner-token");
+  t.after(host.close);
+  const client = new Client({ name: "worker-status-view", version: "1.0.0" });
+  await client.connect(
+    new StreamableHTTPClientTransport(host.url, {
+      requestInit: { headers: { authorization: "Bearer owner-token" } },
+    }),
+  );
+  t.after(() => client.close());
+
+  const listed = await client.listTools();
+  const viewEnum = (name: string) =>
+    (
+      listed.tools.find((tool) => tool.name === name)?.inputSchema as {
+        properties?: { view?: { enum?: string[] } };
+      }
+    )?.properties?.view?.enum;
+  assert.deepEqual(viewEnum("worker_get"), ["compact", "status"]);
+  assert.deepEqual(viewEnum("worker_list"), ["compact"]);
+  assert.equal(
+    (await client.callTool({ name: "worker_list", arguments: { view: "status" } })).isError,
+    true,
+  );
+
+  const started = text(
+    await client.callTool({
+      name: "worker_start",
+      arguments: startInput({ taskName: "status check", requestId: "status-view-start" }),
+    }),
+  ) as { worker: WorkerRecord; run: WorkerRun };
+  await waitFor(
+    () => service.get(started.worker.id).worker.latestRun,
+    (run) => run?.status === "running" && run.progress.currentTool === "read",
+  );
+
+  const runningStatusRaw = raw(
+    await client.callTool({
+      name: "worker_get",
+      arguments: { workerId: started.worker.id, view: "status" },
+    }),
+  );
+  const runningCompactRaw = raw(
+    await client.callTool({
+      name: "worker_get",
+      arguments: { workerId: started.worker.id, view: "compact" },
+    }),
+  );
+  const runningStatus = JSON.parse(runningStatusRaw) as {
+    worker: { id: string; cwd: string; latestRun: { id: string; status: string; progress: { currentTool: string | null }; error: unknown } };
+    notifications: unknown[];
+  };
+  assert.equal(runningStatus.worker.id, started.worker.id);
+  assert.equal(runningStatus.worker.latestRun.status, "running");
+  assert.equal(runningStatus.worker.latestRun.progress.currentTool, "read");
+  for (const omitted of ["home", "sessionsRoot", "nativeSessionFile", "configId", "usage", "finalText", "runs"]) {
+    assert.equal(runningStatusRaw.includes(`"${omitted}"`), false, `status must omit ${omitted}`);
+  }
+  assert.ok(Buffer.byteLength(runningStatusRaw, "utf8") < Buffer.byteLength(runningCompactRaw, "utf8"));
+
+  fs.writeFileSync(releaseFile, "go", "utf8");
+  await waitStatus(service, started.worker.id, ["completed"]);
+  const doneStatusRaw = raw(
+    await client.callTool({
+      name: "worker_get",
+      arguments: { workerId: started.worker.id, view: "status" },
+    }),
+  );
+  const doneStatus = JSON.parse(doneStatusRaw) as {
+    worker: { latestRun: { status: string; finishedAt: string | null } };
+    notifications: Array<{ id: string; summary: string }>;
+  };
+  assert.equal(doneStatus.worker.latestRun.status, "completed");
+  assert.equal(doneStatusRaw.includes("补充细节"), false);
+  assert.equal(doneStatus.notifications[0]?.summary, summaryLine);
+
+  const doneCompact = text(
+    await client.callTool({
+      name: "worker_get",
+      arguments: { workerId: started.worker.id, view: "compact" },
+    }),
+  ) as { worker: WorkerRecord };
+  assert.match(doneCompact.worker.latestRun?.finalText ?? "", /补充细节/);
+
+  await client.callTool({ name: "worker_ack", arguments: { eventIds: [doneStatus.notifications[0]!.id] } });
+  const afterAck = text(
+    await client.callTool({ name: "worker_get", arguments: { workerId: started.worker.id, view: "status" } }),
+  ) as { notifications: unknown[] };
+  assert.deepEqual(afterAck.notifications, []);
+
+  env.TEST_SCENARIO = "fail";
+  delete env.TEST_FINAL_TEXT;
+  const failed = text(
+    await client.callTool({
+      name: "worker_start",
+      arguments: startInput({ taskName: "failing task", requestId: "status-view-fail" }),
+    }),
+  ) as { worker: WorkerRecord };
+  await waitStatus(service, failed.worker.id, ["failed"]);
+  const failStatus = text(
+    await client.callTool({ name: "worker_get", arguments: { workerId: failed.worker.id, view: "status" } }),
+  ) as {
+    worker: { latestRun: { status: string; error: { code: string; message: string } | null } };
+    notifications: Array<{ summary: string }>;
+  };
+  assert.equal(failStatus.worker.latestRun.error?.code, "NATIVE_FAILED");
+  assert.match(failStatus.notifications[0]?.summary ?? "", /^failing task failed: fixture pi failure/);
+});
+
+test("MCP worker_plan_save supports mutually exclusive task incremental updates and fails safely on legacy schemas", async (t) => {
+  const { service, project } = createService(t, temporaryRoot("worker-mcp-plan-inc-"));
+  const host = await mcpServer(service, "owner-token");
+  t.after(host.close);
+  const client = new Client({ name: "worker-plan-inc", version: "1.0.0" });
+  await client.connect(
+    new StreamableHTTPClientTransport(host.url, {
+      requestInit: { headers: { authorization: "Bearer owner-token" } },
+    }),
+  );
+  t.after(() => client.close());
+
+  const tools = await client.listTools();
+  const planProps = (
+    tools.tools.find((tool) => tool.name === "worker_plan_save")?.inputSchema as {
+      properties?: Record<string, unknown>;
+    }
+  )?.properties;
+  assert.ok(planProps?.content && planProps?.task && planProps?.view);
+
+  // Missing plan cannot be incrementally updated.
+  const noPlan = await client.callTool({
+    name: "worker_plan_save",
+    arguments: { task: { id: "W1", content: "- 进度：执行中" }, view: "compact" },
+  });
+  assert.equal(noPlan.isError, true);
+  assert.equal(service.context("owner-1").plan, null);
+
+  // Legacy full save ({ content }) keeps exact response shape.
+  const fullMarkdown = [
+    "# 当前目标：协作交付",
+    "",
+    "## W1：接口实现",
+    "- 依赖：无",
+    "- 进度：未派发",
+    "",
+    "## W2：回归验证",
+    "- 依赖：W1",
+    "- 进度：待派发",
+    "",
+  ].join("\n");
+  const fullSaved = text(
+    await client.callTool({ name: "worker_plan_save", arguments: { content: fullMarkdown } }),
+  ) as WorkerPlan;
+  assert.equal(fullSaved.content, fullMarkdown);
+  assert.ok(Number.isFinite(Date.parse(fullSaved.updatedAt)));
+
+  // Incremental update with task + compact trims task.id, returns only updatedAt, preserves heading/other sections.
+  const incCompact = text(
+    await client.callTool({
+      name: "worker_plan_save",
+      arguments: {
+        task: { id: " W1 ", content: "- 依赖：无\n- 进度：已验收（w-1/r-1）" },
+        view: "compact",
+      },
+    }),
+  ) as { updatedAt: string };
+  assert.deepEqual(Object.keys(incCompact), ["updatedAt"]);
+  assert.equal(
+    service.context("owner-1").plan?.content,
+    fullMarkdown.replace("- 进度：未派发", "- 进度：已验收（w-1/r-1）"),
+  );
+
+  // Incremental update omitting view also defaults to returning only updatedAt.
+  const incDefault = text(
+    await client.callTool({
+      name: "worker_plan_save",
+      arguments: { task: { id: "W2", content: "- 依赖：W1\n- 进度：执行中（w-2/r-2）" } },
+    }),
+  ) as { updatedAt: string };
+  assert.deepEqual(Object.keys(incDefault), ["updatedAt"]);
+  const afterBoth = service.context("owner-1").plan!;
+  assert.ok(afterBoth.content.includes("## W1：接口实现\n- 依赖：无\n- 进度：已验收（w-1/r-1）\n\n"));
+  assert.ok(afterBoth.content.includes("## W2：回归验证\n- 依赖：W1\n- 进度：执行中（w-2/r-2）\n"));
+
+  // Mutual exclusivity, invalid task fields, unknown task, and sibling/parent headings reject without mutating plan.
+  for (const args of [
+    {},
+    { view: "compact" },
+    { content: fullMarkdown, task: { id: "W1", content: "- 冲突" } },
+    { task: { id: "W9", content: "- 进度：完成" }, view: "compact" },
+    { task: { id: "   ", content: "- 进度：完成" }, view: "compact" },
+    { task: { id: "W1 W2", content: "- 进度：完成" }, view: "compact" },
+    { task: { id: "W1", content: " \n " }, view: "compact" },
+    { task: { id: "W1", content: "- 进度：完成\n## W2：伪造同级" }, view: "compact" },
+  ]) {
+    const failed = await client.callTool({ name: "worker_plan_save", arguments: args });
+    assert.equal(failed.isError, true);
+    assert.deepEqual(service.context("owner-1").plan, afterBoth);
+  }
+
+  // Other owner scope cannot incrementally modify owner-1's plan.
+  service.registerOwner(
+    {
+      id: "plan-other",
+      parentSessionId: "plan-other-parent",
+      projectId: "project-1",
+      projectPath: project,
+      userId: null,
+      appServerInstanceId: "plan-other-app",
+      paused: false,
+    },
+    "plan-other-token",
+  );
+  const other = new Client({ name: "worker-plan-other", version: "1.0.0" });
+  await other.connect(
+    new StreamableHTTPClientTransport(host.url, {
+      requestInit: { headers: { authorization: "Bearer plan-other-token" } },
+    }),
+  );
+  t.after(() => other.close());
+  const crossScope = await other.callTool({
+    name: "worker_plan_save",
+    arguments: { task: { id: "W1", content: "- 跨作用域写入" }, view: "compact" },
+  });
+  assert.equal(crossScope.isError, true);
+  assert.deepEqual(service.context("owner-1").plan, afterBoth);
+
+  // Legacy schema (top-level required content + view only) rejects the nested task shape instead of overwriting.
+  const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+  const { z } = await import("zod");
+  let legacySaved = 0;
+  const legacyApp = express();
+  legacyApp.use(express.json());
+  legacyApp.post("/legacy-mcp", async (req, res) => {
+    const legacyServer = new McpServer({ name: "legacy-workers", version: "0.1.0" });
+    legacyServer.registerTool(
+      "worker_plan_save",
+      {
+        inputSchema: {
+          content: z.string().refine((value) => value.trim().length > 0, "计划内容不能为空"),
+          view: z.enum(["compact"]).optional(),
+        },
+      },
+      async ({ content }) => {
+        legacySaved += 1;
+        service.savePlan("owner-1", content);
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true }) }] };
+      },
+    );
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+    res.on("close", () => {
+      void transport.close();
+      void legacyServer.close();
+    });
+    await legacyServer.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  });
+  const legacyHttp = legacyApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => legacyHttp.once("listening", resolve));
+  t.after(() => new Promise<void>((resolve) => {
+    legacyHttp.closeAllConnections();
+    legacyHttp.close(() => resolve());
+  }));
+  const legacyPort = (legacyHttp.address() as { port: number }).port;
+  const legacyClient = new Client({ name: "worker-plan-legacy", version: "1.0.0" });
+  await legacyClient.connect(
+    new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${legacyPort}/legacy-mcp`)),
+  );
+  t.after(() => legacyClient.close());
+  const legacyRejected = await legacyClient.callTool({
+    name: "worker_plan_save",
+    arguments: { task: { id: "W1", content: "- 片段不应覆盖整份计划" }, view: "compact" },
+  });
+  assert.equal(legacyRejected.isError, true);
+  assert.equal(legacySaved, 0);
+  assert.deepEqual(service.context("owner-1").plan, afterBoth);
+});

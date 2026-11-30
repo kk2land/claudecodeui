@@ -5,64 +5,40 @@ description: 通过 MCP 委派 CloudCLI Worker 或管理已有 Worker，在用�
 
 # CloudCLI Worker 协调
 
-正常门槛是全局入口 `AGENTS.md` 的 CloudCLI Workers 引用块及其指向的 `CLOUDCLI-WORKERS.md`，分流、回退与角色要求以那里为准，本文只写通过门槛后的做法。
+有全局入口时，分流、回退、角色与等待以 `AGENTS.md` 指向的 `CLOUDCLI-WORKERS.md` 为唯一来源，本文只写通过门槛后的执行规则。
 
-只安装了本 skill 而没有该引用块时按以下短规则执行。不把补装脚本当作阻塞。
-
-- 用户明确指定的执行方式和委派范围优先。否则默认委派 Worker。主代理直接处理只限根据已有信息回答、一次明确查询即可确认，或在已知位置按明确指示做可直接核对的机械修改。
-- 技能被禁用、未启用，或 MCP 未连接、缺所需工具时，跳过本 skill，用普通工具直接完成原任务，不要求先配置 MCP。
-- 若当前轮的 `worker_context` 返回 `projectWorkers.enabled` 为 false，由主会话直接完成该轮任务。已接收的 Worker 可通过 MCP 查看和管理。
-- 已进入 Worker 流程后调用持续失败时，报告事实、原始错误与已尝试调用，不接管执行子任务，也不绕过 MCP 调用底层执行器。
-- 子 Worker 只做本次派发的任务，不递归派发、不 commit/merge/push、不清理 worktree。
+仅装本 skill 无该引用块时的最小回退（不以补装脚本为阻塞）：除用户指定或极简单任务（已有信息回答、单次查询、已知位置机械修改）外默认委派，主代理管方案/调度/review/验收，子 Worker 只做本轮任务、不递归派发、不 commit/merge/push、不清理 worktree；技能禁用/未启用、MCP 未连/缺工具或 `projectWorkers.enabled` 为 false 时直接用普通工具完成原任务（已有 Worker 仍用 MCP 管理），不要求先配 MCP；入流程后持续失败只报事实、原始错误与已试调用，不接管子任务也不绕过 MCP；派发接受后只剩等待即交还回合、由通知唤醒，不 sleep/轮询（`worker_wait` 仅用户要求同步等待时单次 ≤25 秒）。
 
 ## 计划与依赖
 
-- 决定委派后先调用一次 `worker_context`，同轮复用，范围变化或恢复上下文时刷新。仅看活动状态可传 `view: "compact"`。派发前确需并发、配置（`settings.configs`/`defaultConfigId`、兼容投影 `settings.enabled`/`roles`）、核对既有 Worker 的 `writePaths`，或恢复未掌握全文的计划时省略 `view` 读全量，并核对计划与实际状态。
-- 局部改动只有一个可独立验收的交付物时，用一个 Worker 和一条计划记录。复杂改动先列出可独立验收的交付，逐项写明最小写入范围、前置产物和验收条件。共享接口各指定一位负责人。
-- 共用工作区并行时，确认各项读取的输入稳定，写入、构建和测试互不干扰。需要隔离时，可从包含已验收前置产物的基线开独立 `worktree`。共享接口能先确定时，先交付最小数据约定和可用样例，其余工作可用模拟数据或 fixture 并行。重叠改动集中交给一人。
-- 依赖已就绪且彼此独立的任务同轮提交。达到并发上限时，调度器会把已提交的任务排队。
-- 复杂任务采用单 Worker 时，计划简述比较过的拆法及实际原因，例如具体依赖或协调成本高于收益。跨 Worker 联调只等待所需交付完成局部验收并进入集成工作区。指定 Worker 执行联调验证，主代理做最终验收。
-- 每个父会话与项目维护完整 Markdown 计划，记录目标、方案规模及审核依据、任务与依赖、cwd/基线/读写范围、验收条件、worker/run 标识、进度与证据、产物位置。用 `worker_plan_save({ content })` 整段替换保存，仅在调整、派发、验收、阻塞或返工时保存。保存只记录，不触发执行或验收。计划模式只形成方案，保存和派发都遵守当前会话模式与授权，仅启动已就绪任务。Worker 内要有任务所需工具与环境。新目标追加，完成项保留简短结论与证据。
-- 依赖须经主代理验收，且产物已进入下游 cwd 或 `baseRef` 才放行。验收时记录产物路径、确切 commit/baseRef（或已确认的下游 cwd 版本）与验证结果，确认下游可读后再派发。交接为每项依赖写清简短产物引用，可多项。独立 worktree 不自动同步，MCP 排队没有 `dependsOn`。
-- 并行任务出现需用户决定的事项时，在计划的可选“待决定”短节记录问题、建议和受影响 Worker/Run；合并向用户提问，答案只用于续接相关原 Worker，独立任务照常推进。模板与示例见 [计划记录与交接模板](references/workflows.md)。
+- 委派后先调一次 `worker_context`，同轮复用，范围变化或恢复上下文时刷新；仅看活动状态传 `view: "compact"`，需配置/并发、核对既有 `writePaths` 或恢复计划全文时省略 `view` 读全量并核对实际状态。
+- 单一可独立验收交付用一个 Worker 和一条计划记录；复杂改动先拆独立交付（写明最小 `writePaths`、前置产物、验收条件与共享接口唯一负责人），依赖就绪且独立的任务同轮提交（满额排队）；复杂任务用单 Worker 须在计划简述比较过的拆法及原因。共用工作区并行、隔离 `worktree`、共享契约先行、联调时机及并行“待决定”细则见 [workflows.md](references/workflows.md)。
+- 每个父会话与项目维护完整 Markdown 计划：记录目标、方案规模及审核依据、任务与依赖、cwd/基线/读写范围、验收条件、worker/run 标识、进度与证据、产物位置。初始化、增删任务或整体重排用 `worker_plan_save({ content, view: "compact" })` 整份替换；确认工具 schema 暴露 `task` 后，常规更新既有任务用 `worker_plan_save({ task: { id, content }, view: "compact" })` 严格按二级标题（如 `## W1：交付物`）仅更新该任务正文并保留标题与其他内容（正文不含 `#`/`##` 标题且代码围栏须闭合，子标题最低用 `###`；`W1` 等任务 ID 独立于 worker/run 标识，同份计划内避免重号）。仅在调整、派发、验收、阻塞或返工时保存；保存只记录，不触发执行或验收。计划模式只形成方案，保存与派发遵守当前模式和授权，仅启动已就绪任务，确保 Worker 具备所需工具与环境。新目标追加，完成项保留简短结论与证据。
+- 依赖须经主代理验收且产物已进入下游 cwd 或 `baseRef` 才放行；验收记清产物路径、确切 commit/`baseRef`（或已确认下游 cwd 版本）与验证结果，确认下游可读后再派发，交接附每项依赖的简短产物引用。独立 worktree 不自动同步，MCP 排队无 `dependsOn`。
 
 ## 方案审核
 
-- 只用于计划阶段形成的整体方案，不是每次改动的前置。在已授权的计划阶段、方案定稿前，向只读 `plan_review`（`writePaths: []`）提供方案、基线、约束和验收条件。中、大整体方案需要审核，实现和验收明确的小方案可免审。审核工具不可用时如实记录，按门槛回退，不把审核推迟为实施阶段的新门槛。
-- 审核交付须给出明确结论。发现问题时说明原因，并给出具体、可执行的调整建议。主代理在定稿时处理意见并记录结论，进入实施后复用已有结论。
-- 进入实施后，修复、需求调整、契约调整和集成问题由主代理协调开发、测试与代码审核，不补审方案。`plan_review` 审方案，`code_review` 审已完成代码与测试。用户明确指定的执行方式优先。规模判定或角色含义有疑问时读 [角色与配置路由](references/routing.md)。
+- 仅用于已授权计划阶段的整体方案定稿前，不是每次改动前置；向只读 `plan_review`（`writePaths: []`）提供方案、基线、约束与验收条件。中、大整体方案须审，实现和验收明确的小方案可免审；工具不可用时如实记录并按门槛回退，不推迟为实施门槛。
+- 审核须给明确结论，有问题说明原因及可执行调整建议；主代理定稿处理并记录，实施后复用。进入实施后，修复、需求/契约调整与集成问题由主代理协调开发、测试与 `code_review`，不补审方案（`plan_review` 审方案，`code_review` 审代码与测试）；用户明确指定优先。规模判定或角色含义见 [routing.md](references/routing.md)。
 
 ## 派发与续接
 
-- 先保存计划再派发，接受后回填 worker/run 标识。交接写清目标、范围与基线、验收、停止条件，以及本次任务的全局执行限制。已有事实直接提供，不要求 Worker 重查。模板已给出具体写法，需要时读 [计划记录与交接模板](references/workflows.md)。逐角色证据见模板；有答案续接原 Worker，长详情按需读取。
-- 每次启动/续接用新 `requestId`，仅同一操作和载荷重试时复用。不重复派发同一目标。新建任务按主要交付物标注单一 `taskRole`。带角色的新建使用内置职责和回报规则，交接不必重复。省略角色时可在交接中显式要求首句结论。`writePaths` 相对 cwd，只读为 `[]`。
-- `worker_start` 显式选 `workspace.mode`。`existing` 写入不重叠，`worktree` 隔离并可指定 `baseRef`。脏源默认拒绝，仅已授权、确认不依赖未提交改动且记录基线后用 `allowDirtySource: true`。
-- `worker_resume` 用原 workerId、cwd、home 和原生会话，不传 `taskRole`，模型/effort 沿用原 run 除非用户指定覆盖。只读任务不能续接为写入任务。其余范围或契约变化由主代理决定。续接只交接变化的部分。
-- 配置只在用户明确选择时传入，省略时按已启用配置路由。`type` 只是引擎过滤条件，不能替代配置。角色含义或配置选择有疑问时读 [角色与配置路由](references/routing.md)。
-- start 和 resume 默认都省略 `timeoutSeconds`，由所选配置决定硬超时。长任务按可验收阶段续接。仅当用户明确指定本轮硬超时（给出秒数或时长）时传秒数。用户明确要求本轮取消硬超时才传 `null`。预计时长、要求快审、等待窗口、软提醒都沿用默认硬超时。覆盖与 `null` 语义见 [角色与配置路由](references/routing.md)。提示词给出命令预算，长命令后台执行，单次同步等待不超过 60 秒。测试已报超时而进程未退出时，停止本任务自己的进程并保留日志。
+- 先保存计划再派发，接受后回填 worker/run 标识。交接写清目标、范围与基线、验收、停止条件、本轮限制及命令预算（长命令后台、单次同步等待 ≤60 秒、超时停本任务进程并留日志）；已有事实直接提供不让 Worker 重查。计划/交接模板与逐角色证据见 [workflows.md](references/workflows.md)。
+- 每次启动/续接用新 `requestId`，仅同操作同载荷重试复用；不重复派发同一目标。新建按主要交付物选单一 `taskRole`（沿用内置职责与短最终回报规则，交接不重复；省略角色须手写短最终回报约定）；`writePaths` 相对 cwd，只读为 `[]`。
+- `worker_start` 显式选 `workspace.mode`：`existing` 写入不重叠，`worktree` 隔离并可指定 `baseRef`；脏源默认拒绝，仅已授权、不依赖未提交改动且记录基线后传 `allowDirtySource: true`。
+- `worker_resume` 沿用原 workerId/cwd/home/原生会话与模型/effort（除非用户覆盖），不传 `taskRole` 且原样发送提示词，只交接变化部分并手写短最终回报约定（首非空行无 Markdown、≤240 字，`结论 … | 验证 … | 证据 …`）；只读任务不能续接为写入任务，其余范围或契约变化由主代理决定。有答案续接原 Worker，长详情按需读取。
+- 配置仅在用户明确选择时传入，省略按已启用配置路由，`type` 仅过滤引擎；`start`/`resume` 默认省略 `timeoutSeconds`（按配置硬超时，长任务按可验收阶段续接）。配置排序与超时覆盖/`null` 细则见 [routing.md](references/routing.md)。
 
 ## 视图与回包
 
-- 常规调用在工具 schema 提供 `view` 时传 `view: "compact"`，省略即原完整形状。start/resume 紧凑回 `workerId` 与 `runId`，即实际接受的运行。`worker_get` 紧凑仍有 Worker 记录和完整当前 run，只省略历史 runs 与已投递通知。
-- 需要计划全文、配置、历史 runs 或已投递通知时用原调用，按需重取全文。手上没有最新计划全文又要续写时先取完整 `worker_context`，再整份写回计划并保留未完成任务与依赖。
-- 旧调用仍用原参数和同一 `requestId`，不因视图改动请求。视图不可用或缺字段时按原调用重取。
+- 常规调用在 schema 支持 `view` 时传 `view: "compact"`（省略为完整）；`start`/`resume` 紧凑返回实际接受的 `workerId`/`runId`。
+- 常规单 Worker 状态查询用 `worker_get({workerId, view: "status"})`，只在兼容旧工具时回退 `compact`；定位证据后按需取 `compact`（含当前 run）或 `full`（省略 `view`，含历史 runs 与已投递通知）。
+- 确认 `worker_plan_save` schema 暴露 `task` 后，常规更新既有任务用 `worker_plan_save({ task: { id, content }, view: "compact" })`（旧工具无 `task` 时回退整份 `{ content }`）；仅在未知任务 ID、需整体重排或手上无最新全文须整份写回时，先读完整 `worker_context` 再整份写回，保留未完成任务与依赖。重试保持原参数与 `requestId`，视图不可用或缺字段时按回退视图或原调用重取。
 
-## 运行与验收
+## 运行、验收与清理
 
-- start/resume 接受即返回，可能排队。接受后继续推进任何未完成的独立工作。只剩等待时发简短状态并立即结束当前回合。Worker 在后台继续，下一次检查由 Worker 通知唤醒，不占住回合。不用原生 `clock.sleep`、shell `sleep`，也不反复 `worker_list`/`worker_get`/`worker_logs` 轮询等结果。新任务不自动 steer/取消原 Worker。
-- 需要查询时用 `worker_list`/`worker_get`，复用响应。按 `notifications[].id` 批量 `worker_ack`，重试复用 ID。`completed` 和 ack 都不代表验收。状态可单次检查，通知到达后的验收照常。`worker_wait` 仅限用户明确要求当前回合同步等待时的单次调用，最长 25 秒，不循环轮询保活。
-- 首次预算提醒默认 600 秒或 20 步，已投递后每 600 秒再提醒，未投递不叠加。提醒先作初筛，只有需核对当前 run 或产出时才 `worker_get`；是否干预仍看实际产出。`running`、步数和进程存活不算进展。有新有效产出就等下次自动提醒，软提醒不自动取消。
-- 验收核对实际 diff 和验证结果，证据用路径与结论表示，不采信自述摘要。按 run/stream/cursor 增量读 `worker_logs`，每次小页；查最近错误可按需 `tail: true` 读末尾，再用返回的 `nextCursor` 续读。日志不改变执行边界。集成后完成必要的最终验收。结论、证据与交接写回计划，未验证项明确标注，旧计划不证明 Worker 可续接。
-- 仅因新改动、失败或未决问题重跑。同一失败已在未修改基线复现时，记录限制并继续剩余交付，不重复完整测试。
-- 向用户报告改动、验证结果、阻塞项和 worker/run 标识。
-
-## 纠偏与停止
-
-- 偏离方向、持续无进展或重复无效工作时，对原 workerId 用 `worker_cancel(pause: false)`，确认停止后 `worker_resume` 说明偏差、保留结果、下一交付及检查/停止条件。
-- 反复无进展或 MCP 持续失败时，报告事实、原始错误与已尝试调用，停止派发。无新证据不重试。
-- 用户或宿主 Stop 后，等待明确继续再续接。unknown 或取消未确认不得续接，核实原生会话和进程已停止后才用 `worker_recover(notes, confirmedStopped: true)` 恢复，不重跑。
-- 普通问题在 Worker 范围内解决。改变范围、契约、验收或缺少依赖时返回事实与缺口，由主代理决定并更新计划。返工优先续接原 Worker。
-
-## 合并与清理
-
-主代理 review 和必要验证后按授权合并。插件创建的 worktree 合并后必须 `worker_cleanup`，须工作区干净、Worker 已停止且无其他任务占用。保留分支、原生会话和日志。清理后不可 resume，后续用 `worker_start` 新建。
+- `start`/`resume` 接受即返回（可能排队），新任务不自动 steer/取消原 Worker；查询复用响应，按 `notifications[].id` 批量 `worker_ack`（重试复用 ID），`completed` 与 `ack` 均不代表验收。
+- 完成通知含结论、验证状态与证据路径；主代理优先据此核对实际 diff 与验证证据（证据用路径与结论表示，不采信自述摘要），缺内容再按需取 `worker_get`（`compact`/省略 `view` 的 `full`）读详细 run，或按 `runId`/`stream`/`cursor` 小页读 `worker_logs`（近错可 `tail: true` 再按 `nextCursor` 续读；日志不改执行边界）。集成后完成最终验收，结论、证据与交接写回计划，未验证项明确标注，旧计划不证明可续接。
+- 仅因新改动、失败或未决问题重跑；未修改基线已复现的同一失败记录限制后继续剩余交付，不重复完整测试。向用户报告改动、验证结果、阻塞项与 worker/run 标识。
+- 预算软提醒先作初筛（不自动取消），需核对当前 run 查 `worker_get({workerId, view: "status"})`，仅新有效产出算进展。无进展/偏离确认停止后续接原 Worker；Stop 后等明确继续，`unknown` 或取消未确认禁续接，反复失败停派发不无据重试；超范围/契约/缺依赖交主代理决定。提醒机制与取消/恢复步骤见 [workflows.md](references/workflows.md)。
+- 主代理 review 与必要验证后按授权合并。插件创建的 worktree 合并后必须 `worker_cleanup`（须干净、已停止且无占用；保留分支、原生会话与日志；清理后不可 resume，后续用 `worker_start` 新建）。

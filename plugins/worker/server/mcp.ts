@@ -19,6 +19,12 @@ const viewField = z
   .enum(["compact"])
   .optional()
   .describe('省略返回完整形状；"compact" 只返回定位与验收所需字段');
+const workerGetViewField = z
+  .enum(["compact", "status"])
+  .optional()
+  .describe(
+    '省略返回完整形状；"status" 只返回定位、状态、进展、错误与待确认通知；"compact" 返回当前 worker 与待确认通知',
+  );
 const taskRoleValues = WORKER_TASK_ROLES.map((role) => role.value) as [
   WorkerTaskRole,
   ...WorkerTaskRole[],
@@ -86,6 +92,30 @@ function compactWorker(worker: WorkerRecord) {
 }
 
 /**
+ * Status projection for routine `worker_get({ view: "status" })` checks. Returns only locator,
+ * lifecycle status, progress, and error fields, omitting native paths, config/model settings,
+ * usage counters, run history, and full `finalText`.
+ */
+function statusWorker(worker: WorkerRecord) {
+  const run = worker.latestRun;
+  return {
+    id: worker.id,
+    taskName: run?.taskName ?? worker.taskName,
+    cwd: worker.cwd,
+    latestRun: run
+      ? {
+          id: run.id,
+          status: run.status,
+          startedAt: run.startedAt,
+          finishedAt: run.finishedAt,
+          error: run.error,
+          progress: run.progress,
+        }
+      : null,
+  };
+}
+
+/**
  * Compact outbox view. Delivered notifications are already consumed by the parent session, so
  * they are dropped; held, pending, and unknown deliveries stay visible with their owner scope.
  */
@@ -149,16 +179,51 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_plan_save",
     {
-      description: "保存当前父会话与项目的完整 Markdown 计划并替换原内容，记录任务、依赖、Worker/Run 关联与验收进度；只记录，不派发任务或自动验收",
+      description:
+        "保存当前父会话与项目的 Markdown 计划。整份替换传 {content,view?}；按任务增量更新传 {task:{id,content},view?}（与顶层 content 互斥，严格匹配对应 ## 任务标题并仅替换其正文、保留标题与其他内容，正文不含 #/## 标题且围栏须闭合，回包默认仅 updatedAt）；只记录，不派发任务或自动验收",
       inputSchema: {
-        content: z.string().refine((content) => content.trim().length > 0, "计划内容不能为空"),
+        content: z
+          .string()
+          .refine((value) => value.trim().length > 0, "计划内容不能为空")
+          .optional()
+          .describe("完整 Markdown 计划（与 task 互斥）"),
+        task: z
+          .object({
+            id: z
+              .string()
+              .refine(
+                (value) => {
+                  const trimmed = value.trim();
+                  return trimmed.length > 0 && !/\s/.test(trimmed);
+                },
+                "task.id 不能为空且不能包含空白字符",
+              )
+              .describe("唯一任务 ID（如 W1）"),
+            content: z
+              .string()
+              .refine((value) => value.trim().length > 0, "任务正文不能为空")
+              .describe("替换对应 ## 任务标题下的正文，不能包含 #/## 标题（最低用 ###）或未闭合代码围栏"),
+          })
+          .optional()
+          .describe("按任务增量更新（与顶层 content 互斥）"),
         view: viewField,
       },
     },
-    async ({ content, view }) => {
+    async ({ content, task, view }) => {
       try {
-        const plan = service.savePlan(ownerId, content);
-        return result(view === "compact" ? { updatedAt: plan.updatedAt } : plan);
+        if ((content !== undefined) === (task !== undefined)) {
+          return failure(
+            new WorkerFailure("INVALID_PLAN", "content 与 task 必须二选一且不能同时提供"),
+          );
+        }
+        const plan = task
+          ? service.savePlan(ownerId, task.content, task.id.trim())
+          : service.savePlan(ownerId, content!);
+        return result(
+          task !== undefined || view === "compact"
+            ? { updatedAt: plan.updatedAt }
+            : plan,
+        );
       } catch (error) {
         return failure(error);
       }
@@ -266,16 +331,21 @@ export function createWorkerMcpServer(
     "worker_get",
     {
       description: "读取一个 worker 及其运行记录与待确认通知；收到运行提醒先核对当前 run 与实际进展，收到终态检查 diff 与测试证据，不要反复轮询",
-      inputSchema: { workerId: z.string(), view: viewField },
+      inputSchema: { workerId: z.string(), view: workerGetViewField },
     },
     async ({ workerId, view }) => {
       try {
         const detail = service.get(workerId, ownerId);
         const notifications = service.notificationsForWorker(workerId, ownerId);
         return result(
-          view === "compact"
-            ? { worker: detail.worker, notifications: compactNotifications(notifications) }
-            : { ...detail, notifications },
+          view === "status"
+            ? {
+                worker: statusWorker(detail.worker),
+                notifications: compactNotifications(notifications),
+              }
+            : view === "compact"
+              ? { worker: detail.worker, notifications: compactNotifications(notifications) }
+              : { ...detail, notifications },
         );
       } catch (error) {
         return failure(error);

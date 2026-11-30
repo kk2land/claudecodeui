@@ -4,7 +4,7 @@ import test from "node:test";
 import { WorkerStore } from "../server/store.js";
 import { WorkerService } from "../server/service.js";
 import type { WorkerNotification } from "../shared/contracts.js";
-import { temporaryRoot } from "./helpers.js";
+import { createService, startInput, temporaryRoot, waitStatus } from "./helpers.js";
 
 function notification(
   id: string,
@@ -116,5 +116,92 @@ test("startup holds pending notifications for a persisted paused owner", (t) => 
   assert.throws(
     () => service.claimNotifications("owner-1", [], "paused"),
     /暂停/,
+  );
+});
+
+test("outbox terminal notifications pick the last structured line after progress text, keep short relative evidence intact, degrade unstructured results, and keep failure summary", async (t) => {
+  const root = temporaryRoot("worker-outbox-summary-");
+  const { service, env } = createService(t, root);
+
+  const shortLine =
+    "结论 已新增 status 视图 | 验证 node --test plugins/worker/tests/mcp.test.ts 通过 | 证据 plugins/worker/server/mcp.ts:295";
+  env.TEST_FINAL_TEXT = [
+    "Targeted regressions finished; waiting for typecheck...",
+    "Waiting for service.test.ts to complete...",
+    shortLine,
+    "",
+    "补充细节不进入通知窗口。",
+  ].join("\n");
+  const structured = await service.start(
+    "owner-1",
+    startInput({ taskName: "structured", taskRole: "development", requestId: "sum-1" }),
+  );
+  await waitStatus(service, structured.worker.id, ["completed"]);
+  assert.equal(
+    service.notifications().find((item) => item.runId === structured.run.id)?.summary,
+    shortLine,
+  );
+
+  const shortEvidence = "plugins/worker/server/mcp.ts:295, plugins/worker/server/service.ts:3989";
+  env.TEST_FINAL_TEXT = `Waiting for checks...\n结论 ${"长结论".repeat(50)} | 验证 ${"长验证".repeat(50)} | 证据 ${shortEvidence}`;
+  const overlong = await service.start(
+    "owner-1",
+    startInput({ taskName: "overlong", requestId: "sum-2" }),
+  );
+  await waitStatus(service, overlong.worker.id, ["completed"]);
+  const overlongSummary =
+    service.notifications().find((item) => item.runId === overlong.run.id)?.summary ?? "";
+  assert.ok(Array.from(overlongSummary).length <= 240);
+  assert.match(overlongSummary, /^结论 .+ \| 验证 .+ \| 证据 .+$/);
+  assert.ok(overlongSummary.endsWith(`| 证据 ${shortEvidence}`), "short relative evidence must not be clipped");
+
+  // ACP agent_message_chunk progress concatenated directly before the structured line without a newline.
+  env.TEST_FINAL_TEXT =
+    "Targeted regressions finished; waiting for typecheck...All checks passed." + shortLine;
+  const glued = await service.start(
+    "owner-1",
+    startInput({ taskName: "acp glued", taskRole: "development", requestId: "sum-glued" }),
+  );
+  await waitStatus(service, glued.worker.id, ["completed"]);
+  assert.equal(
+    service.notifications().find((item) => item.runId === glued.run.id)?.summary,
+    shortLine,
+  );
+
+  env.TEST_FINAL_TEXT =
+    `Waiting for checks without newline...结论 ${"长结论".repeat(50)} | 验证 ${"长验证".repeat(50)} | 证据 ${shortEvidence}`;
+  const gluedOverlong = await service.start(
+    "owner-1",
+    startInput({ taskName: "acp glued overlong", requestId: "sum-glued-overlong" }),
+  );
+  await waitStatus(service, gluedOverlong.worker.id, ["completed"]);
+  const gluedOverlongSummary =
+    service.notifications().find((item) => item.runId === gluedOverlong.run.id)?.summary ?? "";
+  assert.ok(Array.from(gluedOverlongSummary).length <= 240);
+  assert.match(gluedOverlongSummary, /^结论 .+ \| 验证 .+ \| 证据 .+$/);
+  assert.doesNotMatch(gluedOverlongSummary, /Waiting for checks/);
+  assert.ok(gluedOverlongSummary.endsWith(`| 证据 ${shortEvidence}`));
+
+  delete env.TEST_FINAL_TEXT;
+  const resumed = await service.resume("owner-1", {
+    workerId: structured.worker.id,
+    prompt: "无结构化输出",
+    requestId: "sum-3",
+  });
+  await waitStatus(service, structured.worker.id, ["completed"]);
+  assert.equal(
+    service.notifications().find((item) => item.runId === resumed.run.id)?.summary,
+    "结论 pi answer session-fixture-1 | 验证 未提供 | 证据 未提供",
+  );
+
+  env.TEST_SCENARIO = "fail";
+  const failed = await service.start(
+    "owner-1",
+    startInput({ taskName: "failed task", requestId: "sum-4" }),
+  );
+  await waitStatus(service, failed.worker.id, ["failed"]);
+  assert.equal(
+    service.notifications().find((item) => item.runId === failed.run.id)?.summary,
+    "failed task failed: fixture pi failure",
   );
 });

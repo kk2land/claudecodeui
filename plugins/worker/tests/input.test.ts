@@ -62,6 +62,7 @@ test("role start persists the built-in role prompt and resume uses only the new 
   const runId = worker.latestRun!.id;
   const launched = service.input(worker.id, { runId }).prompt ?? "";
   assert.match(launched, /^角色：代码审核。/);
+  assert.match(launched, /\n最终回复首个非空行.*结论 … \| 验证 … \| 证据 …/);
   assert.ok(launched.endsWith("\n\n审查改动"));
   assert.equal(
     fs.readFileSync(

@@ -100,7 +100,7 @@ if (scenario === "hangtree") {
   const message = {
     role: "assistant",
     stopReason: "stop",
-    content: [{ type: "text", text: "pi answer " + sessionId }],
+    content: [{ type: "text", text: process.env.TEST_FINAL_TEXT ?? ("pi answer " + sessionId) }],
     usage: process.env.TEST_USAGE_JSON
       ? JSON.parse(process.env.TEST_USAGE_JSON)
       : { input: 12, output: 5, cacheRead: 2, cacheWrite: 1, totalTokens: 20 },

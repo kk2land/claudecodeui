@@ -168,7 +168,7 @@ const TASK_ROLE_PROMPTS: Record<WorkerTaskRole, string> = {
 
 /** Shared closing line for every role prompt so acceptance evidence stays uniform. */
 const TASK_ROLE_REPORT =
-  "回报首句给结论或需主代理决定的具体问题。随后只给最少可核验证据。";
+  "最终回复首个非空行不加 Markdown，总长<=240字，严格按“结论 … | 验证 … | 证据 …”短写（未实测写未验证，证据写短相对路径或无），随后只给最少可核验证据。";
 
 /** Tool activity must survive the progress-save throttle so reminders see the active tool. */
 const TOOL_PROGRESS_PHASES = new Set([
@@ -2677,15 +2677,18 @@ export class WorkerService {
       item.delivery = "held";
       this.store.updateNotification(item);
     }
-    const summary = reminderSummary ?? (
-      runTaskName(worker, run) +
-      " " +
-      status +
-      (run.finalText
-        ? ": " + run.finalText.replace(/\s+/g, " ").slice(0, 240)
-        : run.error
-          ? ": " + run.error.message
-          : ""));
+    const summary =
+      reminderSummary ??
+      (status === "completed"
+        ? completedSummary(run)
+        : runTaskName(worker, run) +
+          " " +
+          status +
+          (run.finalText
+            ? ": " + run.finalText.replace(/\s+/g, " ").slice(0, 240)
+            : run.error
+              ? ": " + run.error.message
+              : ""));
     const notification: WorkerNotification = {
       id: randomUUID(),
       ownerId: worker.ownerId,
@@ -2976,11 +2979,28 @@ export class WorkerService {
   }
 
   /** Saves Markdown validated by the MCP boundary; ownership comes from the authenticated caller. */
-  savePlan(ownerId: string, content: string): WorkerPlan {
+  savePlan(ownerId: string, content: string, taskId?: string): WorkerPlan {
     const owner = this.requireOwner(ownerId);
-    const plan: WorkerPlan = { content, updatedAt: new Date(this.now()).toISOString() };
-    this.store.savePlan(owner.parentSessionId, owner.projectId, plan);
-    return plan;
+    if (taskId === undefined) {
+      const plan: WorkerPlan = { content, updatedAt: new Date(this.now()).toISOString() };
+      this.store.savePlan(owner.parentSessionId, owner.projectId, plan);
+      return plan;
+    }
+    return this.store.transaction(() => {
+      const existing = this.store.plan(owner.parentSessionId, owner.projectId);
+      if (!existing) {
+        throw new WorkerFailure(
+          "PLAN_NOT_FOUND",
+          "当前会话与项目尚无已保存计划，请先用 content 保存完整计划",
+        );
+      }
+      const plan: WorkerPlan = {
+        content: replacePlanTaskSection(existing.content, taskId, content),
+        updatedAt: new Date(this.now()).toISOString(),
+      };
+      this.store.savePlan(owner.parentSessionId, owner.projectId, plan);
+      return plan;
+    });
   }
 
   notificationsForWorker(
@@ -3970,6 +3990,32 @@ function runTaskName(worker: WorkerRecord, run: WorkerRun): string {
   return run.taskName ?? worker.taskName;
 }
 
+function clipSummary(text: string, limit: number): string {
+  const chars = Array.from(text);
+  return chars.length <= limit ? text : chars.slice(0, limit - 1).join("").trimEnd() + "…";
+}
+
+function completedSummary(run: WorkerRun): string {
+  const raw = run.finalText ?? "";
+  const lines = raw.split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim());
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    const matched = line.match(
+      /^.*结论\s+([^|\s][^|]*?)\s*\|\s*验证\s+([^|\s][^|]*?)\s*\|\s*证据\s+(\S.*?)$/,
+    );
+    if (!matched) continue;
+    const structured = `结论 ${matched[1]!} | 验证 ${matched[2]!} | 证据 ${matched[3]!}`;
+    if (Array.from(structured).length <= 240) return structured;
+    const evidence = clipSummary(matched[3]!, 90);
+    const rest = 225 - Array.from(evidence).length;
+    const conclusionCap = Math.ceil(rest / 2);
+    return `结论 ${clipSummary(matched[1]!, conclusionCap)} | 验证 ${clipSummary(matched[2]!, rest - conclusionCap)} | 证据 ${evidence}`;
+  }
+  const preview = raw.replace(/\s+/g, " ").trim();
+  const conclusion = preview ? clipSummary(preview, 200) : "无最终回复（仅运行结束）";
+  return `结论 ${conclusion} | 验证 未提供 | 证据 未提供`;
+}
+
 /**
  * Short title for a resume that supplied none: the prompt's first non-blank line, whitespace
  * collapsed and capped at 80 Unicode characters. The prompt itself is never rewritten.
@@ -3997,4 +4043,92 @@ function acpErrorText(error: unknown): string {
   if (data && typeof data === "object" && Object.keys(data).length === 0)
     return message;
   return message + " " + JSON.stringify(data);
+}
+
+type PlanHeading = { level: number; text: string; start: number; end: number; eol: string };
+type PlanScan = { headings: PlanHeading[]; openFenceStart: number | null };
+
+/** Scans ATX headings outside fenced code blocks (` ``` ` / ` ~~~ `), recording exact offsets and any unclosed fence start. */
+function scanPlanHeadings(markdown: string): PlanScan {
+  const headings: PlanHeading[] = [];
+  let fence: { char: string; len: number; start: number } | null = null;
+  for (const match of markdown.matchAll(/([^\r\n]*)(\r\n|\n|\r|$)/g)) {
+    const line = match[1]!;
+    const eol = match[2]!;
+    const start = match.index!;
+    if (line.length === 0 && eol.length === 0) break;
+    if (fence) {
+      const close = line.match(/^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (close && close[1]![0] === fence.char && close[1]!.length >= fence.len) fence = null;
+      continue;
+    }
+    const open = line.match(/^[ ]{0,3}(`{3,}|~{3,})/);
+    if (open && (open[1]![0] === "~" || !line.slice(open[0].length).includes("`"))) {
+      fence = { char: open[1]![0]!, len: open[1]!.length, start };
+      continue;
+    }
+    const heading = line.match(/^[ ]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*$/);
+    if (heading) {
+      const text = heading[2]!.replace(/[ \t]+#+[ \t]*$/, "").trim();
+      if (text) headings.push({ level: heading[1]!.length, text, start, end: start + line.length + eol.length, eol });
+    }
+  }
+  return { headings, openFenceStart: fence ? fence.start : null };
+}
+
+/** Replaces one unique level-2 task heading's body while preserving its heading, other sections, and EOLs. */
+function replacePlanTaskSection(existing: string, taskId: string, body: string): string {
+  const scanned = scanPlanHeadings(existing);
+  const matches = scanned.headings.filter(
+    (h) =>
+      h.level === 2 &&
+      (h.text === taskId ||
+        (h.text.startsWith(taskId) && /^[\s:：]/.test(h.text.slice(taskId.length)))),
+  );
+  if (matches.length === 0) {
+    throw new WorkerFailure("PLAN_TASK_NOT_FOUND", `计划中未找到任务标题：${taskId}`);
+  }
+  if (matches.length > 1) {
+    throw new WorkerFailure(
+      "PLAN_TASK_CONFLICT",
+      `计划中存在重复的任务标题（${matches.length} 处）：${taskId}`,
+    );
+  }
+  const target = matches[0]!;
+  const bodyScan = scanPlanHeadings(body);
+  if (bodyScan.openFenceStart !== null) {
+    throw new WorkerFailure(
+      "INVALID_PLAN_TASK_BODY",
+      "任务正文包含未闭合的代码围栏，已拒绝更新以避免影响后续内容",
+    );
+  }
+  if (bodyScan.headings.some((h) => h.level <= target.level)) {
+    throw new WorkerFailure(
+      "INVALID_PLAN_TASK_BODY",
+      `任务正文不能包含同级或上级标题（当前任务为 ${"#".repeat(target.level)}，子标题请从 ### 开始）`,
+    );
+  }
+  const next = scanned.headings.find((h) => h.start > target.start && h.level <= target.level);
+  const sectionEnd = next ? next.start : existing.length;
+  if (
+    scanned.openFenceStart !== null &&
+    scanned.openFenceStart >= target.end &&
+    scanned.openFenceStart < sectionEnd
+  ) {
+    throw new WorkerFailure(
+      "INVALID_PLAN",
+      `计划中任务 ${taskId} 正文存在未闭合的代码围栏，无法安全判定边界，请先用 content 全量保存修复`,
+    );
+  }
+  // Preserve blank lines immediately preceding the next sibling/parent heading (or EOF).
+  const bodySlice = existing.slice(target.end, sectionEnd);
+  const trailingBlanks = bodySlice.match(/(?:^|(?<=\n|\r(?!\n)))(?:[ \t]*(?:\r\n|\n|\r))+$/);
+  const suffixStart = Math.max(target.end, sectionEnd - (trailingBlanks ? trailingBlanks[0].length : 0));
+
+  const eol = target.eol || (existing.includes("\r\n") ? "\r\n" : "\n");
+  const normalizedBody = body.replace(/(?:\r\n|\r|\n)+$/, "").replace(/\r\n|\r|\n/g, eol);
+  const prefix = target.eol ? existing.slice(0, target.end) : existing.slice(0, target.end) + eol;
+  const suffix = existing.slice(suffixStart);
+  const trailingEol = suffix.length > 0 || /[\r\n]$/.test(existing) ? eol : "";
+  return prefix + normalizedBody + trailingEol + suffix;
 }
