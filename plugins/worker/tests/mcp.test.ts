@@ -964,7 +964,7 @@ test('worker_get view:"status" is worker_get-only, omits heavy fields, and prese
   const { service, env } = createService(t, root, {
     TEST_SCENARIO: "hold",
     TEST_RELEASE_FILE: releaseFile,
-    TEST_FINAL_TEXT: `Waiting for checks...\n${summaryLine}\n\n补充细节不进入 status 视图。`,
+    TEST_FINAL_TEXT: `${summaryLine}\n\nWaiting for checks...\n补充细节不进入 status 视图。`,
   });
   const host = await mcpServer(service, "owner-token");
   t.after(host.close);

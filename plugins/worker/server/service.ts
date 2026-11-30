@@ -168,7 +168,7 @@ const TASK_ROLE_PROMPTS: Record<WorkerTaskRole, string> = {
 
 /** Shared closing line for every role prompt so acceptance evidence stays uniform. */
 const TASK_ROLE_REPORT =
-  "最终回复首个非空行不加 Markdown，总长<=240字，严格按“结论 … | 验证 … | 证据 …”短写（未实测写未验证，证据写短相对路径或无），随后只给最少可核验证据。";
+  "最终回复首个非空行不加 Markdown，严格按“结论 … | 验证 … | 证据 …”短写（未实测写未验证，证据写短相对路径或无）；正文按需补充验收所需信息。";
 
 /** Tool activity must survive the progress-save throttle so reminders see the active tool. */
 const TOOL_PROGRESS_PHASES = new Set([
@@ -4003,24 +4003,22 @@ function clipSummary(text: string, limit: number): string {
 }
 
 function completedSummary(run: WorkerRun): string {
-  const raw = run.finalText ?? "";
-  const lines = raw.split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim());
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!;
-    const matched = line.match(
-      /^.*结论\s+([^|\s][^|]*?)\s*\|\s*验证\s+([^|\s][^|]*?)\s*\|\s*证据\s+(\S.*?)$/,
-    );
-    if (!matched) continue;
-    const structured = `结论 ${matched[1]!} | 验证 ${matched[2]!} | 证据 ${matched[3]!}`;
-    if (Array.from(structured).length <= 240) return structured;
-    const evidence = clipSummary(matched[3]!, 90);
-    const rest = 225 - Array.from(evidence).length;
-    const conclusionCap = Math.ceil(rest / 2);
-    return `结论 ${clipSummary(matched[1]!, conclusionCap)} | 验证 ${clipSummary(matched[2]!, rest - conclusionCap)} | 证据 ${evidence}`;
+  // Only the first non-blank line is the report; a later format example or decoy must not replace it.
+  const first = (run.finalText ?? "").trimStart().split(/\r?\n/, 1)[0] ?? "";
+  const line = first.replace(/\s+/g, " ").trim();
+  const matched = line.match(
+    /^.*结论\s+([^|\s][^|]*?)\s*\|\s*验证\s+([^|\s][^|]*?)\s*\|\s*证据\s+(\S.*?)$/,
+  );
+  if (!matched) {
+    const conclusion = line ? clipSummary(line, 200) : "无最终回复（仅运行结束）";
+    return `结论 ${conclusion} | 验证 未提供 | 证据 未提供`;
   }
-  const preview = raw.replace(/\s+/g, " ").trim();
-  const conclusion = preview ? clipSummary(preview, 200) : "无最终回复（仅运行结束）";
-  return `结论 ${conclusion} | 验证 未提供 | 证据 未提供`;
+  const structured = `结论 ${matched[1]!} | 验证 ${matched[2]!} | 证据 ${matched[3]!}`;
+  if (Array.from(structured).length <= 240) return structured;
+  const evidence = clipSummary(matched[3]!, 90);
+  const rest = 225 - Array.from(evidence).length;
+  const conclusionCap = Math.ceil(rest / 2);
+  return `结论 ${clipSummary(matched[1]!, conclusionCap)} | 验证 ${clipSummary(matched[2]!, rest - conclusionCap)} | 证据 ${evidence}`;
 }
 
 /**

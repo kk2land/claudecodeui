@@ -119,19 +119,17 @@ test("startup holds pending notifications for a persisted paused owner", (t) => 
   );
 });
 
-test("outbox terminal notifications pick the last structured line after progress text, keep short relative evidence intact, degrade unstructured results, and keep failure summary", async (t) => {
+test("outbox terminal notifications read only the first non-blank line, keep short relative evidence intact, degrade unstructured results, and keep failure summary", async (t) => {
   const root = temporaryRoot("worker-outbox-summary-");
   const { service, env } = createService(t, root);
 
   const shortLine =
     "结论 已新增 status 视图 | 验证 node --test plugins/worker/tests/mcp.test.ts 通过 | 证据 plugins/worker/server/mcp.ts:295";
-  env.TEST_FINAL_TEXT = [
-    "Targeted regressions finished; waiting for typecheck...",
-    "Waiting for service.test.ts to complete...",
-    shortLine,
-    "",
-    "补充细节不进入通知窗口。",
-  ].join("\n");
+  const decoyLine =
+    "结论 诱饵行 | 验证 不应选中 | 证据 不应选中";
+  // Blank prefix is ignored; a later structured-looking body line must not replace the report.
+  env.TEST_FINAL_TEXT = ["", "   ", shortLine, "", decoyLine, "补充细节：" + "正文内容".repeat(80)].join("\n");
+  assert.ok(Array.from(env.TEST_FINAL_TEXT).length > 240);
   const structured = await service.start(
     "owner-1",
     startInput({ taskName: "structured", taskRole: "development", requestId: "sum-1" }),
@@ -141,9 +139,14 @@ test("outbox terminal notifications pick the last structured line after progress
     service.notifications().find((item) => item.runId === structured.run.id)?.summary,
     shortLine,
   );
+  // The full reply stays readable from the run record even though the notice is one line.
+  assert.equal(
+    service.get(structured.worker.id).runs.find((item) => item.id === structured.run.id)?.finalText,
+    env.TEST_FINAL_TEXT,
+  );
 
   const shortEvidence = "plugins/worker/server/mcp.ts:295, plugins/worker/server/service.ts:3989";
-  env.TEST_FINAL_TEXT = `Waiting for checks...\n结论 ${"长结论".repeat(50)} | 验证 ${"长验证".repeat(50)} | 证据 ${shortEvidence}`;
+  env.TEST_FINAL_TEXT = `结论 ${"长结论".repeat(50)} | 验证 ${"长验证".repeat(50)} | 证据 ${shortEvidence}`;
   const overlong = await service.start(
     "owner-1",
     startInput({ taskName: "overlong", requestId: "sum-2" }),
@@ -181,6 +184,29 @@ test("outbox terminal notifications pick the last structured line after progress
   assert.match(gluedOverlongSummary, /^结论 .+ \| 验证 .+ \| 证据 .+$/);
   assert.doesNotMatch(gluedOverlongSummary, /Waiting for checks/);
   assert.ok(gluedOverlongSummary.endsWith(`| 证据 ${shortEvidence}`));
+
+  // An unstructured first line degrades instead of borrowing a structured line from the body.
+  env.TEST_FINAL_TEXT = ["Waiting for checks; details below.", decoyLine, "补充细节"].join("\n");
+  const decoy = await service.start(
+    "owner-1",
+    startInput({ taskName: "decoy", taskRole: "development", requestId: "sum-decoy" }),
+  );
+  await waitStatus(service, decoy.worker.id, ["completed"]);
+  assert.equal(
+    service.notifications().find((item) => item.runId === decoy.run.id)?.summary,
+    "结论 Waiting for checks; details below. | 验证 未提供 | 证据 未提供",
+  );
+
+  env.TEST_FINAL_TEXT = "";
+  const empty = await service.start(
+    "owner-1",
+    startInput({ taskName: "empty", requestId: "sum-empty" }),
+  );
+  await waitStatus(service, empty.worker.id, ["completed"]);
+  assert.equal(
+    service.notifications().find((item) => item.runId === empty.run.id)?.summary,
+    "结论 无最终回复（仅运行结束） | 验证 未提供 | 证据 未提供",
+  );
 
   delete env.TEST_FINAL_TEXT;
   const resumed = await service.resume("owner-1", {
