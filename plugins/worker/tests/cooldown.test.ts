@@ -1359,7 +1359,6 @@ test("resume keeps the run's effort, so only a matching pool may stand in", asyn
   const root = temporaryRoot("worker-agy-effort-resume-");
   const payloadFile = path.join(root, "usage.json");
   const now = Date.parse("2026-11-27T10:00:00Z");
-  const resetGemini = new Date(now + 2 * 3600 * 1000).toISOString();
   writeUsage(payloadFile, [
     { name: "Gemini Models", buckets: [quotaBucket("5h", 1), quotaBucket("weekly", 1)] },
     {
