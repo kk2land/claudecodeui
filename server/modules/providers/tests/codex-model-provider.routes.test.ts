@@ -73,6 +73,39 @@ test('GET /codex/model-providers serves the service directory unchanged', async 
   }
 });
 
+test('GET /codex/model-providers/:modelProvider/models forwards only the gateway opt-in', async (t) => {
+  const models = t.mock.method(codexModelProviderService, 'models', async (id: string, source?: 'gateway') => ({
+    modelProvider: id,
+    models: source === 'gateway' ? ['auto/deepseek-v4.1-flash'] : ['gpt-6.2-sol'],
+    items: [],
+  }));
+  try {
+    await withServer(async (baseUrl) => {
+      const gateway = await fetch(`${baseUrl}/alpha/models?source=gateway`);
+      assert.equal(gateway.status, 200);
+      assert.deepEqual(await gateway.json(), {
+        success: true,
+        data: { modelProvider: 'alpha', models: ['auto/deepseek-v4.1-flash'], items: [] },
+      });
+      // Every other caller, including an unknown source, keeps the native branch.
+      for (const query of ['', '?source=other']) {
+        const native = await fetch(`${baseUrl}/alpha/models${query}`);
+        assert.equal(native.status, 200);
+        assert.deepEqual(await native.json(), {
+          success: true,
+          data: { modelProvider: 'alpha', models: ['gpt-6.2-sol'], items: [] },
+        });
+      }
+      assert.deepEqual(
+        models.mock.calls.map((call) => call.arguments),
+        [['alpha', 'gateway'], ['alpha', undefined], ['alpha', undefined]],
+      );
+    });
+  } finally {
+    models.mock.restore();
+  }
+});
+
 test('PUT /codex/model-providers/default trims the id and validates the body once', async (t) => {
   const setDefault = t.mock.method(codexModelProviderService, 'setDefault', async () => ({
     ...directory, defaultProvider: 'alpha',

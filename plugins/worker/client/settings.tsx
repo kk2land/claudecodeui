@@ -15,6 +15,7 @@ import type {
   AgyQuotaBucket,
   AgyQuotaSnapshot,
   CodexModelsDirectory,
+  CodexServiceModelCatalog,
   PiModelCatalog,
   WorkerConfig,
   WorkerConfigUsage,
@@ -241,7 +242,7 @@ type CatalogView = {
   codex: WorkerModelCatalog | null;
   pi: PiModelCatalog | null;
   codexDirectory: CodexModelsDirectory | null;
-  codexModels: Record<string, Loadable<string[]>>;
+  codexModels: Record<string, Loadable<CodexServiceModelCatalog>>;
   errors: {
     agy?: string;
     pi?: string;
@@ -344,11 +345,13 @@ export function SettingsView({
   const [codexCatalog, setCodexCatalog] = useState<Loadable<WorkerModelCatalog>>(loading());
   const [piCatalog, setPiCatalog] = useState<Loadable<PiModelCatalog>>(loading());
   const [codexDirectory, setCodexDirectory] = useState<Loadable<CodexModelsDirectory>>(loading());
-  const [codexModels, setCodexModels] = useState<Record<string, Loadable<string[]>>>({});
+  const [codexModels, setCodexModels] = useState<
+    Record<string, Loadable<CodexServiceModelCatalog>>
+  >({});
   // Mirrors codexModels so the fetch effect can decide from the latest cache without
   // re-running on every response, and request tokens stop a stale response from overwriting
   // the result of a later explicit retry.
-  const codexModelsRef = useRef<Record<string, Loadable<string[]>>>({});
+  const codexModelsRef = useRef<Record<string, Loadable<CodexServiceModelCatalog>>>({});
   const providerRequestTokens = useRef<Record<string, number>>({});
   const [agyAttempt, setAgyAttempt] = useState(0);
   const [projectAttempt, setProjectAttempt] = useState(0);
@@ -502,7 +505,7 @@ export function SettingsView({
   );
   useEffect(() => {
     const inFlight = inFlightProviders.current;
-    const write = (id: string, entry: Loadable<string[]>, token: number) => {
+    const write = (id: string, entry: Loadable<CodexServiceModelCatalog>, token: number) => {
       if (providerRequestTokens.current[id] !== token) return;
       const next = { ...codexModelsRef.current, [id]: entry };
       codexModelsRef.current = next;
@@ -516,8 +519,8 @@ export function SettingsView({
       providerRequestTokens.current[id] = token;
       inFlight.add(id);
       write(id, { status: "loading", value: null, error: "" }, token);
-      readCodexProviderModels(host, id)
-        .then((value) => write(id, { status: "ready", value: value.models, error: "" }, token))
+      readCodexProviderModels(host, id, "gateway")
+        .then((value) => write(id, { status: "ready", value, error: "" }, token))
         .catch((error) =>
           write(id, { status: "error", value: null, error: String(error) }, token),
         )

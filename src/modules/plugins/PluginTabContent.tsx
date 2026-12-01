@@ -326,11 +326,11 @@ export default function PluginTabContent({
           /** Opens the writable session in the app; resident details link to it for input. */
           openSession,
 
-          async codexModelProviderModels(modelProvider: string): Promise<unknown> {
+          async codexModelProviderModels(modelProvider: string, source?: "gateway"): Promise<unknown> {
             if (typeof modelProvider !== 'string' || !modelProvider.trim()) {
               throw new Error('A model provider id is required');
             }
-            const res = await api.providers.codexModelProviderModels(modelProvider);
+            const res = await api.providers.codexModelProviderModels(modelProvider, source);
             if (!res.ok) {
               throw new Error(`Failed to load models for "${modelProvider}" (HTTP ${res.status})`);
             }

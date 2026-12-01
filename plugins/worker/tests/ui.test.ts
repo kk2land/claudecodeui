@@ -367,7 +367,7 @@ type Mode = {
   settings?: (body: unknown) => unknown;
   models?: (provider: "codex") => Promise<unknown>;
   codexProviders?: () => Promise<unknown>;
-  codexProviderModels?: (modelProvider: string) => Promise<unknown>;
+  codexProviderModels?: (modelProvider: string, source?: "gateway") => Promise<unknown>;
   piCatalog?: () => Promise<unknown>;
   agyCatalog?: () => Promise<unknown>;
   agyQuota?: () => Promise<unknown> | unknown;
@@ -1153,6 +1153,107 @@ test("DOM: default Codex service resolves defaultProvider while explicit service
   }
 });
 
+test("DOM: Codex gateway models stay exact and native hidden rows stay hidden", async () => {
+  const requested: Array<{ id: string; source?: string }> = [];
+  const mounted = await mountPlugin({
+    codexProviderModels: async (id, source) => {
+      requested.push({ id, source });
+      if (id !== "magpie")
+        return { modelProvider: id, models: CODEX_SERVICE_MODELS[id] ?? [] };
+      return {
+        modelProvider: id,
+        models: [
+          "openai/gpt-6.2-sol",
+          "auto/deepseek-v4.1-flash",
+          "opencode-go/glm-5.3",
+        ],
+        items: [
+          {
+            value: "openai/gpt-6.2-sol",
+            label: "GPT-6.2 Sol",
+            effort: {
+              values: [{ value: "low" }, { value: "high" }, { value: "max" }],
+            },
+          },
+          {
+            value: "auto/deepseek-v4.1-flash",
+            label: "DeepSeek V4.1 Flash",
+            effort: { values: [{ value: "high" }] },
+          },
+          { value: "opencode-go/glm-5.3", label: "GLM 5.3" },
+          // Native hidden rows arrive in `items` but never in `models`; they stay out.
+          {
+            value: "gpt-daybreak-blue-latest",
+            label: "Daybreak Blue",
+            hidden: true,
+            effort: { values: [{ value: "low" }, { value: "high" }] },
+          },
+        ],
+      };
+    },
+  });
+  try {
+    await openSettings(mounted);
+    const codexProvider = byLabel(
+      mounted.container,
+      "配置 3 Codex 模型服务",
+    ) as HTMLSelectElement;
+    const codexModel = byLabel(mounted.container, "配置 3 模型") as HTMLSelectElement;
+    const codexReasoning = byLabel(
+      mounted.container,
+      "配置 3 reasoning",
+    ) as HTMLSelectElement;
+    await waitFor(
+      () => optionValues(codexModel).includes("opencode-go/glm-5.3"),
+      "网关模型目录",
+    );
+    assert.deepEqual(optionValues(codexModel), [
+      "",
+      "openai/gpt-6.2-sol",
+      "auto/deepseek-v4.1-flash",
+      "opencode-go/glm-5.3",
+    ]);
+    const labels = optionLabels(codexModel);
+    assert.equal(labels[1], "GPT-6.2 Sol");
+    assert.equal(labels[2], "DeepSeek V4.1 Flash");
+    assert.equal(labels[3], "GLM 5.3");
+    assert.ok(!optionValues(codexModel).includes("gpt-daybreak-blue-latest"));
+
+    // The gateway's own reasoning levels and exact id flow into the saved config.
+    await typeInto(codexModel, "auto/deepseek-v4.1-flash");
+    await waitFor(
+      () => optionValues(codexReasoning).includes("high"),
+      "网关 reasoning",
+    );
+    assert.deepEqual(optionValues(codexReasoning), ["", "high"]);
+    await typeInto(codexReasoning, "high");
+    await waitFor(() => !button(mounted.container, "保存设置").disabled, "可保存");
+    button(mounted.container, "保存设置").click();
+    await waitFor(() => callsTo(mounted, "/settings").length === 1, "保存网关模型");
+    const body = callsTo(mounted, "/settings")[0]!.body as {
+      configs: Array<Record<string, any>>;
+    };
+    const codex = body.configs.find((config) => config.name === "Codex default")!;
+    assert.equal(codex.model, "auto/deepseek-v4.1-flash");
+    assert.equal(codex.effort, "high");
+
+    // Switching to OpenAI drops every magpie row; its own service list replaces them.
+    await typeInto(codexProvider, "openai");
+    await waitFor(
+      () => optionValues(codexModel).includes("gpt-6-mini"),
+      "切换服务",
+    );
+    assert.deepEqual(optionValues(codexModel), ["", "gpt-6-sol", "gpt-6-mini"]);
+    assert.ok(!optionValues(codexModel).includes("auto/deepseek-v4.1-flash"));
+    assert.deepEqual(requested, [
+      { id: "magpie", source: "gateway" },
+      { id: "openai", source: "gateway" },
+    ]);
+  } finally {
+    mounted.unmount();
+  }
+});
+
 test("DOM: Codex service errors stay on their own card and late responses never refill another menu", async () => {
   const pending = new Map<
     string,
@@ -1316,6 +1417,7 @@ test("DOM: catalog failures stay local, keep stored values and retry in place", 
   let modelsFail = true;
   let agyFail = true;
   let piFail = true;
+  let providerFail = true;
   const settings = snapshot().settings as Record<string, any>;
   settings.configs = configDefaults();
   settings.configs[0] = {
@@ -1355,6 +1457,10 @@ test("DOM: catalog failures stay local, keep stored values and retry in place", 
     codexProviders: async () => {
       throw new Error("directory down");
     },
+    codexProviderModels: async () => {
+      if (providerFail) throw new Error("gateway down");
+      return { modelProvider: "magpie", models: ["magpie-1"] };
+    },
   });
   try {
     await openSettings(mounted);
@@ -1365,6 +1471,14 @@ test("DOM: catalog failures stay local, keep stored values and retry in place", 
         ),
       "目录错误",
     );
+    // A failed configured gateway reports its own error and offers no native
+    // template; only the saved model stays selectable on that card.
+    await waitFor(() => textOf(mounted.container).includes("gateway down"), "服务错误");
+    const codexModel = byLabel(mounted.container, "配置 3 模型") as HTMLSelectElement;
+    assert.deepEqual(optionValues(codexModel), ["", "legacy-codex"]);
+    assert.ok(!optionValues(codexModel).includes("gpt-6-sol"));
+    assert.ok(optionLabels(codexModel).includes("legacy-codex（当前已保存）"));
+
     // Stored values are still selected and only saving edits must not drop them.
     assert.equal(
       (byLabel(mounted.container, "配置 3 模型") as HTMLSelectElement).value,
@@ -1407,6 +1521,7 @@ test("DOM: catalog failures stay local, keep stored values and retry in place", 
     modelsFail = false;
     agyFail = false;
     piFail = false;
+    providerFail = false;
     const retries = retryButtons(mounted.container);
     assert.ok(retries.length >= 4);
     for (const retry of retries) retry.click();
@@ -1417,6 +1532,12 @@ test("DOM: catalog failures stay local, keep stored values and retry in place", 
         ),
       "agy 目录恢复",
     );
+    await waitFor(
+      () => optionValues(codexModel).includes("magpie-1"),
+      "网关目录恢复",
+    );
+    // Retrying the gateway keeps the stored model selected.
+    assert.equal(codexModel.value, "legacy-codex");
     // Recovering the directory never rewrites the stored id into a listed one.
     assert.equal(
       (byLabel(mounted.container, "配置 1 模型") as HTMLSelectElement).value,

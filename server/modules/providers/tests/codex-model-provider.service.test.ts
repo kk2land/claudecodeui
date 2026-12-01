@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 
 import { CodexModelProviderService } from '@/modules/providers/list/codex/codex-model-provider.service.js';
@@ -138,6 +141,241 @@ test('models() aggregates every native page and keeps hidden rows out of the pic
     { method: 'model/list', params: { modelProvider: 'alpha', includeHidden: true } },
     { method: 'model/list', params: { modelProvider: 'alpha', includeHidden: true, cursor: 'page-2' } },
   ]);
+});
+
+test('models(source gateway) reads the configured gateway catalog with its auth', async () => {
+  const seen: Array<{ url?: string; authorization?: string; header?: string }> = [];
+  const gateway = createServer((req, res) => {
+    seen.push({
+      url: req.url,
+      header: req.headers['x-gateway'] as string | undefined,
+      authorization: req.headers.authorization
+    });
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({
+      data: [
+        {
+          id: 'openai/gpt-6.2-sol', display_name: 'GPT-6.2 Sol',
+          magpie_label: 'GPT-6.2 Sol · OpenAI',
+          reasoning_levels: ['low', 'high', 'max'],
+        },
+        {
+          id: 'auto/deepseek-v4-pro', display_name: 'DeepSeek V4 Pro',
+          magpie_label: 'DeepSeek V4 Pro · routing group', reasoning_levels: ['low', 'high'],
+        },
+        {
+          id: 'opencode-go/deepseek-v4-pro', display_name: 'DeepSeek V4 Pro',
+          magpie_label: 'DeepSeek V4 Pro · OpenCode Go', reasoning_levels: ['low', 'high'],
+        },
+        { id: 'opencode-go/glm-5.3', display_name: 'GLM 5.3' },
+      ],
+      has_more: false,
+    }));
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  const { port } = gateway.address() as AddressInfo;
+  const { client, calls } = scriptedClient((method) => {
+    assert.equal(method, 'config/read');
+    return {
+      config: {
+        model_providers: {
+          magpie: {
+            base_url: `http://127.0.0.1:${port}/v1?region=eu`,
+            wire_api: 'responses',
+            experimental_bearer_token: 'test-token',
+            http_headers: { 'X-Gateway': 'yes' },
+          },
+        },
+      },
+    };
+  });
+  try {
+    assert.deepEqual(await new CodexModelProviderService(client).models('magpie', 'gateway'), {
+      modelProvider: 'magpie',
+      // The exact gateway ids stay namespaced; no native fallback model sneaks in.
+      models: [
+        'openai/gpt-6.2-sol',
+        'auto/deepseek-v4-pro',
+        'opencode-go/deepseek-v4-pro',
+        'opencode-go/glm-5.3',
+      ],
+      // Only the safe picker DTO leaves the service: no gateway credentials or extra fields.
+      items: [
+        {
+          value: 'openai/gpt-6.2-sol', label: 'GPT-6.2 Sol · OpenAI',
+          effort: { values: [{ value: 'low' }, { value: 'high' }, { value: 'max' }] },
+          isDefault: false, hidden: false,
+        },
+        {
+          value: 'auto/deepseek-v4-pro', label: 'DeepSeek V4 Pro · routing group',
+          effort: { values: [{ value: 'low' }, { value: 'high' }] },
+          isDefault: false, hidden: false,
+        },
+        {
+          value: 'opencode-go/deepseek-v4-pro', label: 'DeepSeek V4 Pro · OpenCode Go',
+          effort: { values: [{ value: 'low' }, { value: 'high' }] },
+          isDefault: false, hidden: false,
+        },
+        { value: 'opencode-go/glm-5.3', label: 'GLM 5.3', isDefault: false, hidden: false },
+      ],
+    });
+  } finally {
+    await new Promise<void>((resolve) => gateway.close(() => resolve()));
+  }
+  assert.deepEqual(seen, [{
+    url: '/v1/models?region=eu', authorization: 'Bearer test-token', header: 'yes',
+  }]);
+  assert.deepEqual(calls, [{ method: 'config/read', params: {} }]);
+});
+
+test('models(source gateway) keeps a successful empty catalog empty', async () => {
+  const gateway = createServer((_req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ data: [], has_more: false }));
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  const { port } = gateway.address() as AddressInfo;
+  const { client, calls } = scriptedClient((method) => {
+    assert.equal(method, 'config/read');
+    return {
+      config: {
+        model_providers: { alpha: { base_url: `http://127.0.0.1:${port}/v1` } },
+      },
+    };
+  });
+  try {
+    assert.deepEqual(await new CodexModelProviderService(client).models('alpha', 'gateway'), {
+      modelProvider: 'alpha', models: [], items: [],
+    });
+  } finally {
+    await new Promise<void>((resolve) => gateway.close(() => resolve()));
+  }
+  // A valid empty gateway catalog is authoritative; native model/list is not consulted.
+  assert.deepEqual(calls, [{ method: 'config/read', params: {} }]);
+});
+
+test('models(source gateway) reports a gateway listing failure instead of the native catalog', async () => {
+  const gateway = createServer((_req, res) => {
+    res.statusCode = 503;
+    res.end('unavailable');
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  const { port } = gateway.address() as AddressInfo;
+  const { client, calls } = scriptedClient((method) => {
+    assert.equal(method, 'config/read');
+    return {
+      config: {
+        model_providers: { alpha: { base_url: `http://127.0.0.1:${port}/v1` } },
+      },
+    };
+  });
+  try {
+    await assert.rejects(new CodexModelProviderService(client).models('alpha', 'gateway'), {
+      code: 'CODEX_MODEL_CATALOG_UNAVAILABLE',
+      statusCode: 502,
+      message: 'The configured gateway did not return its model catalog.',
+    });
+  } finally {
+    await new Promise<void>((resolve) => gateway.close(() => resolve()));
+  }
+  // A configured gateway never falls back to native model/list.
+  assert.deepEqual(calls.map((call) => call.method), ['config/read']);
+});
+
+test('models(source gateway) rejects unreadable, unreachable and broken-config gateway reads', async () => {
+  const gateway = createServer((_req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ data: 'not-a-list' }));
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  const { port } = gateway.address() as AddressInfo;
+  const { client, calls } = scriptedClient((method) => {
+    assert.equal(method, 'config/read');
+    return {
+      config: {
+        model_providers: { alpha: { base_url: `http://127.0.0.1:${port}/v1` } },
+      },
+    };
+  });
+  try {
+    await assert.rejects(new CodexModelProviderService(client).models('alpha', 'gateway'), {
+      code: 'CODEX_MODEL_CATALOG_UNAVAILABLE', statusCode: 502,
+    });
+  } finally {
+    await new Promise<void>((resolve) => gateway.close(() => resolve()));
+  }
+  assert.deepEqual(calls.map((call) => call.method), ['config/read']);
+
+  // The closed port stands in for a network failure or a timed-out listing.
+  const offline = scriptedClient((method) => {
+    assert.equal(method, 'config/read');
+    return {
+      config: {
+        model_providers: { alpha: { base_url: `http://127.0.0.1:${port}/v1` } },
+      },
+    };
+  });
+  await assert.rejects(new CodexModelProviderService(offline.client).models('alpha', 'gateway'), {
+    code: 'CODEX_MODEL_CATALOG_UNAVAILABLE', statusCode: 502,
+  });
+  assert.deepEqual(offline.calls.map((call) => call.method), ['config/read']);
+
+  const unreadableConfig = scriptedClient(() => { throw new Error('config unreadable token=secret'); });
+  await assert.rejects(
+    new CodexModelProviderService(unreadableConfig.client).models('alpha', 'gateway'),
+    {
+      code: 'CODEX_MODEL_CATALOG_UNAVAILABLE',
+      statusCode: 502,
+      message: 'The configured gateway did not return its model catalog.',
+    },
+  );
+  assert.deepEqual(unreadableConfig.calls.map((call) => call.method), ['config/read']);
+
+  // A config read answering with an unreadable shape is a failure, not "no gateway".
+  for (const value of [
+    {},
+    { config: 'unreadable' },
+    { config: { model_providers: 'unreadable' } },
+    { config: { model_providers: { alpha: 'unreadable' } } },
+  ]) {
+    const unreadable = scriptedClient(() => value);
+    await assert.rejects(new CodexModelProviderService(unreadable.client).models('alpha', 'gateway'), {
+      code: 'CODEX_MODEL_CATALOG_UNAVAILABLE', statusCode: 502,
+    });
+    assert.deepEqual(unreadable.calls.map((call) => call.method), ['config/read']);
+  }
+
+  // A configured address that is not a usable HTTP URL is a failure, not native.
+  for (const base_url of ['not a url', 'ftp://gateway.example/v1']) {
+    const unusable = scriptedClient(() => ({ config: { model_providers: { alpha: { base_url } } } }));
+    await assert.rejects(new CodexModelProviderService(unusable.client).models('alpha', 'gateway'), {
+      code: 'CODEX_MODEL_CATALOG_UNAVAILABLE', statusCode: 502,
+    });
+    assert.deepEqual(unusable.calls.map((call) => call.method), ['config/read']);
+  }
+});
+
+test('models(source gateway) keeps the native branch for a service without a gateway address', async () => {
+  for (const config of [
+    { model_providers: { openai: { name: 'OpenAI' } } },
+    { model_providers: { openai: { base_url: '' } } },
+    {},
+  ]) {
+    const { client, calls } = scriptedClient((method) => {
+      if (method === 'config/read') return { config };
+      assert.equal(method, 'model/list');
+      return { data: [nativeModel('shared'), nativeModel('reviewer', { hidden: true })], nextCursor: null };
+    });
+    const catalog = await new CodexModelProviderService(client).models('openai', 'gateway');
+    // The built-in service keeps the native branch and its own hidden filtering.
+    assert.deepEqual(catalog.models, ['shared']);
+    assert.deepEqual(catalog.items.map((item) => item.value), ['shared', 'reviewer']);
+    assert.deepEqual(calls.map((call) => call.method), ['config/read', 'model/list']);
+  }
 });
 
 test('models() surfaces native provider and network failures without inventing a catalog', async () => {

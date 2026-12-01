@@ -459,8 +459,11 @@ export const api = {
       patch(`/api/providers/codex/model-providers/${encodeURIComponent(modelProvider)}`, { settings }),
     setCodexDefaultModelProvider: (modelProvider: string) =>
       put('/api/providers/codex/model-providers/default', { modelProvider }),
-    codexModelProviderModels: (modelProvider: string) =>
-      get(`/api/providers/codex/model-providers/${encodeURIComponent(modelProvider)}/models`),
+    codexModelProviderModels: (modelProvider: string, source?: "gateway") =>
+      get(
+        `/api/providers/codex/model-providers/${encodeURIComponent(modelProvider)}/models`
+        + (source === "gateway" ? "?source=gateway" : ""),
+      ),
 
     models: (provider: string) => get(`/api/providers/${provider}/models`),
     createModel: (provider: string, input: unknown) =>

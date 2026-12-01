@@ -41,6 +41,73 @@ test("Codex service ids keep exact values while namespaced ids borrow host metad
   assert.deepEqual(options[2]!.effort, []);
 });
 
+test("Codex gateway models use items metadata but only models are selectable", () => {
+  const options = codexModelOptions(
+    metadata,
+    {
+      modelProvider: "magpie",
+      models: [
+        "openai/gpt-6.2-sol",
+        "auto/deepseek-v4.1-flash",
+        "opencode-go/glm-5.3",
+      ],
+      items: [
+        {
+          value: "openai/gpt-6.2-sol",
+          label: "GPT-6.2 Sol",
+          effort: { values: [{ value: "low" }, { value: "high" }, { value: "max" }] },
+        },
+        {
+          value: "auto/deepseek-v4.1-flash",
+          label: "DeepSeek V4.1 Flash",
+          effort: { values: [{ value: "high" }] },
+        },
+        { value: "opencode-go/glm-5.3", label: "GLM 5.3" },
+        {
+          value: "gpt-daybreak-blue-latest",
+          label: "Daybreak Blue",
+          hidden: true,
+          effort: { values: [{ value: "high" }] },
+        },
+      ],
+    },
+    null,
+    null,
+  );
+  // `models` is the only selectable list: the native hidden row in `items` stays out.
+  assert.deepEqual(
+    options.map((option) => option.value),
+    [
+      "",
+      "openai/gpt-6.2-sol",
+      "auto/deepseek-v4.1-flash",
+      "opencode-go/glm-5.3",
+    ],
+  );
+  // Gateway rows keep their exact namespaced id and their own label/effort, even when the host
+  // metadata is stale or knows the same model under a different namespaced id.
+  assert.equal(options[1]!.label, "GPT-6.2 Sol");
+  assert.deepEqual(options[1]!.effort, ["low", "high", "max"]);
+  assert.equal(options[2]!.label, "DeepSeek V4.1 Flash");
+  assert.deepEqual(options[2]!.effort, ["high"]);
+  assert.equal(options[3]!.label, "GLM 5.3");
+  assert.deepEqual(options[3]!.effort, []);
+
+  // Older hosts that only send visible ids (or the old array shape) keep working unchanged.
+  const legacy = codexModelOptions(
+    metadata,
+    { modelProvider: "openai", models: ["openai/gpt-6-astra"] },
+    null,
+    null,
+  );
+  assert.deepEqual(
+    legacy.map((option) => option.value),
+    ["", "openai/gpt-6-astra"],
+  );
+  assert.equal(legacy[1]!.label, "GPT-6 Astra");
+  assert.deepEqual(legacy[1]!.effort, ["high", "max"]);
+});
+
 test("an out-of-catalog stored Codex model stays selectable with its saved effort", () => {
   const options = codexModelOptions(metadata, [], "vendor/custom-model", "high");
   assert.deepEqual(options.at(-1), {

@@ -50,10 +50,11 @@ export async function readCodexProviders(
 export async function readCodexProviderModels(
   host: WorkerHost,
   modelProvider: string,
+  source?: "gateway",
 ): Promise<CodexServiceModelCatalog> {
   if (!host.codexModelProviderModels)
     throw new Error("宿主未提供 Codex 模型服务模型目录");
-  return host.codexModelProviderModels(modelProvider);
+  return host.codexModelProviderModels(modelProvider, source);
 }
 
 function effortValues(option: WorkerModelOption | undefined): string[] {
@@ -74,23 +75,29 @@ function withSavedModel(
 }
 
 /**
- * Codex model rows. The candidates are always the models the configured inference service
- * actually returns for its effective id (`modelProvider`, or the directory's `defaultProvider`
- * when the config keeps Codex's default service); the host `models('codex')` catalog is only
- * metadata used to label those ids and expose their effort levels. While the service directory
- * or its models are unavailable `providerModels` is null and only the null default plus any
- * already stored model/effort stay selectable.
+ * Codex model rows. The candidates are always `models`, the ids the configured inference
+ * service (`modelProvider`, or the directory's `defaultProvider` when the config keeps Codex's
+ * default service) accepts; `items` only supplies metadata for those same ids, and the host
+ * `models('codex')` catalog supplements older responses that carry no items. Hidden native
+ * rows stay out because they are absent from `models`; while the directory or its models are
+ * unavailable `providerModels` is null and only the null default plus any already stored
+ * model/effort stay selectable.
  */
 export function codexModelOptions(
   metadata: WorkerModelCatalog | null,
-  providerModels: string[] | null,
+  providerModels: string[] | CodexServiceModelCatalog | null,
   model: string | null,
   effort: string | null,
 ): ModelSelectOption[] {
-  const options: ModelSelectOption[] = (providerModels ?? []).map((id) => {
-    // Service lists may namespace ids (for example `openai/gpt-6-astra`) while the host catalog
-    // keys the same model without that prefix. Only labels/effort come from metadata; the
-    // selectable value always remains the exact service id.
+  const ids = Array.isArray(providerModels)
+    ? providerModels
+    : providerModels?.models ?? [];
+  const items = Array.isArray(providerModels) ? [] : providerModels?.items ?? [];
+  const options: ModelSelectOption[] = ids.map((id) => {
+    // `items` is matched by the exact submitted id, never by position. Service lists may
+    // namespace ids (for example `openai/gpt-6-astra`) while the host catalog keys the same
+    // model without that prefix; only labels/effort are borrowed, never the value.
+    const item = items.find((candidate) => candidate.value === id);
     const known =
       metadata?.OPTIONS.find((option) => option.value === id) ??
       metadata?.OPTIONS.find(
@@ -98,8 +105,10 @@ export function codexModelOptions(
       );
     return {
       value: id,
-      label: known?.label ?? id,
-      effort: effortValues(known),
+      label: item?.label ?? known?.label ?? id,
+      effort: item?.effort?.values.length
+        ? effortValues(item)
+        : effortValues(known),
     };
   });
   return withSavedModel(
@@ -197,7 +206,7 @@ export function modelOptionsFor(
   catalogs: {
     agy: AgyModelCatalog | null;
     codex: WorkerModelCatalog | null;
-    codexProviderModels: string[] | null;
+    codexProviderModels: string[] | CodexServiceModelCatalog | null;
     pi: PiModelCatalog | null;
   },
 ): ModelSelectOption[] {

@@ -13,6 +13,9 @@ import { AppError, readObjectRecord, readOptionalString } from '@/shared/index.j
 /** Catalog row as the picker renders it: native metadata plus Codex's own marks. */
 type CodexModelCatalogItem = ProviderModelOption & { isDefault: boolean; hidden: boolean };
 
+/** A gateway listing must answer quickly; a slow gateway counts as unavailable. */
+const GATEWAY_CATALOG_TIMEOUT_MS = 3_000;
+
 /**
  * One config-write rejection reason app-server reports in `error.data`. The
  * published protocol schemas omit this error payload, so the mapping accepts the
@@ -66,6 +69,17 @@ const invalidDirectory = (message: string): AppError => new AppError(message, {
 const invalidCatalog = (message: string): AppError => new AppError(message, {
   code: 'CODEX_MODEL_CATALOG_INVALID', statusCode: 502,
 });
+
+/**
+ * A configured gateway that cannot be read or asked for its listing is a real
+ * failure, so the picker reports it instead of showing Codex's native catalog as
+ * if the gateway had verified those models. Messages stay generic: the gateway
+ * URL, response body and credentials never leave the service.
+ */
+const gatewayUnavailable = (): AppError => new AppError(
+  'The configured gateway did not return its model catalog.',
+  { code: 'CODEX_MODEL_CATALOG_UNAVAILABLE', statusCode: 502 },
+);
 
 /** Maps app-server's credential-free `ProviderSettings` union onto the safe DTO. */
 function normalizeSettings(value: unknown, providerId: string): CodexModelProviderSettings {
@@ -167,10 +181,45 @@ function normalizeModelItem(value: unknown): CodexModelCatalogItem {
 }
 
 /**
+ * Normalizes a configured gateway's OpenAI-compatible `/models` listing into the
+ * same safe DTO the picker renders. Only the id, picker label and reasoning
+ * levels leave this function; any other gateway field is dropped.
+ */
+function normalizeGatewayCatalog(modelProvider: string, value: unknown): CodexModelCatalog {
+  const payload = readObjectRecord(value);
+  if (!payload || !Array.isArray(payload.data)) throw gatewayUnavailable();
+  const models: string[] = [];
+  const items: CodexModelCatalogItem[] = [];
+  const seen = new Set<string>();
+  for (const entry of payload.data) {
+    const model = readObjectRecord(entry);
+    const id = readOptionalString(model?.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const levels = Array.isArray(model?.reasoning_levels)
+      ? model.reasoning_levels.filter((level): level is string => typeof level === 'string' && level.length > 0)
+      : [];
+    models.push(id);
+    items.push({
+      value: id,
+      label: readOptionalString(model?.magpie_label)
+        ?? readOptionalString(model?.display_name)
+        ?? id,
+      ...(levels.length ? { effort: { values: levels.map((level) => ({ value: level })) } } : {}),
+      isDefault: false,
+      hidden: false,
+    });
+  }
+  // A successful empty listing is an empty catalog, not a reason to fall back.
+  return { modelProvider, models, items };
+}
+
+/**
  * Model-provider directory, default-service selection and model catalogs for
- * Codex, all read and written through the native app-server protocol.
+ * Codex. Directory reads/writes and the native catalog stay on the app-server
+ * protocol; the Worker's opt-in gateway catalog additionally reads the
+ * configured gateway's own HTTP `/models` listing.
  *
- * This service owns no configuration file parsing and no inference requests:
  * `modelProvider/list`, `model/list`, `modelProvider/config/write` and
  * `config/value/write` run on the shared transport, so app-server's own
  * layering, validation, readonly rules and catalog cache stay authoritative.
@@ -281,8 +330,19 @@ export class CodexModelProviderService {
    * selection, but `models` only names picker-visible rows: hidden models never
    * surface as ordinary menu entries. app-server caches the underlying catalog,
    * so this service adds no cache of its own.
+   *
+   * `source: "gateway"` is the Worker's opt-in to the configured gateway's own
+   * `/models` listing: that is where a multi-provider gateway advertises the
+   * exact model ids it accepts, including ids the native Codex catalog does not
+   * know. A service without a gateway address keeps the native branch, but a
+   * configured gateway that cannot be read or listed fails visibly: falling back
+   * would present native models as the gateway's verified catalog.
    */
-  async models(modelProvider: string): Promise<CodexModelCatalog> {
+  async models(modelProvider: string, source?: 'gateway'): Promise<CodexModelCatalog> {
+    if (source === 'gateway') {
+      const gateway = await this.gatewayModels(modelProvider);
+      if (gateway) return gateway;
+    }
     const items: CodexModelCatalogItem[] = [];
     let cursor: string | null = null;
     for (;;) {
@@ -297,6 +357,58 @@ export class CodexModelProviderService {
     const visible = new Set<string>();
     for (const item of items) if (!item.hidden) visible.add(item.value);
     return { modelProvider, models: [...visible], items };
+  }
+
+  /**
+   * Reads the selected provider's effective gateway config and asks its
+   * OpenAI-compatible `/models` endpoint for the catalog. Credentials stay in
+   * this request only and never enter the returned DTO or an error message.
+   */
+  private async gatewayModels(modelProvider: string): Promise<CodexModelCatalog | null> {
+    try {
+      const result = await this.request<Record<string, unknown>>('config/read', {});
+      const config = readObjectRecord(readObjectRecord(result)?.config);
+      // An unreadable config cannot prove the service is native, so it fails
+      // instead of silently showing Codex's own catalog.
+      if (!config) throw gatewayUnavailable();
+      const rawProviders = config.model_providers;
+      const providers = readObjectRecord(rawProviders);
+      if (rawProviders !== undefined && !providers) throw gatewayUnavailable();
+      const rawProvider = providers?.[modelProvider];
+      const provider = readObjectRecord(rawProvider);
+      if (rawProvider !== undefined && !provider) throw gatewayUnavailable();
+      const baseUrl = readOptionalString(provider?.base_url);
+      // A readable config without a gateway address is Codex's built-in service.
+      if (!baseUrl) return null;
+      const url = new URL(baseUrl);
+      // A configured address this service cannot query is not native either.
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') throw gatewayUnavailable();
+      // Append to the configured path instead of rebuilding it, so any query
+      // already present on the gateway base URL reaches the same endpoint.
+      url.pathname = url.pathname.replace(/\/+$/, '') + '/models';
+      const headers: Record<string, string> = {};
+      const configuredHeaders = readObjectRecord(provider?.http_headers);
+      for (const [name, value] of Object.entries(configuredHeaders ?? {})) {
+        if (typeof value === 'string' && value) headers[name] = value;
+      }
+      const envKey = readOptionalString(provider?.env_key);
+      const bearer = readOptionalString(provider?.experimental_bearer_token)
+        ?? (envKey ? readOptionalString(process.env[envKey]) : undefined);
+      if (bearer && !Object.keys(headers).some((name) => name.toLowerCase() === 'authorization')) {
+        headers.Authorization = `Bearer ${bearer}`;
+      }
+      const response = await fetch(url, {
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(GATEWAY_CATALOG_TIMEOUT_MS),
+      });
+      if (!response.ok) throw gatewayUnavailable();
+      return normalizeGatewayCatalog(modelProvider, await response.json());
+    } catch {
+      // One error boundary for the whole gateway read: a configured gateway that
+      // cannot be read, parsed or listed never falls back to the native catalog.
+      throw gatewayUnavailable();
+    }
   }
 
   /** Creates a custom gateway. Only a caller-chosen built-in service has a patch id. */
