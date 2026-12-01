@@ -8,7 +8,7 @@ import test from 'node:test';
 
 import express, { type NextFunction, type Request, type Response } from 'express';
 
-import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { closeConnection, initializeDatabase, sessionRuntimeDb, sessionsDb } from '@/modules/database/index.js';
 import providerRouter from '@/modules/providers/provider.routes.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
 import type { IProvider } from '@/shared/interfaces.js';
@@ -150,6 +150,136 @@ test('the removed runtime-control routes and provider are gone', async () => {
   });
 });
 
+test('session creation records the composer selection on the new row', async () => {
+  await withProviderServer(async (baseUrl, workspacePath) => {
+    const response = await fetch(`${baseUrl}/api/providers/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'codex',
+        projectPath: workspacePath,
+        initialMessage: 'hello',
+        model: 'gpt-5.4',
+        effort: 'high',
+        // Codex has no plan mode, so this one is not recorded.
+        permissionMode: 'plan',
+      }),
+    });
+    const payload = await response.json() as { data: { sessionId: string } };
+    const row = sessionsDb.getSessionById(payload.data.sessionId);
+
+    assert.equal(response.status, 201);
+    assert.equal(row?.model, 'gpt-5.4');
+    assert.equal(row?.effort, 'high');
+    assert.equal(row?.permission_mode, null);
+  });
+});
+
+test('retired providers are rejected by selection and permission-mode routes while preserving stored rows', async () => {
+  await withProviderServer(async (baseUrl, workspacePath) => {
+    sessionsDb.createAppSession('legacy-dsh-session', 'dsh', workspacePath);
+
+    for (const provider of ['dsh', 'gptweb']) {
+      const created = await fetch(`${baseUrl}/api/providers/sessions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ provider, projectPath: workspacePath }),
+      });
+      assert.equal(created.status, 400, `${provider} create session`);
+      assert.equal((await created.json() as { error: { code: string } }).error.code, 'UNSUPPORTED_PROVIDER');
+
+      const projectSelection = await fetch(
+        `${baseUrl}/api/providers/${provider}/project-selection?workspacePath=${encodeURIComponent(workspacePath)}`,
+      );
+      assert.equal(projectSelection.status, 400, `${provider} project-selection`);
+      assert.equal((await projectSelection.json() as { error: { code: string } }).error.code, 'UNSUPPORTED_PROVIDER');
+
+      const permissionMode = await fetch(
+        `${baseUrl}/api/providers/${provider}/sessions/legacy-dsh-session/active-permission-mode`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ permissionMode: 'acceptEdits' }),
+        },
+      );
+      assert.equal(permissionMode.status, 400, `${provider} active-permission-mode`);
+      assert.equal((await permissionMode.json() as { error: { code: string } }).error.code, 'UNSUPPORTED_PROVIDER');
+    }
+
+    assert.equal(sessionsDb.getSessionById('legacy-dsh-session')?.provider, 'dsh');
+
+    // A live provider URL targeting a stored retired/unregistered session row must return
+    // 400 INVALID_PERMISSION_MODE instead of throwing 500, and must never mutate the row.
+    sessionsDb.createAppSession('legacy-gptweb-session', 'gptweb', workspacePath);
+    sessionsDb.createAppSession('legacy-gemini-session', 'gemini', workspacePath);
+    for (const [liveProvider, legacySessionId] of [
+      ['codex', 'legacy-dsh-session'],
+      ['claude', 'legacy-gptweb-session'],
+      ['codex', 'legacy-gemini-session'],
+    ] as const) {
+      const response = await fetch(
+        `${baseUrl}/api/providers/${liveProvider}/sessions/${legacySessionId}/active-permission-mode`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ permissionMode: 'acceptEdits' }),
+        },
+      );
+      const payload = await response.json() as { error: { code: string } };
+      assert.equal(response.status, 400, `${liveProvider} -> ${legacySessionId}`);
+      assert.equal(payload.error.code, 'INVALID_PERMISSION_MODE');
+      assert.equal(sessionsDb.getSessionById(legacySessionId)?.permission_mode, null);
+    }
+  });
+});
+
+test('Codex permission mode updates preserve app-server runtime settings and pending modelSelection', async () => {
+  await withProviderServer(async (baseUrl, workspacePath) => {
+    const created = await fetch(`${baseUrl}/api/providers/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'codex',
+        projectPath: workspacePath,
+        initialMessage: 'hello',
+        model: 'gpt-5.4',
+        effort: 'high',
+        permissionMode: 'acceptEdits',
+      }),
+    });
+    assert.equal(created.status, 201);
+    const { sessionId } = (await created.json() as { data: { sessionId: string } }).data;
+    assert.equal(sessionsDb.getSessionById(sessionId)?.permission_mode, 'acceptEdits');
+    assert.equal(sessionRuntimeDb.get(sessionId).modelSelection, undefined);
+
+    // Switching to a model gateway that requires a fresh model choice clears sessions.model.
+    // Recording permissionMode afterwards must not clobber runtime settings or the null model.
+    sessionRuntimeDb.update(sessionId, {
+      runtime: 'app-server',
+      mode: 'plan',
+      modelSelection: { modelProvider: 'gateway', model: null },
+    });
+
+    const updated = await fetch(
+      `${baseUrl}/api/providers/codex/sessions/${sessionId}/active-permission-mode`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ permissionMode: 'bypassPermissions' }),
+      },
+    );
+    assert.equal(updated.status, 200);
+    assert.equal(sessionsDb.getSessionById(sessionId)?.permission_mode, 'bypassPermissions');
+    assert.equal(sessionsDb.getSessionById(sessionId)?.model, null);
+    assert.deepEqual(sessionRuntimeDb.get(sessionId), {
+      runtime: 'app-server',
+      mode: 'plan',
+      queueHeld: false,
+      modelSelection: { modelProvider: 'gateway', model: null },
+    });
+  });
+});
+
 test('conversation search streams title matches before transcript results', async () => {
   await withProviderServer(async (baseUrl, workspacePath) => {
     sessionsDb.createAppSession(
@@ -241,6 +371,47 @@ test('reasoning effort is persisted and returned with the active session model',
     assert.equal(readResponse.status, 200);
     assert.equal(readPayload.data.sessionId, 'effort-session');
     assert.equal(readPayload.data.effort, 'ultra');
+  });
+});
+
+test('permission mode is persisted per session and seeds the project selection', async () => {
+  await withProviderServer(async (baseUrl, workspacePath) => {
+    sessionsDb.createAppSession('mode-session', 'codex', workspacePath);
+    const postMode = (permissionMode: string) => fetch(
+      `${baseUrl}/api/providers/codex/sessions/mode-session/active-permission-mode`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ permissionMode }),
+      },
+    );
+
+    // Codex has no plan mode.
+    assert.equal((await postMode('plan')).status, 400);
+    assert.equal((await postMode('acceptEdits')).status, 200);
+    assert.equal(sessionsDb.getSessionById('mode-session')?.permission_mode, 'acceptEdits');
+    // A Claude URL cannot store Claude's plan mode on this Codex session.
+    const crossProvider = await fetch(
+      `${baseUrl}/api/providers/claude/sessions/mode-session/active-permission-mode`,
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ permissionMode: 'plan' }) },
+    );
+    assert.equal(crossProvider.status, 400);
+    assert.equal(sessionsDb.getSessionById('mode-session')?.permission_mode, 'acceptEdits');
+
+    const readResponse = await fetch(
+      `${baseUrl}/api/providers/codex/sessions/mode-session/active-model`,
+    );
+    const readPayload = await readResponse.json() as { data: { permissionMode: string | null } };
+    assert.equal(readPayload.data.permissionMode, 'acceptEdits');
+
+    const projectResponse = await fetch(
+      `${baseUrl}/api/providers/codex/project-selection?workspacePath=${encodeURIComponent(workspacePath)}`,
+    );
+    const projectPayload = await projectResponse.json() as { data: { permissionMode: string | null } };
+    assert.equal(projectResponse.status, 200);
+    assert.equal(projectPayload.data.permissionMode, 'acceptEdits');
+
+    assert.equal((await fetch(`${baseUrl}/api/providers/codex/project-selection`)).status, 400);
   });
 });
 

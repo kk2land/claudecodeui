@@ -591,6 +591,9 @@ export default function ChatComposer({
   return (
     <div className={`chat-composer-shell relative px-2 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pt-0 sm:px-4 sm:pb-4 md:px-4 md:pb-6 ${codexControls?.state?.questions.length ? 'flex min-h-0 flex-col' : 'flex-shrink-0'}`}>
       {showFloatingActivity && (
+        // The outer box is inset by the shell's horizontal padding so it matches the
+        // shell's content box. The input below takes its percentage width from that
+        // content box, so the tabs line up with the input's edges at every pane width.
         <div className="pointer-events-none absolute inset-x-2 bottom-full z-10 translate-y-px bg-transparent sm:inset-x-4">
           <div className="mx-auto chat-content-width">
             <ActivityIndicator activity={activity} onAbort={onAbortSession} isInputFocused={isInputFocused} />

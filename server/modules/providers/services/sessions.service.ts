@@ -605,6 +605,7 @@ export const sessionsService = {
       // differently from the conversation it was branched from.
       model: forkTarget?.model ?? source.model,
       effort: source.effort,
+      permissionMode: source.permission_mode,
     });
     if (forkTarget) {
       // The fork adapter confirmed the native thread really runs this target,

@@ -18,6 +18,8 @@ export type UiPreferences = {
   voiceEnabled: boolean;
   /** Whether a finished Codex reply may ask for a native next-message suggestion. */
   showComposerPredictions: boolean;
+  /** Says the project and session name after the notification sound. */
+  speakSessionNames: boolean;
 };
 
 export type UiPreferenceKey = keyof UiPreferences;
@@ -34,6 +36,7 @@ const DEFAULTS: UiPreferences = {
   keepProjectsExpanded: false,
   voiceEnabled: false,
   showComposerPredictions: true,
+  speakSessionNames: false,
 };
 
 const PREFERENCE_KEYS = Object.keys(DEFAULTS) as UiPreferenceKey[];

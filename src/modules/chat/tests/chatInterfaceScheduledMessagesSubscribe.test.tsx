@@ -6,6 +6,7 @@ import { beforeEach, test, vi } from 'vitest';
 
 import '@/modules/i18n';
 import type ChatComposer from '@/modules/chat/composer/ChatComposer';
+import type CommandResultModal from '@/modules/chat/modals/CommandResultModal';
 import { api } from '@/shared/api';
 import type { LLMProvider, Project, ProjectSession, ServerEvent } from '@/shared/types';
 
@@ -21,6 +22,7 @@ import type { LLMProvider, Project, ProjectSession, ServerEvent } from '@/shared
 const harness = vi.hoisted(() => ({
   sessionId: 'session-a' as string | null,
   provider: 'claude' as LLMProvider,
+  runtime: 'app-server' as 'app-server' | 'sdk',
   servicesAvailable: true,
   hasModelSelection: true,
   selectedModel: 'openai/gpt-5.6-sol' as string | null,
@@ -33,12 +35,16 @@ const harness = vi.hoisted(() => ({
   composerStateArgs: null as { currentProviderEffort?: string; currentProviderModel?: string } | null,
   schedule: vi.fn(async (_args: { content: string; scheduledFor: Date; options: Record<string, unknown> }) => null),
   selectCodexModel: vi.fn(async (_provider: string, _model: string) => {}),
-  selectProviderModel: vi.fn(async (_provider: LLMProvider, _model: string, _sessionId?: string | null) => {}),
+  selectProviderModel: vi.fn(async (_provider: LLMProvider, model: string, _sessionId?: string | null) => ({
+    scope: 'default' as const,
+    model,
+  })),
   selectProviderEffort: vi.fn(async () => {}),
   composer: vi.fn((_props: ComponentProps<typeof ChatComposer>) => null),
+  commandModal: vi.fn((_props: ComponentProps<typeof CommandResultModal>) => null),
   // The websocket context's own function; ChatInterface must pass this one on, not a stand-in.
   subscribe: (_listener: (event: ServerEvent) => void) => () => {},
-  useCodexControls: vi.fn((_args: unknown) => ({ state: { runtime: 'app-server', questions: [] } })),
+  useCodexControls: vi.fn((_args: unknown) => ({ state: { runtime: harness.runtime, questions: [] } })),
   useScheduledMessages: vi.fn((_sessionId: string | null, _subscribe?: unknown) => ({
     scheduledMessages: [],
     schedule: harness.schedule,
@@ -68,7 +74,8 @@ vi.mock('@/modules/command-palette', () => ({ usePaletteOpsRegister: () => {} })
 vi.mock('@/modules/chat/hooks/useChatProviderState', () => ({
   useChatProviderState: () => ({ provider: harness.provider, pendingPermissionRequests: [], providerModelCatalog: {}, currentProviderModelOptions: [],
     currentProviderModel: 'openai/gpt-5.6-sol', currentProviderEffort: 'high', currentProviderEffortOptions: harness.effortOptions,
-    selectProviderEffort: harness.selectProviderEffort, selectProviderModel: harness.selectProviderModel }),
+    selectProviderEffort: harness.selectProviderEffort, selectProviderModel: harness.selectProviderModel,
+    seedSessionSelection: () => {}, savesPickOnSession: () => false, hiddenModelProviders: [] }),
 }));
 vi.mock('@/modules/chat/hooks/useCodexControls', () => ({
   useCodexControls: harness.useCodexControls,
@@ -104,7 +111,7 @@ vi.mock('@/shared/hooks/useProviderCapabilities', () => ({ useProviderCapabiliti
 vi.mock('@/modules/chat/hooks/useSessionStore', () => ({ useSessionStore: () => ({}) }));
 vi.mock('@/modules/chat/transcript/ChatMessagesPane', () => ({ default: () => null }));
 vi.mock('@/modules/chat/composer/ChatComposer', () => ({ default: harness.composer }));
-vi.mock('@/modules/chat/modals/CommandResultModal', () => ({ default: () => null }));
+vi.mock('@/modules/chat/modals/CommandResultModal', () => ({ default: harness.commandModal }));
 
 const { default: ChatInterface } = await import('@/modules/chat/ChatInterface');
 
@@ -114,6 +121,7 @@ const session: ProjectSession = { id: 'session-a', provider: 'claude' };
 beforeEach(() => {
   vi.spyOn(api.todos, 'list').mockImplementation(async () => Response.json({ todos: [] }));
   harness.provider = 'claude';
+  harness.runtime = 'app-server';
   harness.sessionId = 'session-a';
   harness.servicesAvailable = true;
   harness.hasModelSelection = true;
@@ -175,7 +183,7 @@ test('a native model that declares reasoning choices shows them and saves the ch
   assert.deepEqual(props.availableEffortOptions, [{ value: 'low' }, { value: 'high' }]);
   assert.equal(props.effort, 'high');
   await act(async () => { await props.onSelectEffort('low'); });
-  assert.deepEqual(harness.selectProviderEffort.mock.calls, [['codex', 'low', harness.sessionId]]);
+  assert.deepEqual(harness.selectProviderEffort.mock.calls, [['codex', 'low']]);
 });
 
 test('a native model without effort metadata hides the choices and sends the default effort', async () => {
@@ -240,5 +248,47 @@ test.each(['codex', 'claude'] as const)('%s without service choices keeps the ex
   await act(async () => { await harness.composer.mock.calls.at(-1)![0].onSelectModel('builtin-model'); });
 
   assert.equal(harness.selectCodexModel.mock.calls.length, 0);
-  assert.deepEqual(harness.selectProviderModel.mock.calls, [[provider, 'builtin-model', null]]);
+  assert.deepEqual(harness.selectProviderModel.mock.calls, [[provider, 'builtin-model']]);
+});
+
+test.each([
+  { label: 'existing Codex session', sessionId: 'session-a', hasModelSelection: true },
+  { label: 'first native Codex pick', sessionId: null, hasModelSelection: false },
+])('/model uses native Codex controls for $label via its two-argument callback', async ({ sessionId, hasModelSelection }) => {
+  harness.provider = 'codex';
+  harness.sessionId = sessionId;
+  harness.hasModelSelection = hasModelSelection;
+  render(<ChatInterface isActive selectedProject={project}
+    selectedSession={sessionId ? { id: sessionId, provider: 'codex' } : null} ws={null} sendMessage={() => {}} />);
+
+  const modalProps = harness.commandModal.mock.calls.at(-1)![0];
+  assert.equal(modalProps.currentSessionId, sessionId);
+  let result: { scope: 'default' | 'session'; model: string } | undefined;
+  await act(async () => { result = await modalProps.onSelectProviderModel('codex', 'gateway/new-model'); });
+
+  assert.deepEqual(result, { scope: 'session', model: 'gateway/new-model' });
+  assert.deepEqual(harness.selectCodexModel.mock.calls, [['gateway', 'gateway/new-model']]);
+  assert.equal(harness.selectProviderModel.mock.calls.length, 0);
+});
+
+test.each([
+  { label: 'Codex without service choices', provider: 'codex' as const, targetProvider: 'codex' as const, runtime: 'app-server' as const, servicesAvailable: false, hasModelSelection: false },
+  { label: 'Codex SDK session', provider: 'codex' as const, targetProvider: 'codex' as const, runtime: 'sdk' as const, servicesAvailable: true, hasModelSelection: true },
+  { label: 'non-Codex provider', provider: 'claude' as const, targetProvider: 'claude' as const, runtime: 'app-server' as const, servicesAvailable: true, hasModelSelection: true },
+  { label: 'stale Codex modal on non-Codex chat', provider: 'claude' as const, targetProvider: 'codex' as const, runtime: 'app-server' as const, servicesAvailable: true, hasModelSelection: true },
+])('/model keeps selectProviderModel for $label', async ({ provider, targetProvider, runtime, servicesAvailable, hasModelSelection }) => {
+  harness.provider = provider;
+  harness.runtime = runtime;
+  harness.sessionId = 'stale-session';
+  harness.servicesAvailable = servicesAvailable;
+  harness.hasModelSelection = hasModelSelection;
+  render(<ChatInterface isActive selectedProject={project}
+    selectedSession={{ id: 'session-b', provider }} ws={null} sendMessage={() => {}} />);
+
+  const modalProps = harness.commandModal.mock.calls.at(-1)![0];
+  assert.equal(modalProps.currentSessionId, 'session-b');
+  await act(async () => { await modalProps.onSelectProviderModel(targetProvider, 'builtin-model'); });
+
+  assert.equal(harness.selectCodexModel.mock.calls.length, 0);
+  assert.deepEqual(harness.selectProviderModel.mock.calls, [[targetProvider, 'builtin-model']]);
 });

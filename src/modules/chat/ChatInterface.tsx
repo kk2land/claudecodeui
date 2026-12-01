@@ -120,42 +120,6 @@ function ChatInterface({
   }, []);
 
   const {
-    provider,
-    setProvider,
-    providerModels,
-    setStoredProviderModel,
-    currentProviderEffort,
-    currentProviderEffortOptions,
-    currentProviderModel,
-    currentProviderModelOptions,
-    permissionMode,
-    pendingPermissionRequests,
-    setPendingPermissionRequests,
-    availablePermissionModes,
-    selectPermissionMode,
-    cyclePermissionMode,
-    providerModelCatalog,
-    hiddenModelProviders = [],
-    providerVisibilityLoading,
-    providerVisibilityError,
-    retryProviderVisibility,
-    providerModelsLoading,
-    providerModelActions,
-    selectProviderModel,
-    syncSessionModel,
-    selectProviderEffort,
-    resolvePermissionModeForProvider,
-    supportsMessageEditing,
-    supportsSessionForking,
-    supportsSideQuestions,
-    supportsSteering,
-    supportsContextClearing,
-  } = useChatProviderState({
-    selectedSession,
-    selectedProject,
-  });
-
-  const {
     chatMessages,
     addMessage,
     sessionActivity,
@@ -204,14 +168,60 @@ function ChatInterface({
     sessionStore,
   });
 
+  const {
+    provider,
+    setProvider,
+    providerModels,
+    currentProviderEffort,
+    currentProviderEffortOptions,
+    currentProviderModel,
+    currentProviderModelOptions,
+    permissionMode,
+    pendingPermissionRequests,
+    setPendingPermissionRequests,
+    availablePermissionModes,
+    selectPermissionMode,
+    cyclePermissionMode,
+    providerModelCatalog,
+    hiddenModelProviders,
+    providerVisibilityLoading,
+    providerVisibilityError,
+    retryProviderVisibility,
+    providerModelsLoading,
+    providerModelActions,
+    selectProviderModel,
+    syncSessionModel,
+    seedSessionSelection,
+    savesPickOnSession,
+    selectProviderEffort,
+    resolvePermissionModeForProvider,
+    supportsMessageEditing,
+    supportsSessionForking,
+    supportsSideQuestions,
+    supportsSteering,
+    supportsContextClearing,
+  } = useChatProviderState({
+    selectedSession,
+    selectedProject,
+    newSessionTrigger,
+    currentSessionId,
+  });
+
   // Brand-new conversation: the composer allocated a stable session id via
   // the session gateway before the first send. Record it locally and put it
   // in the URL — this id never changes again, so there is no later handoff.
   const handleSessionEstablished = useCallback<NonNullable<ChatInterfaceProps['onSessionEstablished']>>((sessionId, context) => {
+    seedSessionSelection({
+      provider: context.provider,
+      sessionId,
+      selection: context.selection,
+      projectPath: context.project.fullPath,
+      newSessionTrigger: context.newSessionTrigger,
+    });
     setCurrentSessionId(sessionId);
     onSessionEstablished?.(sessionId, context);
     onNavigateToSession?.(sessionId);
-  }, [setCurrentSessionId, onSessionEstablished, onNavigateToSession]);
+  }, [seedSessionSelection, setCurrentSessionId, onSessionEstablished, onNavigateToSession]);
 
   const codexControls = useCodexControls({
     enabled: provider === 'codex', sessionId: selectedSession?.id || currentSessionId,
@@ -480,6 +490,7 @@ function ChatInterface({
     selectedProject,
     selectedSession,
     currentSessionId,
+    newSessionTrigger,
     provider,
     permissionMode,
     cyclePermissionMode,
@@ -616,7 +627,7 @@ function ChatInterface({
   }, [onNavigateToSession, selectedSession?.id]);
 
   const { scheduledMessages, schedule: scheduleMessage, cancel: cancelScheduledMessage } =
-    useScheduledMessages(currentSessionId || selectedSession?.id || null, subscribe);
+    useScheduledMessages(selectedSession?.id || currentSessionId || null, subscribe);
 
   /**
    * Hands the composer's current text to the server to send later, and clears
@@ -651,29 +662,32 @@ function ChatInterface({
 
   // The first remote model pick also needs session controls: they allocate a
   // new session before saving it, so the built-in default cannot replace it.
-  const selectSessionModel = useCallback(async (targetProvider: LLMProvider, model: string, sessionId?: string | null) => {
-    if (targetProvider === 'codex' && (codexModelProvidersAvailable || codexModelSelection) && sessionId === composerSessionId) {
+  const selectSessionModel = useCallback(async (targetProvider: LLMProvider, model: string) => {
+    if (targetProvider === 'codex' && codexCatalogActive && (codexModelProvidersAvailable || codexModelSelection)) {
       await selectCodexModel(codexModelProvider, model);
       return { scope: 'session' as const, model };
     }
-    return selectProviderModel(targetProvider, model, sessionId);
-  }, [codexModelProvidersAvailable, codexModelSelection, selectCodexModel, codexModelProvider, composerSessionId, selectProviderModel]);
+    return selectProviderModel(targetProvider, model);
+  }, [codexCatalogActive, codexModelProvidersAvailable, codexModelSelection, selectCodexModel, codexModelProvider, selectProviderModel]);
 
-  const handleSelectComposerModel = useCallback(async (model: string) => {
-    try {
-      await selectSessionModel(provider, model, composerSessionId);
-    } catch (error) {
-      console.error('Error changing the active session model:', error);
-    }
-  }, [composerSessionId, provider, selectSessionModel]);
+  // A pick anywhere (empty state or /model modal) also replaces the model a new
+  // chat takes from its project; selectProviderModel owns that default.
+  const pickProviderModel = useCallback((targetProvider: LLMProvider, model: string) => {
+    selectProviderModel(targetProvider, model)
+      .catch((error) => console.error('Error changing the model:', error));
+  }, [selectProviderModel]);
+  const handleSelectComposerModel = useCallback((model: string) => {
+    selectSessionModel(provider, model)
+      .catch((error) => console.error('Error changing the active session model:', error));
+  }, [provider, selectSessionModel]);
 
   const handleSelectComposerEffort = useCallback(async (effort: string) => {
     try {
-      await selectProviderEffort(provider, effort, composerSessionId);
+      await selectProviderEffort(provider, effort);
     } catch (error) {
       console.error('Error changing the active session reasoning effort:', error);
     }
-  }, [composerSessionId, provider, selectProviderEffort]);
+  }, [provider, selectProviderEffort]);
 
   // Mirrors ChatComposer's own visibility check so the message pane can
   // reserve space for floating status tabs. Codex's status is inside the input
@@ -730,7 +744,7 @@ function ChatInterface({
               setProvider={setProvider}
               textareaRef={textareaRef}
               providerModels={providerModels}
-              setProviderModel={setStoredProviderModel}
+              setProviderModel={pickProviderModel}
               providerModelCatalog={providerModelCatalog}
               hiddenModelProviders={hiddenModelProviders}
               providerVisibilityLoading={providerVisibilityLoading}
@@ -792,7 +806,7 @@ function ChatInterface({
             </div>
           )}
 
-          {(selectedSession || currentSessionId || !hiddenModelProviders.includes(provider)) && <ChatComposer
+          {(selectedSession || currentSessionId || !hiddenModelProviders?.includes(provider)) && <ChatComposer
           pendingPermissionRequests={pendingPermissionRequests}
           handlePermissionDecision={handlePermissionDecision}
           handleGrantToolPermission={handleGrantToolPermission}
@@ -913,7 +927,8 @@ function ChatInterface({
         providerModelActions={providerModelActions}
         activeProvider={provider}
         activeProviderModel={composerModel}
-        currentSessionId={currentSessionId || selectedSession?.id || null}
+        currentSessionId={composerSessionId || null}
+        savesPickOnSession={savesPickOnSession}
         onSelectProviderModel={selectSessionModel}
       />
     </PermissionContext.Provider>

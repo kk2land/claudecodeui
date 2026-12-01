@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   ChangeEvent,
   ClipboardEvent,
@@ -61,6 +61,8 @@ type UseChatComposerStateArgs = {
   selectedProject: Project | null;
   selectedSession: ProjectSession | null;
   currentSessionId: string | null;
+  /** Bumped on every New Session click; a new chat's session records the value its send started under. */
+  newSessionTrigger?: number;
   provider: LLMProvider;
   permissionMode: PermissionMode | string;
   cyclePermissionMode: () => void;
@@ -295,6 +297,7 @@ export function useChatComposerState({
   selectedProject,
   selectedSession,
   currentSessionId,
+  newSessionTrigger,
   provider,
   permissionMode,
   cyclePermissionMode,
@@ -418,6 +421,13 @@ export function useChatComposerState({
     ) => Promise<void>) | null
   >(null);
   const inputValueRef = useRef(input);
+  // Read when a send starts, so the established session reports that send's
+  // New Session trigger even if the user clicks New Session while it is out.
+  // Written once committed, never from a render React throws away.
+  const newSessionTriggerRef = useRef(newSessionTrigger);
+  useLayoutEffect(() => {
+    newSessionTriggerRef.current = newSessionTrigger;
+  }, [newSessionTrigger]);
   const selectedProjectId = selectedProject?.projectId;
   // Prefer the stable backend-allocated id (selectedSession.id) but fall back
   // to currentSessionId for a just-established session that hasn't been
@@ -665,7 +675,8 @@ export function useChatComposerState({
         const context = {
           projectPath: selectedProject.fullPath || selectedProject.path,
           projectId: selectedProject.projectId,
-          sessionId: currentSessionId || selectedSession?.id || null,
+          // The selected session first: currentSessionId can still name the previous one.
+          sessionId: selectedSession?.id || currentSessionId || null,
           provider,
           model: currentProviderModel,
           tokenUsage: tokenBudget,
@@ -1493,6 +1504,7 @@ export function useChatComposerState({
       submitOptions?: SubmitOptions,
     ) => {
       event.preventDefault();
+      const sendNewSessionTrigger = newSessionTriggerRef.current;
       let currentInput = queuedSubmission?.content ?? inputValueRef.current;
       const currentAttachments = queuedSubmission?.attachments ?? attachedFiles;
       const previouslyUploadedAttachments = queuedSubmission?.uploadedAttachments ?? [];
@@ -1745,6 +1757,12 @@ export function useChatComposerState({
       // BEFORE the first websocket send: brand-new chats allocate one here
       // via the session gateway. There is no client-visible session-id
       // handoff later — this id stays valid for the conversation's lifetime.
+      // Built once: the new session row, the queue entry and the send frame all
+      // carry the same selection (including a plan turn the user approved).
+      const sendOptions: QueuedSendOptions = {
+        ...(queuedSubmission?.options ?? buildSendOptions(messageContent, submissionTodoIds)),
+        ...(planTask ? { collaborationMode: 'plan' } : {}),
+      };
       let targetSessionId = selectedSession?.id || currentSessionId || null;
       if (!targetSessionId) {
         let createdSessionName = sessionSummary;
@@ -1753,6 +1771,9 @@ export function useChatComposerState({
             provider,
             projectPath: resolvedProjectPath,
             initialMessage: messageContent,
+            model: sendOptions.model,
+            effort: sendOptions.effort,
+            permissionMode: sendOptions.permissionMode,
           });
           if (!response.ok) {
             throw new Error(`Failed to create session (${response.status})`);
@@ -1791,6 +1812,12 @@ export function useChatComposerState({
           provider,
           project: selectedProject,
           summary: createdSessionName,
+          newSessionTrigger: sendNewSessionTrigger,
+          selection: {
+            model: sendOptions.model,
+            effort: sendOptions.effort,
+            permissionMode: sendOptions.permissionMode,
+          },
         });
       }
 
@@ -1838,7 +1865,7 @@ export function useChatComposerState({
             attachments: currentAttachments,
             // `uploadedAttachments` already merged the draft's stored descriptors.
             uploadedAttachments,
-            options: { ...buildSendOptions(currentInput, submissionTodoIds), ...(planTask ? { collaborationMode: 'plan' } : {}) },
+            options: sendOptions,
           }, targetSessionId, { submittedTodoIds: submissionTodoIds, submittedAttachments: draftStoredAttachments });
           return;
         }
@@ -1871,10 +1898,9 @@ export function useChatComposerState({
       setIsUserScrolledUp(false);
       setTimeout(() => scrollToBottom(), 100);
 
-      const sendOptions = {
-        ...(queuedSubmission?.options ?? buildSendOptions(messageContent, submissionTodoIds)),
+      const sendFrameOptions: QueuedSendOptions = {
+        ...sendOptions,
         clientMessageId,
-        ...(planTask ? { collaborationMode: 'plan' } : {}),
         attachments: uploadedAttachments,
       };
       // Only a native transport with Worker configured can accept a normal
@@ -1892,7 +1918,7 @@ export function useChatComposerState({
           sessionId: targetSessionId,
           clientMessageId,
           content: messageContent,
-          options: sendOptions,
+          options: sendFrameOptions,
           files: currentAttachments,
           attachments: uploadedAttachments,
           ...(submissionTodoIds.length ? { todoIds: submissionTodoIds } : {}),
@@ -1909,7 +1935,7 @@ export function useChatComposerState({
         sessionId: targetSessionId,
         ...(editingAnchorId ? { anchorId: editingAnchorId } : {}),
         content: messageContent,
-        options: sendOptions,
+        options: sendFrameOptions,
       });
       // Only this send's edit: an edit begun in another chat during the upload stays.
       setEditingAnchorId((current) => (current === editingAnchorId ? null : current));

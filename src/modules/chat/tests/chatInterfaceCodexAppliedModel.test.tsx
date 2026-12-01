@@ -22,6 +22,7 @@ type PlanHandoffContextValue = NonNullable<ContextType<typeof PlanHandoffContext
 const harness = vi.hoisted(() => ({
   composer: vi.fn((_props: ComponentProps<typeof ChatComposer>) => null),
   syncSessionModel: vi.fn(),
+  seedSessionSelection: vi.fn(),
   selectProviderModel: vi.fn(async () => {}),
   selectProviderEffort: vi.fn(async () => {}),
   // The hook's own view: a cross-service saved target, or a same-service pending model.
@@ -100,7 +101,10 @@ vi.mock('@/modules/chat/hooks/useChatProviderState', () => ({
     selectPermissionMode: () => {}, cyclePermissionMode: () => {},
     resolvePermissionModeForProvider: () => 'default',
     selectProviderModel: harness.selectProviderModel, syncSessionModel: harness.syncSessionModel,
+    seedSessionSelection: harness.seedSessionSelection,
     selectProviderEffort: harness.selectProviderEffort,
+    savesPickOnSession: () => false,
+    hiddenModelProviders: [],
     supportsMessageEditing: false, supportsSessionForking: false,
     supportsSideQuestions: false, supportsSteering: false, supportsContextClearing: false,
   }),
@@ -271,6 +275,15 @@ test('an approved plan creates one target and sends the complete plan to the nat
     markdown,
     modelSelection: { modelProvider: 'alpha', model: 'a-model' },
   });
+  // The created target is seeded before it opens, so it shows what it runs with
+  // instead of the provider defaults while its row loads.
+  assert.deepEqual(harness.seedSessionSelection.mock.calls, [[{
+    provider: 'codex',
+    sessionId: 'target-session',
+    selection: undefined,
+    projectPath: '/work/repo',
+    newSessionTrigger: undefined,
+  }]]);
   // The source composer, its submit path, queue and attachments are untouched.
   for (const spy of Object.values(harness.composerStateSpies)) assert.equal(spy.mock.calls.length, 0);
 });

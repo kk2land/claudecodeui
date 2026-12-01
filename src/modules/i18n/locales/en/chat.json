@@ -9,7 +9,9 @@
     "copied": "Message copied",
     "selectFormat": "Select copy format",
     "copyAsMarkdown": "Copy as markdown",
-    "copyAsText": "Copy as text"
+    "copyAsText": "Copy as text",
+    "markdownShort": "MD",
+    "textShort": "TXT"
   },
   "messageTypes": {
     "user": "U",
@@ -367,7 +369,16 @@
     "branchModelPlaceholder": "Choose a model",
     "branchModelRequired": "Choose a model to create the branch.",
     "branchHint": "Copies this whole conversation into a new chat on the selected service. This conversation keeps its current service and history.",
-    "branchModelUnavailable": "The model {{model}} is not available from this service. Choose a model to create the branch."
+    "branchModelUnavailable": "The model {{model}} is not available from this service. Choose a model to create the branch.",
+    "commands": {
+      "help": "Show help documentation for Claude Code",
+      "models": "View available models for the current provider",
+      "clear": "Clear this session's context and keep its history",
+      "cost": "Display token usage information",
+      "memory": "Open CLAUDE.md memory file for editing",
+      "config": "Open settings and configuration",
+      "status": "Show system status and version information"
+    }
   },
   "prediction": {
     "accept": "Use",

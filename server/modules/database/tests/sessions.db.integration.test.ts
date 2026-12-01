@@ -8,7 +8,10 @@ import { closeConnection, getConnection } from '@/modules/database/connection.js
 import { initializeDatabase } from '@/modules/database/init-db.js';
 import { runMigrations } from '@/modules/database/migrations.js';
 import { projectsDb } from '@/modules/database/repositories/projects.db.js';
+import { sessionPinsDb } from '@/modules/database/repositories/session-pins.db.js';
+import { sessionRuntimeDb } from '@/modules/database/repositories/session-runtime.db.js';
 import { sessionsDb } from '@/modules/database/repositories/sessions.db.js';
+import { userDb } from '@/modules/database/repositories/users.js';
 
 async function withIsolatedDatabase(runTest: () => void | Promise<void>): Promise<void> {
   const previousDatabasePath = process.env.DATABASE_PATH;
@@ -200,5 +203,157 @@ test('recent sessions are globally ordered, paginated, and limited to visible co
       secondPage.sessions.map((session) => session.session_id),
       ['session-middle', 'session-oldest'],
     );
+  });
+});
+
+test('getLatestProjectSelection reads the newest session of that provider in the project', async () => {
+  await withIsolatedDatabase(() => {
+    const project = '/workspace/demo-project';
+    sessionsDb.createSession('session-old', 'claude', project, 'Old', '2026-07-18T09:00:00.000Z', '2026-07-18T09:00:00.000Z');
+    sessionsDb.createSession('session-new', 'claude', project, 'New', '2026-07-18T10:00:00.000Z', '2026-07-18T10:00:00.000Z');
+    sessionsDb.createSession('session-codex', 'codex', project, 'Codex', '2026-07-18T11:00:00.000Z', '2026-07-18T11:00:00.000Z');
+    sessionsDb.createSession('session-other', 'claude', '/workspace/other', 'Other', '2026-07-18T12:00:00.000Z', '2026-07-18T12:00:00.000Z');
+    sessionsDb.setSessionModel('session-old', 'sonnet');
+    sessionsDb.setSessionModel('session-new', 'opus');
+    sessionsDb.setSessionEffort('session-new', 'high');
+    sessionsDb.setSessionPermissionMode('session-new', 'acceptEdits');
+    sessionsDb.setSessionModel('session-codex', 'gpt-5.4');
+    sessionsDb.setSessionModel('session-other', 'haiku');
+
+    assert.deepEqual({ ...sessionsDb.getLatestProjectSelection(project, 'claude') }, {
+      model: 'opus',
+      effort: 'high',
+      permission_mode: 'acceptEdits',
+    });
+    assert.equal(sessionsDb.getLatestProjectSelection(project, 'cursor'), null);
+
+    sessionsDb.updateSessionIsArchived('session-new', true);
+    assert.equal(sessionsDb.getLatestProjectSelection(project, 'claude')?.model, 'sonnet');
+  });
+});
+
+test('a fork keeps the permission mode of the session it was branched from', async () => {
+  await withIsolatedDatabase(() => {
+    sessionsDb.createForkedSession({
+      sessionId: 'fork', provider: 'claude', projectPath: '/workspace/demo-project', customName: 'Fork',
+      providerSessionId: 'native-fork', jsonlPath: '/transcripts/fork.jsonl', forkedFromSessionId: 'source',
+      model: 'opus', effort: 'high', permissionMode: 'plan',
+    });
+    assert.equal(sessionsDb.getSessionById('fork')?.permission_mode, 'plan');
+  });
+});
+
+test('getLatestProjectSelection normalizes paths and excludes hidden Codex exec and retired DSH rows', { concurrency: false }, async () => {
+  const previousRuntime = process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+  delete process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+  try {
+    await withIsolatedDatabase(() => {
+      const project = '/workspace/codex-project';
+      sessionsDb.createAppSession('codex-app', 'codex', `${project}/`);
+      sessionsDb.assignProviderSessionId('codex-app', 'native-codex-app');
+      sessionsDb.setSessionModel('codex-app', 'gpt-5.4');
+      sessionsDb.setSessionEffort('codex-app', 'high');
+      sessionsDb.setSessionPermissionMode('codex-app', 'acceptEdits');
+      getConnection().prepare("UPDATE sessions SET updated_at = '2026-07-18T10:00:00.000Z' WHERE session_id = ?").run('codex-app');
+
+      // Newer hidden exec-origin Codex row must not hijack default app-server project selection.
+      sessionsDb.createSession('codex-exec', 'codex', project, 'Exec', '2026-07-18T11:00:00.000Z', '2026-07-18T11:00:00.000Z', '/tmp/exec.jsonl', 'exec');
+      sessionsDb.setSessionModel('codex-exec', 'gpt-5.4-mini');
+      sessionsDb.setSessionPermissionMode('codex-exec', 'bypassPermissions');
+
+      // Retired DSH rows stay archivable and readable by id, never surfaced in lists or project selection.
+      sessionsDb.createSession('legacy-dsh', 'dsh', project, 'Legacy DSH', '2026-07-18T12:00:00.000Z', '2026-07-18T12:00:00.000Z');
+      sessionsDb.setSessionModel('legacy-dsh', 'deepseek-chat');
+      sessionsDb.setSessionPermissionMode('legacy-dsh', 'default');
+
+      assert.deepEqual({ ...sessionsDb.getLatestProjectSelection(`${project}/sub/..`, 'codex') }, {
+        model: 'gpt-5.4',
+        effort: 'high',
+        permission_mode: 'acceptEdits',
+      });
+      assert.equal(sessionsDb.getLatestProjectSelection(project, 'dsh'), null);
+
+      sessionsDb.updateSessionIsArchived('legacy-dsh', true);
+      assert.equal(sessionsDb.getSessionById('legacy-dsh')?.isArchived, 1);
+      assert.equal(sessionsDb.getArchivedSessions().some((row) => row.session_id === 'legacy-dsh'), false);
+      assert.equal(sessionsDb.getAllSessions().some((row) => row.session_id === 'legacy-dsh'), false);
+
+      process.env.CLOUDCLI_CODEX_RUNTIME_MODE = 'sdk';
+      assert.equal(sessionsDb.getLatestProjectSelection(project, 'codex')?.model, 'gpt-5.4-mini');
+    });
+  } finally {
+    if (previousRuntime === undefined) delete process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+    else process.env.CLOUDCLI_CODEX_RUNTIME_MODE = previousRuntime;
+  }
+});
+
+test('permission_mode migration preserves Codex runtime settings, pins, handoff turns, and retired DSH rows', async () => {
+  await withIsolatedDatabase(() => {
+    const db = getConnection();
+    const userId = Number(userDb.createUser('perm-mig-user', 'unused-hash').id);
+    sessionsDb.createAppSession('codex-app', 'codex', '/workspace/demo-project', 'Codex App');
+    sessionsDb.assignProviderSessionId('codex-app', 'codex-native');
+    sessionsDb.setSessionModel('codex-app', 'gpt-5.4');
+    sessionsDb.setSessionEffort('codex-app', 'high');
+    sessionsDb.setSessionSource('codex-app', 'vscode');
+    sessionsDb.recordSessionOpened('codex-app', Date.parse('2026-10-01T00:00:00.000Z'));
+    sessionRuntimeDb.update('codex-app', { runtime: 'app-server', mode: 'plan', queueHeld: true });
+    sessionRuntimeDb.recordWorkerHandoffTurn('codex-app', 'turn-1');
+    sessionPinsDb.setPinned(userId, 'codex-app', true);
+
+    sessionsDb.createSession('dsh-row', 'dsh', '/workspace/demo-project', 'Retired DSH');
+    sessionsDb.updateSessionIsArchived('dsh-row', true);
+
+    // Model an installation from before permission_mode existed.
+    db.exec('ALTER TABLE sessions DROP COLUMN permission_mode');
+    runMigrations(db);
+    runMigrations(db);
+
+    const row = sessionsDb.getSessionById('codex-app')!;
+    assert.equal(row.provider_session_id, 'codex-native');
+    assert.equal(row.session_source, 'vscode');
+    assert.equal(row.model, 'gpt-5.4');
+    assert.equal(row.effort, 'high');
+    assert.equal(row.permission_mode, null);
+    assert.equal(row.last_opened_at, '2026-10-01T00:00:00.000Z');
+    assert.deepEqual(sessionRuntimeDb.get('codex-app'), { runtime: 'app-server', mode: 'plan', queueHeld: true });
+    assert.deepEqual([...sessionRuntimeDb.getWorkerHandoffTurnIds('codex-app')], ['turn-1']);
+    assert.deepEqual(sessionPinsDb.list(userId).map((pin) => pin.session_id), ['codex-app']);
+    assert.equal(sessionsDb.getSessionById('dsh-row')?.isArchived, 1);
+
+    sessionsDb.setSessionPermissionMode('codex-app', 'acceptEdits');
+    assert.equal(sessionsDb.getSessionById('codex-app')?.permission_mode, 'acceptEdits');
+    assert.deepEqual(db.pragma('foreign_key_check'), []);
+  });
+});
+
+test('createForkedSession preserves permission_mode, pins, and Codex worker handoff turns', async () => {
+  await withIsolatedDatabase(() => {
+    const userId = Number(userDb.createUser('fork-pin-user', 'unused-hash').id);
+    sessionsDb.createAppSession('source-codex', 'codex', '/workspace/demo-project', 'Source');
+    sessionRuntimeDb.recordWorkerHandoffTurn('source-codex', 'turn-root');
+    sessionsDb.createAppSession('native-fork-dup', 'codex', '/workspace/demo-project', 'Watcher Dup');
+    sessionPinsDb.setPinned(userId, 'native-fork-dup', true);
+
+    sessionsDb.createForkedSession({
+      sessionId: 'fork-codex',
+      provider: 'codex',
+      projectPath: '/workspace/demo-project/',
+      customName: 'Fork Codex',
+      providerSessionId: 'native-fork-dup',
+      jsonlPath: '/transcripts/fork-codex.jsonl',
+      forkedFromSessionId: 'source-codex',
+      model: 'gpt-5.4',
+      effort: 'high',
+      permissionMode: 'acceptEdits',
+    });
+
+    const fork = sessionsDb.getSessionById('fork-codex')!;
+    assert.equal(fork.permission_mode, 'acceptEdits');
+    assert.equal(fork.forked_from_session_id, 'source-codex');
+    assert.equal(fork.provider_session_id, 'native-fork-dup');
+    assert.equal(fork.project_path, '/workspace/demo-project');
+    assert.deepEqual(sessionPinsDb.list(userId).map((pin) => pin.session_id), ['fork-codex']);
+    assert.deepEqual([...sessionRuntimeDb.getWorkerHandoffTurnIds('fork-codex')], ['turn-root']);
   });
 });

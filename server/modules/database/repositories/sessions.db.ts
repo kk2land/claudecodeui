@@ -21,6 +21,8 @@ type SessionRow = {
   model: string | null;
   /** Reasoning effort this session runs with; NULL until the app records one. */
   effort: string | null;
+  /** Permission mode this session runs with; NULL until the app records one. */
+  permission_mode: string | null;
   /** The app session this one was branched from; NULL unless it is a fork. */
   forked_from_session_id: string | null;
   isArchived: number;
@@ -53,7 +55,7 @@ function preservePinsOnReplacement(sourceId: string, targetId: string, replace: 
 }
 
 const SESSION_ROW_COLUMNS =
-  'session_id, provider, provider_session_id, project_path, jsonl_path, session_source, custom_name, model, effort, forked_from_session_id, isArchived, created_at, updated_at, last_opened_at';
+  'session_id, provider, provider_session_id, project_path, jsonl_path, session_source, custom_name, model, effort, permission_mode, forked_from_session_id, isArchived, created_at, updated_at, last_opened_at';
 
 /**
  * Provider ids this build no longer registers. Their rows stay available by id
@@ -62,14 +64,14 @@ const SESSION_ROW_COLUMNS =
  */
 const RETIRED_SESSION_PROVIDERS: readonly string[] = ['gptweb', 'dsh'];
 
-/** SQL form of `RETIRED_SESSION_PROVIDERS`, optionally qualified by a table alias. */
+/** SQL form of `RETIRED_SESSION_PROVIDERS`, optionally qualified by a table alias. Used by `session-pins.db.ts`. */
 export function retiredProviderSql(alias?: string): string {
   const column = alias ? `${alias}.provider` : 'provider';
   const list = RETIRED_SESSION_PROVIDERS.map((provider) => `'${provider}'`).join(', ');
   return `${column} NOT IN (${list})`;
 }
 
-/** True for a provider id this build retired: its stored rows are never listed, pinned or dispatched. */
+/** True for a provider id this build retired: its stored rows are never listed, pinned or dispatched. Used by Providers. */
 export function isRetiredSessionProvider(provider: string): boolean {
   return RETIRED_SESSION_PROVIDERS.includes(provider);
 }
@@ -328,6 +330,7 @@ export const sessionsDb = {
     forkedFromSessionId: string;
     model: string | null;
     effort: string | null;
+    permissionMode?: string | null;
   }): string {
     const db = getConnection();
     const normalizedProjectPath = normalizeProjectPathForProvider(input.provider, input.projectPath);
@@ -343,8 +346,8 @@ export const sessionsDb = {
         AND session_id NOT IN (SELECT session_id FROM scheduled_task_sessions)`)
         .run(input.providerSessionId, input.providerSessionId, input.sessionId, input.provider);
       db.prepare(
-        `INSERT INTO sessions (session_id, provider, provider_session_id, custom_name, project_path, jsonl_path, model, effort, forked_from_session_id, isArchived, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+        `INSERT INTO sessions (session_id, provider, provider_session_id, custom_name, project_path, jsonl_path, model, effort, permission_mode, forked_from_session_id, isArchived, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
       ).run(
         input.sessionId,
         input.provider,
@@ -354,6 +357,7 @@ export const sessionsDb = {
         input.jsonlPath,
         input.model,
         input.effort,
+        input.permissionMode ?? null,
         input.forkedFromSessionId,
       );
       // The fork now owns the markers it inherited: pruning the source row must
@@ -647,6 +651,44 @@ export const sessionsDb = {
        SET effort = ?
        WHERE session_id = ?`
     ).run(effort, sessionId);
+  },
+
+  /** Records the permission mode one session runs with, like `setSessionEffort`. */
+  setSessionPermissionMode(sessionId: string, permissionMode: string): void {
+    const db = getConnection();
+    db.prepare(
+      `UPDATE sessions
+       SET permission_mode = ?
+       WHERE session_id = ?`
+    ).run(permissionMode, sessionId);
+  },
+
+  /**
+   * The selection of the provider's most recently active session in a project,
+   * which a new chat in that project starts from.
+   */
+  getLatestProjectSelection(
+    projectPath: string,
+    provider: string,
+  ): Pick<SessionRow, 'model' | 'effort' | 'permission_mode'> | null {
+    const db = getConnection();
+    const normalizedProjectPath = normalizeProjectPathForProvider(provider, projectPath);
+    const row = db
+      .prepare(
+        `SELECT model, effort, permission_mode
+         FROM sessions
+         WHERE project_path = ?
+           AND provider = ?
+           AND isArchived = 0
+           AND ${visibleSessionsSql()}
+           AND (model IS NOT NULL OR permission_mode IS NOT NULL)
+         ORDER BY julianday(COALESCE(updated_at, created_at)) DESC, session_id DESC
+         LIMIT 1`
+      )
+      .get(normalizedProjectPath, provider) as
+      Pick<SessionRow, 'model' | 'effort' | 'permission_mode'> | undefined;
+
+    return row ?? null;
   },
 
   updateSessionCustomName(sessionId: string, customName: string): void {

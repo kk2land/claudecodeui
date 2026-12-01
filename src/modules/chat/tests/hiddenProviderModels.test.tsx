@@ -86,6 +86,7 @@ function renderModelsCommand(provider: LLMProvider, hiddenModelProviders: LLMPro
     payload={{ kind: 'models', data: { current: { provider, model: `${provider}-builtin` } } }}
     onClose={() => {}} providerModelCatalog={CATALOGS} providerModelActions={ACTIONS} hiddenModelProviders={hiddenModelProviders}
     activeProvider={provider} activeProviderModel={`${provider}-builtin`} currentSessionId={sessionId}
+    savesPickOnSession={() => Boolean(sessionId)}
     onSelectProviderModel={async (_provider, model) => ({ scope: sessionId ? 'session' : 'default', model })}
   />);
 }
@@ -324,6 +325,7 @@ test('an already open session model library drops hidden models when navigating 
     payload={{ kind: 'models', data: { current: { provider: 'cursor', model: 'cursor-builtin' } } }}
     onClose={() => {}} providerModelCatalog={CATALOGS} providerModelActions={ACTIONS} hiddenModelProviders={['cursor']}
     activeProvider="claude" activeProviderModel="claude-builtin" currentSessionId={null}
+    savesPickOnSession={() => false}
     onSelectProviderModel={async (_provider, model) => ({ scope: 'default', model })}
   />);
   assert.equal(Boolean(screen.queryByRole('button', { name: /Cursor/ })), false);
