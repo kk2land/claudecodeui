@@ -13,6 +13,7 @@ import type {
   WorkerOwner,
   WorkerWakeSource,
   WorkerWakeTurnInput,
+  WorkerYieldHandoff,
 } from '@/shared/index.js';
 
 import type { WorkerIpcClient } from './worker-ipc.client.js';
@@ -38,6 +39,13 @@ type WorkerHostDependencies = {
       goal?: CodexSessionState['goal'];
     } | undefined;
     hasBackgroundWork(sessionId: string): boolean;
+  };
+  /**
+   * Captures this session's live native Codex turn for an explicit `worker_yield`. Absent when
+   * Workers are unavailable, which reports an actual refusal to the plugin.
+   */
+  codexWorker?: {
+    prepareWorkerYield(sessionId: string): WorkerYieldHandoff | null;
   };
   hasActiveRun(sessionId: string): boolean;
   sessions: { getSessionById(sessionId: string): SessionLookup };
@@ -340,7 +348,7 @@ export function createWorkerHostService(dependencies: WorkerHostDependencies) {
         `Automatic Worker ${hasReminders ? 'progress reminder / execution result' : 'execution result'} (batch ${source.batchId}).`,
         'This is not user acceptance. Review the result before continuing.',
         ...(hasReminders ? [
-          'A running status is a soft reminder. Read worker_get for the current run, compare deliverables, diff and verification evidence, and wait for the next notification while there is useful progress.',
+          'A running status is a soft reminder. Match this notification in one worker_context call, read worker_logs by runId to compare deliverables, diff and verification evidence, and wait for the next notification while there is useful progress. Use worker_list only when the user explicitly asks for status.',
           'For deviation or a persistent stall cancel only that worker with worker_cancel (pause: false) and confirm the stop before resuming. A user Stop needs an explicit continuation, and an unknown run needs verification that it stopped before worker_recover.',
         ] : []),
         '',
@@ -650,14 +658,41 @@ export function createWorkerHostService(dependencies: WorkerHostDependencies) {
   return {
     bridge,
     fenceCancel,
-    /** The MCP proxy checks live skill policy; the plugin still owns token authentication. */
-    async assertMcpSkillEnabled(authorization: string | undefined): Promise<void> {
+    /**
+     * Trusted owner lookup + native turn capture for one MCP request.
+     *
+     * The capture is synchronous and happens before the skill check's first await, so a turn
+     * that starts while that check is pending can never be the turn this request hands back.
+     * The closure re-checks the same owner and turn when the plugin later confirms the handoff.
+     * An unknown token returns null and is forwarded unchanged to the plugin. A known owner with
+     * no handoff keeps the object: the proxy tells the plugin the turn is deferred for now, which
+     * is distinct from a host that cannot negotiate a handoff at all.
+     */
+    async prepareMcpRequest(authorization: string | undefined): Promise<{ handoff: WorkerYieldHandoff | null } | null> {
       const entry = currentOwners().find((candidate) => authorization === `Bearer ${candidate.token}`);
-      if (entry && !await isSkillEnabled(entry.provider, entry.owner.projectPath)) {
+      if (!entry) return null;
+      let handoff: WorkerYieldHandoff | null = null;
+      if (isCurrentOwner(entry) && !entry.owner.paused && dependencies.codexWorker) {
+        try {
+          const captured = dependencies.codexWorker.prepareWorkerYield(entry.owner.parentSessionId);
+          if (captured) {
+            handoff = {
+              async interrupt() {
+                if (owners.get(entry.owner.id) !== entry || !isCurrentOwner(entry) || entry.owner.paused) return false;
+                return captured.interrupt();
+              },
+            };
+          }
+        } catch (error) {
+          log('[Workers] worker_yield capture failed', error);
+        }
+      }
+      if (!await isSkillEnabled(entry.provider, entry.owner.projectPath)) {
         throw new AppError('The cloudcli-workers skill is disabled for this session.', {
           code: 'WORKER_SKILL_DISABLED', statusCode: 403,
         });
       }
+      return { handoff };
     },
     initialize() {
       unsubscribe.push(

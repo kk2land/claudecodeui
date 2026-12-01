@@ -13,6 +13,7 @@ import {
 } from '@/modules/database/index.js';
 import { sessionsService } from '@/modules/providers/index.js';
 import { chatRunRegistry, startResidentContinueTurn } from '@/modules/websocket/index.js';
+import { createCompleteMessage } from '@/shared/index.js';
 import type { ChatRunDispatch } from '@/modules/websocket/index.js';
 import type {
   ProviderRuntimeGateway,
@@ -116,6 +117,57 @@ function admitRun(
   });
   assert.ok(run);
   return run;
+}
+
+/** Seeds a running resident binding whose episode waits on an explicit Worker handoff. */
+function seedHandoffWait(taskId: string, sessionId: string, runtime: 'app-server' | 'sdk'): void {
+  sessionsDb.createAppSession(sessionId, 'codex', os.tmpdir(), taskId);
+  sessionsDb.assignProviderSessionId(sessionId, `native-${sessionId}`);
+  sessionRuntimeDb.update(sessionId, { runtime, queueHeld: false });
+  residentBindingsDb.insert({
+    taskId,
+    sessionId,
+    projectId: '',
+    name: taskId,
+    provider: 'codex',
+    providerSessionId: `native-${sessionId}`,
+    enabled: true,
+    visible: true,
+    status: 'running',
+    executionId: 'exec-before-handoff',
+    stopCause: null,
+    terminal: null,
+    permissionMode: null,
+    sandboxMode: null,
+    model: null,
+    effort: null,
+    runtime,
+  });
+  const run = chatRunRegistry.startRun({
+    appSessionId: sessionId,
+    provider: 'codex',
+    providerSessionId: `native-${sessionId}`,
+    connection: null,
+    userId: null,
+    dispatch: {
+      origin: 'foreground',
+      permissionMode: null,
+      sandboxMode: null,
+      model: null,
+      effort: null,
+      runtimeMode: runtime,
+    },
+  });
+  assert.ok(run);
+  run.writer.send({
+    ...createCompleteMessage({
+      provider: 'codex', sessionId: `native-${sessionId}`, exitCode: 0, aborted: false, workerHandoff: true,
+    }),
+    goalActive: false,
+    stopping: false,
+  });
+  assert.equal(residentBindingsDb.getByTaskId(taskId)?.status, 'running');
+  assert.equal(residentBindingsDb.getByTaskId(taskId)?.terminal, null);
 }
 
 test('adoption requires a real active run, binds once, and records dispatch permissions', async () => {
@@ -339,6 +391,232 @@ test('a foreground turn after a natural end is tracked and classified from the p
     assert.equal(failed.terminal?.status, 'failed');
     assert.equal(failed.terminal?.alert, true);
     assert.match(failed.terminal?.reason ?? '', /exited with code 1/);
+    await harness.host.shutdown();
+  });
+});
+
+test('an explicit Worker handoff keeps the resident episode open until the Worker turn settles it', async () => {
+  await withDatabase(async () => {
+    const harness = createHarness();
+    const run = admitRun();
+    await harness.host.handleRequest('adopt', { taskId: 'task-1', sessionId: SESSION });
+    // The native turn was interrupted on purpose with a Worker still running.
+    run.writer.send({
+      ...createCompleteMessage({ provider: 'codex', sessionId: 'native-thread-1', exitCode: 0, aborted: false, workerHandoff: true }),
+      goalActive: false,
+      stopping: false,
+    });
+    assert.equal(residentBindingsDb.getByTaskId('task-1')?.status, 'running');
+    // The dispatcher may report the session settled before the Worker notifies: still no episode end.
+    harness.host.onSessionSettled(SESSION);
+    assert.equal(residentBindingsDb.getByTaskId('task-1')?.status, 'running');
+    assert.equal(residentBindingsDb.getByTaskId('task-1')?.terminal, null);
+
+    // The Worker notification opens an ordinary turn; its normal completion settles the episode.
+    const wake = admitRun('foreground');
+    wake.writer.send(createCompleteMessage({ provider: 'codex', sessionId: 'native-thread-1', exitCode: 0, aborted: false }));
+    harness.host.onSessionSettled(SESSION);
+    const settled = residentBindingsDb.getByTaskId('task-1')!;
+    assert.equal(settled.status, 'stopped');
+    assert.equal(settled.terminal?.cause, 'completed');
+    assert.equal(settled.terminal?.status, 'success');
+    await harness.host.shutdown();
+  });
+});
+
+test('a control terminal after a Worker handoff keeps the episode open until the Worker settles it', async () => {
+  await withDatabase(async () => {
+    const harness = createHarness();
+    const run = admitRun();
+    await harness.host.handleRequest('adopt', { taskId: 'task-1', sessionId: SESSION });
+    // The genuine handoff terminal reports success:false with exit code 0 and workerHandoff.
+    run.writer.send({
+      ...createCompleteMessage({ provider: 'codex', sessionId: 'native-thread-1', exitCode: 0, aborted: false, workerHandoff: true }),
+      success: false,
+      goalActive: false,
+      stopping: false,
+    });
+    harness.host.onSessionSettled(SESSION);
+    assert.equal(residentBindingsDb.getByTaskId('task-1')?.status, 'running');
+    const terminalsBefore = harness.events.filter((event) => event.event === 'terminal').length;
+
+    // A manual compaction is an origin=control run: it takes the session's single registry
+    // slot and its terminal settles through the dispatcher without touching the binding.
+    const compact = admitRun('control');
+    compact.writer.send(createCompleteMessage({ provider: 'codex', sessionId: 'native-thread-1', exitCode: 0, aborted: false }));
+    harness.host.onSessionSettled(SESSION);
+    const held = residentBindingsDb.getByTaskId('task-1')!;
+    assert.equal(held.status, 'running');
+    assert.equal(held.terminal, null);
+    assert.equal(harness.events.filter((event) => event.event === 'terminal').length, terminalsBefore);
+
+    // The Worker wake opens the ordinary settling turn; only its completion ends the episode.
+    const wake = admitRun('detached');
+    wake.writer.send(createCompleteMessage({ provider: 'codex', sessionId: 'native-thread-1', exitCode: 0, aborted: false }));
+    harness.host.onSessionSettled(SESSION);
+    const settled = residentBindingsDb.getByTaskId('task-1')!;
+    assert.equal(settled.status, 'stopped');
+    assert.equal(settled.terminal?.cause, 'completed');
+    assert.equal(settled.terminal?.status, 'success');
+    await harness.host.shutdown();
+  });
+});
+
+test('a handoff terminal that is not a genuine native handoff still settles as a failure', async () => {
+  await withDatabase(async () => {
+    const harness = createHarness();
+    const run = admitRun();
+    await harness.host.handleRequest('adopt', { taskId: 'task-1', sessionId: SESSION });
+    // A non-zero exit proves this was not the deliberate interrupted handoff terminal.
+    run.writer.send({
+      ...createCompleteMessage({ provider: 'codex', sessionId: 'native-thread-1', exitCode: 1, aborted: false, workerHandoff: true }),
+      goalActive: false,
+      stopping: false,
+    });
+    harness.host.onSessionSettled(SESSION);
+    const failed = residentBindingsDb.getByTaskId('task-1')!;
+    assert.equal(failed.status, 'stopped');
+    assert.equal(failed.terminal?.cause, 'failed');
+    assert.equal(failed.terminal?.status, 'failed');
+    assert.equal(failed.terminal?.alert, true);
+    await harness.host.shutdown();
+  });
+});
+
+test('a confirmed app-server stop settles only the app-server Worker handoff waits as silent user stops', async () => {
+  await withDatabase(async () => {
+    const harness = createHarness();
+    const run = admitRun();
+    await harness.host.handleRequest('adopt', { taskId: 'task-1', sessionId: SESSION });
+    run.writer.send({
+      ...createCompleteMessage({ provider: 'codex', sessionId: 'native-thread-1', exitCode: 0, aborted: false, workerHandoff: true }),
+      goalActive: false,
+      stopping: false,
+    });
+    // The stop is process-wide, so other app-server handoff waits it killed are affected too.
+    seedHandoffWait('task-other', 'other-session', 'app-server');
+    // An SDK runtime runs in its own process, and an ordinary running turn holds no wait.
+    seedHandoffWait('task-sdk', 'sdk-session', 'sdk');
+    residentBindingsDb.insert({
+      taskId: 'task-plain',
+      sessionId: 'plain-session',
+      projectId: '',
+      name: 'plain',
+      provider: 'codex',
+      providerSessionId: 'native-plain',
+      enabled: true,
+      visible: true,
+      status: 'running',
+      executionId: 'exec-plain',
+      stopCause: null,
+      terminal: null,
+      permissionMode: null,
+      sandboxMode: null,
+      model: null,
+      effort: null,
+      runtime: 'app-server',
+    });
+
+    harness.host.onAppServerStopped();
+
+    for (const taskId of ['task-1', 'task-other']) {
+      const settled = residentBindingsDb.getByTaskId(taskId)!;
+      assert.equal(settled.status, 'stopped');
+      assert.equal(settled.terminal?.cause, 'user_stopped');
+      assert.equal(settled.terminal?.alert, false);
+    }
+    for (const taskId of ['task-sdk', 'task-plain']) {
+      const untouched = residentBindingsDb.getByTaskId(taskId)!;
+      assert.equal(untouched.status, 'running');
+      assert.equal(untouched.terminal, null);
+    }
+    // The surviving handoff wait still guards its episode.
+    harness.host.onSessionSettled('sdk-session');
+    assert.equal(residentBindingsDb.getByTaskId('task-sdk')?.status, 'running');
+    await harness.host.shutdown();
+
+    // A restart never continues an episode the confirmed stop already ended.
+    chatRunRegistry.clearAll();
+    const calls: ContinueCall[] = [];
+    const restarted = createHarness({
+      continueTurn: (input) => {
+        calls.push(input);
+        return { accepted: false, reason: 'unavailable', error: 'should not be called' };
+      },
+    });
+    await restarted.host.recoverAfterRestart();
+    assert.equal(calls.some((call) => call.sessionId === SESSION || call.sessionId === 'other-session'), false);
+    await restarted.host.shutdown();
+  });
+});
+
+test('a confirmed foreground Stop settles only the captured handoff execution, exactly once', async () => {
+  await withDatabase(async () => {
+    const harness = createHarness();
+    const run = admitRun();
+    await harness.host.handleRequest('adopt', { taskId: 'task-1', sessionId: SESSION });
+    run.writer.send({
+      ...createCompleteMessage({ provider: 'codex', sessionId: 'native-thread-1', exitCode: 0, aborted: false, workerHandoff: true }),
+      goalActive: false,
+      stopping: false,
+    });
+    const waiting = residentBindingsDb.getByTaskId('task-1')!;
+    assert.equal(waiting.status, 'running');
+    assert.equal(waiting.terminal, null);
+
+    // The target is bound to the current execution before the abort round trip.
+    const target = harness.host.captureStopTarget(SESSION);
+    assert.deepEqual(target, { taskId: 'task-1', executionId: waiting.executionId });
+    const terminalsBefore = harness.events.filter((event) => event.event === 'terminal').length;
+
+    // The confirmed stop ends the waiting episode silently.
+    assert.equal(harness.host.settleStopTarget(target!), true);
+    const settled = residentBindingsDb.getByTaskId('task-1')!;
+    assert.equal(settled.status, 'stopped');
+    assert.equal(settled.terminal?.cause, 'user_stopped');
+    assert.equal(settled.terminal?.status, 'stopped');
+    assert.equal(settled.terminal?.alert, false);
+
+    // A repeated confirmation cannot add a second terminal or alert.
+    assert.equal(harness.host.settleStopTarget(target!), false);
+    assert.equal(harness.events.filter((event) => event.event === 'terminal').length, terminalsBefore + 1);
+    await harness.host.shutdown();
+  });
+});
+
+test('a captured Stop never settles a newer turn and never repeats an aborted settlement', async () => {
+  await withDatabase(async () => {
+    const harness = createHarness();
+    const run = admitRun();
+    await harness.host.handleRequest('adopt', { taskId: 'task-1', sessionId: SESSION });
+    run.writer.send({
+      ...createCompleteMessage({ provider: 'codex', sessionId: 'native-thread-1', exitCode: 0, aborted: false, workerHandoff: true }),
+      goalActive: false,
+      stopping: false,
+    });
+    const target = harness.host.captureStopTarget(SESSION)!;
+
+    // A new turn was admitted while the stop was in flight: a different execution owns the session.
+    admitRun();
+    assert.notEqual(residentBindingsDb.getByTaskId('task-1')?.executionId, target.executionId);
+    assert.equal(harness.host.settleStopTarget(target), false);
+    const newer = residentBindingsDb.getByTaskId('task-1')!;
+    assert.equal(newer.status, 'running');
+    assert.equal(newer.terminal, null);
+
+    // The abort's own terminal converged the episode meanwhile; the settle is a no-op.
+    const abortedRun = chatRunRegistry.getRun(SESSION)!;
+    abortedRun.writer.send({
+      ...createCompleteMessage({ provider: 'codex', sessionId: 'native-thread-1', exitCode: 0, aborted: true }),
+      goalActive: false,
+      stopping: false,
+    });
+    const converged = residentBindingsDb.getByTaskId('task-1')!;
+    assert.equal(converged.status, 'stopped');
+    assert.equal(converged.terminal?.cause, 'user_stopped');
+    const terminalsBefore = harness.events.filter((event) => event.event === 'terminal').length;
+    assert.equal(harness.host.settleStopTarget(target), false);
+    assert.equal(harness.events.filter((event) => event.event === 'terminal').length, terminalsBefore);
     await harness.host.shutdown();
   });
 });

@@ -86,21 +86,24 @@ Worker 或后续 Worker。用户明确要求只委派部分工作时，按指定
 `writePaths` 是相对 cwd 的已声明范围，`[]` 表示只读任务；它约束任务与 review 范围，不是额外的文件系统
 权限。`worker_start`/`worker_resume` 是异步派发：接受请求（包括进入排队）后立即返回，Worker 在后台继续，
 父会话可以接收新的用户提示词。父会话只剩等待 Worker 时，应报告「已派发/后台进行」并结束当前派发回合、
-交还输入权，不要用重复 `worker_list`/`worker_get`/`worker_wait` 让回合保持 Processing，也不要把已派发
+交还输入权，不要用重复 `worker_list`/`worker_wait` 让回合保持 Processing，也不要把已派发
 说成验收完成。运行预算提醒与终态由 outbox 自动通知，届时再检查实际进展或验收。`worker_wait` 只在用户明确要求
 当前回合同步等待时调用一次，最长 25 秒。`worker_cancel` 取消，`worker_resume` 用原 worker 继续并保留 cwd、home 与原生会话
 身份，但创建新的 runId，可显式覆盖模型/effort。
 
-查询或验收时，按需用 `worker_list` 定位、`worker_get` 读取目标结果；已有响应足够就复用，通知 ID 批量
+查询或验收时，用户明确要求查看状态才用 `worker_list` 定位；通知到达后按需查一次 `worker_context` 匹配该通知的 worker/run，再按 `runId` 读 `worker_logs` 并核对 diff 与验证证据；已有响应足够就复用，通知 ID 批量
 `worker_ack`。证据不足时再增量读取相关日志；局部检查通过后，仅有新改动、失败或未决问题时重跑。
 
 主会话为每次新任务按其主要交付物标注单一 `taskRole`，不根据提示词关键词猜测：`testing`（测试）、
 `development`（开发）、`ui_design`（UI 设计）、`plan_research`（方案调研）、`plan_review`（方案审核）、`code_review`（代码审核）。
 新建时服务端在这轮输入前加入该角色的短内置职责和回报首句约定，正文按需补充验收信息；交接不必重复角色说明。
 角色也是配置倾向，不是硬限制：显式 `configId` 或 `type` 可覆盖，未匹配时回退默认配置。省略 `configId`
-时，只在已启用且 `roles` 包含该角色的配置中选择，取配置列表中的第一个匹配项；默认配置不覆盖排在前面的
-匹配项。无匹配或未提供 `taskRole` 时仍用默认配置（若在类型候选中），否则取首个已启用配置。显式
-`configId`/`type` 优先，但必须已启用且类型一致。满载
+时，只在已启用且 `roles` 包含该角色的配置中选择：按配置列表顺序取第一个在当前 `(parentSessionId, projectId,
+configId)` 键下仍有并发空位的匹配项，前一个匹配项满载时顺延到后面的匹配项（未受显式 type 或原生选项
+限制时可跨引擎）；所有匹配项都满载时在第一个通过额度检查的匹配项按原有 FIFO 排队，不因容量改用不含
+该角色的配置（仅当匹配项都因 AGY 额度不可用时才回退后续候选）。默认配置不覆盖排在前面的匹配项。无匹配
+或未提供 `taskRole` 时仍用默认配置（若在类型候选中），否则取首个已启用配置。显式 `configId`/`type`
+优先，但必须已启用且类型一致；显式 `type` 或原生 model/provider/effort 会锁定候选引擎，不跨引擎溢出。满载
 仍按原有 FIFO 排队；省略 `taskRole` 的新建任务发送原提示词，`worker_resume` 保持原配置且不重复注入角色提示；
 同一 `requestId` 的幂等重放保持原结果。
 同一任务因故障回退到默认配置时，用完整 `worker_context` 的 `settings.defaultConfigId` 作为新 `worker_start` 的
@@ -203,7 +206,7 @@ Worker 或后续 Worker。用户明确要求只委派部分工作时，按指定
 执行器配置为准，插件不虚构未支持的参数。
 
 设置页按实际能力提供新增、复制、拖动排序、删除、设为默认、启停、并发和硬超时编辑，并以整份 `configs`/
-`defaultConfigId` 文档原子保存。`configs` 数组顺序就是持久化的路由顺序（`taskRole` 取首个匹配项），拖动
+`defaultConfigId` 文档原子保存。`configs` 数组顺序就是持久化的路由顺序（`taskRole` 按该顺序取仍有并发空位的匹配项），拖动
 排序只是重新保存整份数组，无需额外字段或接口，且不改变 `defaultConfigId`。默认配置必须已启用，且至少有
 一个配置启用；停用当前默认配置时界面自动改选配置列表中首个
 已启用配置，没有已启用配置时提示并阻止保存；服务端仍校验 `defaultConfigId` 指向已启用配置。删除只移除
@@ -341,9 +344,12 @@ Codex `env` 在每次原生 start/resume 时合并到继承环境之上，同名
 ### 新任务选择与续接
 
 新 worker 的配置选择：显式 `configId` 优先，必须存在、已启用且与显式 `type` 一致；未提供 `configId` 时
-只在已启用的配置中路由，显式 `type` 先收窄候选，提供了 `taskRole` 时取候选中第一个 `roles` 包含该角色的
-配置（按 `configs` 列表顺序，默认配置不覆盖前面的匹配项）。无角色匹配或未提供 `taskRole` 时回退到类型
-候选中的默认配置，不在候选中则取首个配置。`worker_start`
+只在已启用的配置中路由，显式 `type` 先收窄候选，提供了 `taskRole` 时按 `configs` 列表顺序取第一个仍有
+并发空位的角色匹配配置，前一匹配项满载时顺延到后续匹配项（未受显式 type 或原生选项锁定时可跨引擎）；
+全部匹配项满载则在第一个匹配项排队，不占用不含该角色的配置，只有匹配项都因 AGY 额度不可用时才沿用
+后续候选回退。无角色匹配或未提供 `taskRole` 时回退到类型候选中的默认配置，不在候选中则取首个配置。
+并发空位按 `(parentSessionId, projectId, configId)` 计算，只统计占用中的运行和仍在准备 workspace 的
+同键受理，不把已排队或额度冷却中的任务当作占额。`worker_start`
 在接受请求时把最终 `configId`、`type`、model、provider、effort 快照到 worker/run（新建 AGY 标记
 `nativeProtocol: "acp"`）；之后修改设置不会改变已排队 run 已接受的值，原生启动（ACP 配置或 CLI argv）使用该快照。
 
@@ -572,8 +578,11 @@ host UI token 不能调用 MCP 或 IPC 控制操作。宿主运行时不会自�
 `plugins/worker/shared/contracts.ts` 是插件、宿主桥接与 UI 共用的纯类型契约；宿主从
 `server/shared/index.ts` 重导出实际使用部分，插件模块直接从该文件导入，禁止重复定义。跨进程使用：
 
-- MCP 工具：`worker_context`、`worker_plan_save`、`worker_list`、`worker_start`、`worker_resume`、`worker_get`、
-  `worker_logs`、`worker_wait`、`worker_ack`、`worker_cancel`、`worker_recover`、`worker_cleanup`。
+- MCP 工具：`worker_context`、`worker_plan_save`、`worker_list`、`worker_start`、`worker_resume`、
+  `worker_logs`、`worker_wait`、`worker_ack`、`worker_cancel`、`worker_recover`、`worker_cleanup`、`worker_yield`。
+  `worker_yield` 只在本回合没有独立工作、只剩等待 Worker 通知时作为最后一次工具调用使用：宿主接受后结束当前回合，
+  通知到达时自动唤醒下一轮，它不代表任务完成，也不会宣称已空闲或已送达；宿主暂不能交接（如用户插话尚未落定）时先处理
+  插话、只剩等待再交接，其他未接受情况按原方式简短结束回合。
 - UI 只通过宿主现有 RPC 代理访问插件受保护 REST，不接触 IPC。
 
 ## 验收限制

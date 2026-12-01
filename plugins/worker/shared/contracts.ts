@@ -148,7 +148,12 @@ export type WorkerStartInput = {
    * considers only enabled configs: an optional explicit `type` narrows the list first, then
    * `taskRole` takes the first matching config in the persisted `configs` order; with no role
    * match, or no `taskRole`, the default config wins when it is a candidate, otherwise the first
-   * candidate is used. The chosen config is recorded on the worker. An omitted key is left out
+   * candidate is used. A matching config whose `concurrency` is already occupied for this owner's
+   * `(parentSessionId, projectId, configId)` key yields to the next matching config, across
+   * engines, unless an explicit `type` or native selection locks the engine; when every match is
+   * full, the first match that passed the AGY quota check is returned so the existing FIFO queue
+   * holds it instead of spilling to a config that does not list the role. The chosen config is
+   * recorded on the worker. An omitted key is left out
    * of the replay fingerprint entirely (never recorded as null), so a replay keeps its original
    * config.
    */
@@ -162,11 +167,13 @@ export type WorkerStartInput = {
   type?: WorkerType;
   /**
    * Requested task role; one of `WORKER_TASK_ROLES`. A role narrows which enabled config an
-   * omitted `configId`/`type` selects, taking the first match in `configs` order, so it applies to
-   * new workers only. A new role worker also gets the role's short built-in responsibility and
-   * reporting guidance prepended to its launched prompt; the caller's prompt stays intact inside
-   * that text and remains the replay identity. A start without a role and every resume launch the
-   * prompt exactly as supplied, so a resume never repeats role guidance.
+   * omitted `configId`/`type` selects, taking the first match in `configs` order that still has a
+   * free concurrency slot for this owner (falling back to the first match when all matches are
+   * full), so it applies to new workers only. A new role worker also gets the role's short
+   * built-in responsibility and reporting guidance prepended to its launched prompt; the caller's
+   * prompt stays intact inside that text and remains the replay identity. A start without a role
+   * and every resume launch the prompt exactly as supplied, so a resume never repeats role
+   * guidance.
    */
   taskRole?: WorkerTaskRole;
   prompt: string;
@@ -491,7 +498,10 @@ export type WorkerNotification = {
  * canonical source of per-engine settings; there is no separate `engine` field copying `type`.
  *
  * The `configs` array order is the persisted routing priority: a `taskRole` start takes the
- * first enabled matching config in list order. The settings UI reorders the list by dragging
+ * first enabled matching config in list order that still has a free concurrency slot for the
+ * owner's key, then the next matching config (even another engine) when all earlier matches are
+ * full; when every match is full it queues on the first match instead of borrowing an unrelated
+ * config. The settings UI reorders the list by dragging
  * and saving the whole `configs` array, so no order field or extra API is needed; reordering
  * never changes `defaultConfigId`.
  *
@@ -741,7 +751,13 @@ export type CodexModelsDirectory = {
 /** Models exposed by one Codex inference service; never carries provider credentials. */
 export type CodexServiceModelCatalog = {
   modelProvider: string;
+  /** Ids the picker shows by default. */
   models: string[];
+  /**
+   * Provider-scoped rows, including hidden models; older hosts omit them. Rows come only from
+   * this service, so another service's models can never leak into the select.
+   */
+  items?: Array<WorkerModelOption & { isDefault?: boolean; hidden?: boolean }>;
 };
 
 /** One project row served to the settings UI from the host's project catalog. */
@@ -829,7 +845,10 @@ export type AgyQuotaSnapshot = {
 export type WorkerHostCatalogCapabilities = {
   models?(provider: "codex"): Promise<WorkerModelCatalog>;
   codexModelProviders?(): Promise<CodexModelsDirectory>;
-  codexModelProviderModels?(modelProvider: string): Promise<CodexServiceModelCatalog>;
+  codexModelProviderModels?(
+    modelProvider: string,
+    source?: "gateway",
+  ): Promise<CodexServiceModelCatalog>;
 };
 
 /** Worker counts keyed by every lifecycle status; absent keys are zero only in serialized data. */
@@ -892,6 +911,11 @@ export type AgyQuotaCooldown = {
   group: AgyQuotaGroupKind;
   /** ISO-8601 deadline before which new runs of this pool must wait. */
   until: string;
+  /**
+   * `runtime` when a run's own 429 is still cooling the pool, so the UI can explain a cooldown
+   * next to a healthy quota balance. Absent for quota or legacy rows.
+   */
+  reason?: "runtime";
 };
 
 /**
@@ -1102,6 +1126,32 @@ export type WorkerIpcEvent =
       event: "notification";
       value: WorkerNotification;
     };
+
+//----------------- EXPLICIT TURN HANDOFF ------------
+
+/**
+ * Internal request header the CloudCLI proxy adds only after it captured a handoff-capable
+ * native turn. It is not part of the MCP allowlist, so a client-supplied value never reaches
+ * the plugin.
+ */
+export const WORKER_YIELD_HEADER = "x-cloudcli-worker-yield";
+
+/** Marker value carried by both the host request header and the plugin response header. */
+export const WORKER_YIELD_MARKER = "handoff";
+
+/**
+ * Request-header value the CloudCLI proxy sends only for a known, authorized owner whose live
+ * turn cannot be handed off at this moment (for example while an accepted user steer has no
+ * native user item yet). It never authorizes a handoff; it only lets the plugin answer
+ * `YIELD_DEFERRED` instead of the more absolute `YIELD_UNSUPPORTED` that an old host implies.
+ */
+export const WORKER_YIELD_DEFERRED = "deferred";
+
+/**
+ * Internal response header the plugin sets only after an explicit, successful `worker_yield`.
+ * The host proxy strips it and hands the captured turn back to its own runtime.
+ */
+export const WORKER_YIELD_RESPONSE_HEADER = "x-cloudcli-worker-yield-applied";
 
 //----------------- CODEX HOST BRIDGE ------------
 

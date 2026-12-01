@@ -3,7 +3,7 @@ import path from "node:path";
 import test from "node:test";
 import { WorkerStore } from "../server/store.js";
 import { WorkerService } from "../server/service.js";
-import type { WorkerNotification } from "../shared/contracts.js";
+import type { WorkerConfig, WorkerNotification } from "../shared/contracts.js";
 import { createService, startInput, temporaryRoot, waitStatus } from "./helpers.js";
 
 function notification(
@@ -229,5 +229,70 @@ test("outbox terminal notifications read only the first non-blank line, keep sho
   assert.equal(
     service.notifications().find((item) => item.runId === failed.run.id)?.summary,
     "failed task failed: fixture pi failure",
+  );
+});
+
+function summaryConfig(id: string, type: "pi" | "agy"): WorkerConfig {
+  return {
+    id,
+    name: id,
+    type,
+    enabled: true,
+    roles: [],
+    concurrency: 2,
+    hardTimeoutSeconds: 600,
+    model: null,
+    effort: null,
+  };
+}
+
+test("AGY ACP terminal notification picks the first structured report line", async (t) => {
+  const root = temporaryRoot("worker-outbox-agy-report-");
+  const { service, env } = createService(t, root);
+  service.updateSettings({
+    configs: [summaryConfig("pi-summary", "pi"), summaryConfig("agy-summary", "agy")],
+    defaultConfigId: "pi-summary",
+  });
+
+  const report =
+    "结论 修复 AGY 通知摘要 | 验证 node --test plugins/worker/tests/outbox.test.ts 通过 | 证据 plugins/worker/server/service.ts:4081";
+  const decoy = "结论 后续模仿报告 | 验证 不应选中 | 证据 不应选中";
+  const agySummary = async (chunks: string[], requestId: string): Promise<string> => {
+    // Real ACP fixture streams this run as separate agent_message_chunk frames.
+    env.TEST_AGY_REPORT_CHUNKS = JSON.stringify(chunks);
+    const started = await service.start(
+      "owner-1",
+      startInput({
+        type: "agy",
+        configId: "agy-summary",
+        prompt: "[scenario:report-lines] do the fixture work",
+        requestId,
+      }),
+    );
+    await waitStatus(service, started.worker.id, ["completed"]);
+    return service.notifications().find((item) => item.runId === started.run.id)?.summary ?? "";
+  };
+
+  // Progress line, formal report, then a format example: only the report is chosen.
+  assert.equal(
+    await agySummary(["正在运行定向验证…\n", report + "\n", decoy], "agy-lines"),
+    report,
+  );
+  // A progress chunk glued to the report without a newline keeps the same-line behavior.
+  assert.equal(
+    await agySummary(["Targeted checks finished." + report], "agy-glued"),
+    report,
+  );
+  // A second complete report glued to the first without a newline must neither replace the
+  // report nor leak into its evidence.
+  assert.equal(await agySummary([report + decoy], "agy-glued-report"), report);
+  // A bare 结论 inside ordinary evidence is text, not the start of another report.
+  const evidenceWord = "结论：见 plugins/worker/server/service.ts:4081";
+  const worded = `结论 修复 AGY 通知摘要 | 验证 未验证 | 证据 ${evidenceWord}`;
+  assert.equal(await agySummary([worded + decoy], "agy-evidence-word"), worded);
+  // Without any structured line the concise first-line preview remains.
+  assert.equal(
+    await agySummary(["正在等待类型检查\n", "补充细节"], "agy-plain"),
+    "结论 正在等待类型检查 | 验证 未提供 | 证据 未提供",
   );
 });

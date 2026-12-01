@@ -31,6 +31,7 @@ import type {
   ResidentContinueAdmission,
   ProviderRuntimeWriter,
   QueuedChatMessage,
+  ResidentStopTarget,
   SideQuestion,
   SideQuestionEvent,
   WorkerWakeSource,
@@ -89,6 +90,25 @@ type ChatWebSocketDependencies = {
    * the tiny verify/queue window.
    */
   notifyQueueChanged?: (sessionId: string) => void;
+  /**
+   * Composition-injected notice that a Codex app-server stop was confirmed.
+   * The resident host settles the Worker handoff waits the killed process left
+   * behind; a queue hold alone is never treated as a user stop.
+   */
+  onAppServerStopped?: () => void;
+  /**
+   * Composition-injected capture of the resident execution a foreground Stop is
+   * about to abort. Called synchronously before `runtime.abort`, so the stop is
+   * bound to the episode open at request time; null when the session is not
+   * resident. `settleResidentStop` then settles exactly that target.
+   */
+  captureResidentStop?: (sessionId: string) => ResidentStopTarget | null;
+  /**
+   * Settles the captured resident episode once the provider confirmed the stop.
+   * Called only on success and only for the captured execution; returns whether
+   * the host committed a terminal.
+   */
+  settleResidentStop?: (target: ResidentStopTarget) => boolean;
 };
 
 /**
@@ -591,6 +611,9 @@ async function dispatchRun(
       effort: typeof clientOptions.effort === 'string' ? clientOptions.effort : session.effort,
       runtimeMode: codexSettings?.runtime ?? null,
     },
+    // A Worker wake-up may still be deferred by the native runtime; its
+    // reservation becomes a real resident run only at the native turn boundary.
+    deferStartNotification: workerWakeup,
   });
 
   if (!run) {
@@ -718,6 +741,9 @@ async function dispatchRun(
           code: 'WORKER_WAKE_STOPPED', statusCode: 409,
         });
       }
+      // The native turn really starts here, so only now does the reservation
+      // take over the session's run — a deferred wake-up never does.
+      chatRunRegistry.announceRunStarted(run);
       markTurnStarting();
     };
   } else if (waitsForCodexSetup || onInputAccepted) runtimeOptions.onTurnStarting = markTurnStarting;
@@ -754,8 +780,12 @@ async function dispatchRun(
     // a queued message can start the session's next run before this promise
     // settles, and the session-keyed completeRun would kill that new run.
     // A deferred Worker wake-up never started a native turn; its reservation is
-    // released as an aborted run so no failure is reported.
-    chatRunRegistry.completeRunIfCurrent(run, deferred ? { exitCode: 0, aborted: true } : { exitCode: 1 });
+    // released as an aborted, deferred run: clients drop it as a non-event, and
+    // resident settlement keeps the episode and its Worker wait open.
+    chatRunRegistry.completeRunIfCurrent(
+      run,
+      deferred ? { exitCode: 0, aborted: true, deferred: true } : { exitCode: 1 },
+    );
   }
 
   // With a server-owned acceptance callback, "started" means the provider
@@ -1198,10 +1228,19 @@ async function handleChatAbort(
   ) {
     sessionRuntimeDb.update(sessionId, { queueHeld: true });
   }
+  // Bound before the abort's round trip: the native turn may hand off to its
+  // Worker while the stop is in flight, and the completed run this handler
+  // captured can no longer be completed (completeRunIfCurrent is a no-op).
+  const residentStop = dependencies.captureResidentStop?.(sessionId) ?? null;
   const success = await dependencies.runtime.abort(provider, sessionId);
   // Scoped to the run that was stopped: a stop can take a round trip, and a
   // new run of the session may have started by the time it returns.
   if (success && run) chatRunRegistry.completeRunIfCurrent(run, { exitCode: 0, aborted: true });
+  // A confirmed stop of a resident episode that already handed off has no run
+  // left to complete, so the binding would stay "running" and be resumed after a
+  // restart. Settle only the execution captured above; the host ignores a newer
+  // turn and an episode another terminal already ended.
+  if (success && residentStop) dependencies.settleResidentStop?.(residentStop);
   sendJson(ws, { kind: 'control_result', sessionId, requestId: data.requestId,
     ok: success, error: success ? undefined : 'Stop has not been confirmed. Retry to check the running task.',
     ...(success ? {} : { code: 'STOP_NOT_CONFIRMED' }),
@@ -1604,6 +1643,7 @@ export function handleChatConnection(
             connection: ws,
             filterAttachments: filterAttachmentsToUploadStore,
             notifyQueueChanged: dependencies.notifyQueueChanged,
+            onAppServerStopped: dependencies.onAppServerStopped,
           }));
           return;
         case 'chat.edit-send':

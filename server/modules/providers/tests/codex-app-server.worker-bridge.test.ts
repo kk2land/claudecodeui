@@ -20,6 +20,7 @@ function harness(config: { keepaliveIntervalMs?: number } = {}) {
   let exit: (error: Error, instanceId?: string) => void = () => {};
   let nextTurn = 1;
   let running = true;
+  let requestOverride: ((method: string, params: AnyRecord) => Promise<unknown>) | null = null;
   const rpc: CodexRpcClient = {
     instanceId: 'transport-instance',
     ensureInstanceId: () => 'transport-instance',
@@ -28,6 +29,7 @@ function harness(config: { keepaliveIntervalMs?: number } = {}) {
     },
     async request<T>(method: string, params: AnyRecord = {}) {
       calls.push({ method, params });
+      if (requestOverride) return await requestOverride(method, params) as T;
       switch (method) {
         case 'thread/start': case 'thread/resume': return { thread: { id: 'native-thread' } } as T;
         case 'thread/read': return { thread: { turns: [] } } as T;
@@ -99,6 +101,7 @@ function harness(config: { keepaliveIntervalMs?: number } = {}) {
     setClose(impl: () => Promise<void>) { closeImpl = impl; },
     setActiveWorkers(value: boolean | ((sessionId: string) => boolean)) { activeWorkers = value; },
     setRunning(value: boolean) { running = value; },
+    setRequest(impl: ((method: string, params: AnyRecord) => Promise<unknown>) | null) { requestOverride = impl; },
     event: (frame: CodexRpcFrame) => notify(frame),
     exit: (error: Error, instanceId?: string) => exit(error, instanceId),
   };
@@ -507,4 +510,248 @@ test('explicit process Stop discards an in-flight Worker activity query and rele
   assert.equal(h.calls.filter((call) => call.method === 'thread/start').length, 1);
   assert.equal(h.events.length, messagesAfterTurn);
   await h.runtime.close();
+});
+
+test('an explicit worker_yield interrupts only its captured turn and turns idle on the native terminal', async () => {
+  const h = harness();
+  const run = h.runtime.run('in flight', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
+  const handoff = h.runtime.prepareWorkerYield('session-1');
+  assert.ok(handoff);
+  const interrupted = handoff.interrupt();
+  // A duplicate confirmation for the same turn never resends the native RPC.
+  assert.equal(await handoff.interrupt(), false);
+  await eventually(() => h.calls.some((call) => call.method === 'turn/interrupt'));
+  assert.equal(h.calls.filter((call) => call.method === 'turn/interrupt').length, 1);
+  assert.deepEqual(h.calls.find((call) => call.method === 'turn/interrupt')?.params,
+    { threadId: 'native-thread', turnId: 'turn-1' });
+  // A handoff never reports idle itself: the real native terminal still owns that transition.
+  assert.equal(h.runtime.getState('session-1').phase, 'running');
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'interrupted' } } });
+  assert.equal(await interrupted, true);
+  await run;
+  assert.equal(h.runtime.getState('session-1').phase, 'idle');
+  assert.equal(h.settingsDb.get('session-1').queueHeld, false);
+  const complete = h.events.filter((event) => event.kind === 'complete');
+  assert.equal(complete.length, 1);
+  // A handoff is not a user Stop: no aborted flag, no suggestion behind it.
+  assert.equal(complete[0].aborted, false);
+  assert.equal(h.calls.some((call) => call.method === 'thread/fork'), false);
+  await h.runtime.close();
+});
+
+test('an unconfirmed interrupt keeps the handoff fence until the native terminal', async () => {
+  const h = harness();
+  const run = h.runtime.run('in flight', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
+  h.setRequest(async (method) => {
+    if (method === 'turn/interrupt') {
+      throw new AppError('Codex app-server did not confirm turn/interrupt.', {
+        code: 'CODEX_APP_SERVER_TIMEOUT', statusCode: 504, details: { method, resultUnknown: true },
+      });
+    }
+    return {};
+  });
+  const handoff = h.runtime.prepareWorkerYield('session-1');
+  assert.ok(handoff);
+  await assert.rejects(handoff.interrupt(), { code: 'WORKER_HANDOFF_UNCONFIRMED' });
+  // The unconfirmed interrupt neither claims idle nor delivery: the session keeps running
+  // until the real native terminal arrives.
+  assert.equal(h.runtime.getState('session-1').phase, 'running');
+  assert.equal(h.events.some((event) => event.kind === 'complete'), false);
+  // The timeout only means the acknowledgement is missing: the interrupt may still land, so
+  // new input must stay fenced until the native terminal proves this turn ended.
+  await assert.rejects(h.runtime.control('session-1', {
+    action: 'steer', expectedTurnId: 'turn-1', requestId: 'receipt-1', content: 'new input', attachments: [],
+  }, options, h.writer, h.context), { code: 'STALE_TURN' });
+  assert.equal(await handoff.interrupt(), false, 'a duplicate handoff never resends the unconfirmed RPC');
+
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'interrupted' } } });
+  await run;
+  const complete = h.events.filter((event) => event.kind === 'complete');
+  assert.equal(complete.length, 1);
+  assert.equal(complete[0].workerHandoff, true);
+  assert.equal(complete[0].aborted, false);
+  assert.equal(complete[0].success, false);
+
+  // The next turn is a fresh fence and accepts input normally.
+  h.setRequest(null);
+  const next = h.runtime.run('next', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.filter((call) => call.method === 'turn/start').length === 2);
+  await h.runtime.control('session-1', {
+    action: 'steer', expectedTurnId: 'turn-2', requestId: 'receipt-2', content: 'next input', attachments: [],
+  }, options, h.writer, h.context);
+  assert.ok(h.calls.some((call) => call.method === 'turn/steer'));
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-2', status: 'completed' } } });
+  await next;
+  await h.runtime.close();
+});
+
+test('a deterministically rejected interrupt releases the handoff fence', async () => {
+  const h = harness();
+  const run = h.runtime.run('in flight', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
+  h.setRequest(async (method) => {
+    if (method === 'turn/interrupt') {
+      throw new AppError('method not found', { code: 'CODEX_APP_SERVER_REJECTED', statusCode: 502 });
+    }
+    return {};
+  });
+  const handoff = h.runtime.prepareWorkerYield('session-1');
+  assert.ok(handoff);
+  await assert.rejects(handoff.interrupt(), { code: 'CODEX_APP_SERVER_REJECTED' });
+  // A rejection proves no interrupt is pending, so the same turn accepts new input again.
+  await h.runtime.control('session-1', {
+    action: 'steer', expectedTurnId: 'turn-1', requestId: 'receipt-1', content: 'still here', attachments: [],
+  }, options, h.writer, h.context);
+  assert.ok(h.calls.some((call) => call.method === 'turn/steer'));
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'completed' } } });
+  await run;
+  assert.notEqual(h.events.filter((event) => event.kind === 'complete')[0]?.workerHandoff, true);
+  await h.runtime.close();
+});
+
+test('a native failure after the interrupt is not reported as a handoff', async () => {
+  const h = harness();
+  const run = h.runtime.run('in flight', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
+  const handoff = h.runtime.prepareWorkerYield('session-1');
+  assert.ok(handoff);
+  assert.equal(await handoff.interrupt(), true);
+  h.event({
+    method: 'turn/completed',
+    params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'failed', error: { message: 'proxy crashed' } } },
+  });
+  await run;
+  const complete = h.events.filter((event) => event.kind === 'complete');
+  assert.equal(complete.length, 1);
+  assert.notEqual(complete[0].workerHandoff, true);
+  assert.equal(complete[0].aborted, false);
+  assert.equal(complete[0].exitCode, 1);
+  await h.runtime.close();
+});
+
+test('a turn started after the capture and a user Stop are never interrupted by the old handoff', async () => {
+  const h = harness();
+  const first = h.runtime.run('first', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
+  const handoff = h.runtime.prepareWorkerYield('session-1');
+  assert.ok(handoff);
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'completed' } } });
+  await first;
+  const second = h.runtime.run('second', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.filter((call) => call.method === 'turn/start').length === 2);
+  assert.equal(await handoff.interrupt(), false);
+  assert.equal(h.calls.some((call) => call.method === 'turn/interrupt'), false);
+  await h.runtime.abort('session-1');
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-2', status: 'interrupted' } } });
+  await second;
+  await h.runtime.close();
+});
+
+test('a steer acknowledged by RPC but not echoed natively defers the handoff until its native item', async () => {
+  const h = harness();
+  const run = h.runtime.run('in flight', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
+  await h.runtime.control('session-1', {
+    action: 'steer', expectedTurnId: 'turn-1', requestId: 'receipt-1', content: 'also do this', attachments: [],
+  }, options, h.writer, h.context);
+  // The RPC acknowledgement and the synthetic outward user event are not native proof:
+  // interrupting here would drop the steer, so no capture is offered yet.
+  assert.equal(h.runtime.prepareWorkerYield('session-1'), null);
+  assert.equal(h.calls.some((call) => call.method === 'turn/interrupt'), false);
+
+  // Only the native userMessage item with the matching client ID confirms the steer.
+  h.event({ method: 'item/completed', params: { threadId: 'native-thread', turnId: 'turn-1',
+    item: { type: 'userMessage', id: 'native-steer-1', clientId: 'receipt-1', content: [{ type: 'text', text: 'also do this' }] } } });
+  const handoff = h.runtime.prepareWorkerYield('session-1');
+  assert.ok(handoff);
+  const interrupted = handoff.interrupt();
+  await eventually(() => h.calls.some((call) => call.method === 'turn/interrupt'));
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'interrupted' } } });
+  assert.equal(await interrupted, true);
+  await run;
+  await h.runtime.close();
+});
+
+test('user input accepted before the handoff wins, and one that arrives after it keeps its draft queued', async () => {
+  const h = harness();
+  const run = h.runtime.run('in flight', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
+  const stale = h.runtime.prepareWorkerYield('session-1');
+  assert.ok(stale);
+  await h.runtime.control('session-1', {
+    action: 'steer', expectedTurnId: 'turn-1', requestId: 'receipt-1', content: 'also do this', attachments: [],
+  }, options, h.writer, h.context);
+  assert.equal(await stale.interrupt(), false);
+  assert.equal(h.calls.some((call) => call.method === 'turn/interrupt'), false);
+
+  // The steer is acknowledged but not yet echoed natively, so no handoff may be captured.
+  assert.equal(h.runtime.prepareWorkerYield('session-1'), null);
+  h.event({ method: 'item/completed', params: { threadId: 'native-thread', turnId: 'turn-1',
+    item: { type: 'userMessage', id: 'native-steer-1', clientId: 'receipt-1', content: [{ type: 'text', text: 'also do this' }] } } });
+
+  // A handoff captured after the steer is confirmed still interrupts, but a later steer is
+  // rejected with STALE_TURN so the caller requeues the draft instead of losing it.
+  const handoff = h.runtime.prepareWorkerYield('session-1');
+  assert.ok(handoff);
+  const interrupted = handoff.interrupt();
+  await eventually(() => h.calls.some((call) => call.method === 'turn/interrupt'));
+  await assert.rejects(
+    h.runtime.control('session-1', {
+      action: 'steer', expectedTurnId: 'turn-1', requestId: 'receipt-2', content: 'too late', attachments: [],
+    }, options, h.writer, h.context),
+    { code: 'STALE_TURN' },
+  );
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'interrupted' } } });
+  assert.equal(await interrupted, true);
+  await run;
+  await h.runtime.close();
+});
+
+test('each MCP request captures its own turn and a Stop or ended turn refuses the capture', async () => {
+  const h = harness();
+  const first = h.runtime.run('first', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
+  const firstHandoff = h.runtime.prepareWorkerYield('session-1');
+  assert.ok(firstHandoff);
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'completed' } } });
+  await first;
+
+  const second = h.runtime.run('second', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.filter((call) => call.method === 'turn/start').length === 2);
+  const secondHandoff = h.runtime.prepareWorkerYield('session-1');
+  assert.ok(secondHandoff);
+  assert.equal(await firstHandoff.interrupt(), false);
+  assert.equal(h.calls.some((call) => call.method === 'turn/interrupt'), false);
+  const stopping = h.runtime.abort('session-1');
+  // User Stop wins: no capture while it settles.
+  assert.equal(h.runtime.prepareWorkerYield('session-1'), null);
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-2', status: 'interrupted' } } });
+  await stopping;
+  await second;
+  await h.runtime.close();
+});
+
+test('an active Goal owns the turn and refuses a Worker handoff until it clears', async () => {
+  const previous = process.env.CLOUDCLI_CODEX_GOAL_ENABLED;
+  process.env.CLOUDCLI_CODEX_GOAL_ENABLED = 'true';
+  try {
+    const h = harness();
+    const turn = h.runtime.run('goal turn', { ...options, userTurn: true }, h.writer, h.context);
+    await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
+    h.event({
+      method: 'thread/goal/updated',
+      params: { threadId: 'native-thread', goal: { threadId: 'native-thread', objective: 'finish it', status: 'active' } },
+    });
+    assert.equal(h.runtime.prepareWorkerYield('session-1'), null);
+    h.event({ method: 'thread/goal/cleared', params: { threadId: 'native-thread' } });
+    assert.ok(h.runtime.prepareWorkerYield('session-1'));
+    h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'completed' } } });
+    await turn;
+    await h.runtime.close();
+  } finally {
+    if (previous === undefined) delete process.env.CLOUDCLI_CODEX_GOAL_ENABLED;
+    else process.env.CLOUDCLI_CODEX_GOAL_ENABLED = previous;
+  }
 });

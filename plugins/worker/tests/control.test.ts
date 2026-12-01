@@ -117,6 +117,27 @@ test("pause holds notifications, blocks claim, and retry emits a notification ev
   assert.equal(completed.latestRun?.status, "completed");
 });
 
+test("turn handoff is offered only while a claimable notification or a live run can wake it", async (t) => {
+  const root = temporaryRoot("worker-yield-");
+  const { service } = createService(t, root, {});
+  const started = await service.start("owner-1", startInput({ requestId: "yield-1" }));
+  assert.equal(service.canHandOffTurn("owner-1"), true);
+  await waitStatus(service, started.worker.id, ["completed"]);
+  const notification = service.notifications()[0]!;
+  assert.equal(notification.delivery, "pending");
+  assert.equal(service.canHandOffTurn("owner-1"), true);
+
+  // A notification already claimed by this turn cannot wake the next one.
+  service.claimNotifications("owner-1", [notification.id], "current-batch");
+  assert.equal(service.canHandOffTurn("owner-1"), false);
+  service.settleNotifications("current-batch", "pending");
+  service.ack("owner-1", [notification.id]);
+  assert.equal(service.canHandOffTurn("owner-1"), false);
+
+  await service.setOwnerPaused("owner-1", true, "test pause");
+  assert.equal(service.canHandOffTurn("owner-1"), false);
+});
+
 test("worktree and explicit existing cwd actually launch in the selected directory", async (t) => {
   const root = temporaryRoot("worker-cwd-e2e-");
   const { service, project } = createService(t, root);

@@ -1231,6 +1231,9 @@ test("task roles route omitted types through enabled matches, config order, and 
   });
   assert.equal(await start("testing"), "pi");
   assert.equal(await start(), "pi");
+  // Drain before the next phase: a full Pi config now spills role work to the next match.
+  for (const workerId of started)
+    await waitStatus(service, workerId, ["completed"]);
 
   // A default without a role match also leaves the config order unchanged.
   configure(service, {

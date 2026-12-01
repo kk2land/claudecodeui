@@ -19,6 +19,7 @@ import type {
   ResidentContinueResult,
   ResidentIpcEvent,
   ResidentStopCause,
+  ResidentStopTarget,
   ResidentTerminal,
 } from '@/shared/index.js';
 
@@ -56,6 +57,23 @@ export type ResidentHostDependencies = {
 
 /** The single host-side authority for resident bindings; consumed by the IPC service and bootstrap. */
 export type ResidentHostService = ReturnType<typeof createResidentHostService>;
+
+/**
+ * Whether this terminal was a deliberate Worker handoff and the episode must stay open.
+ *
+ * The native turn was interrupted on purpose while its Worker still runs, so the next ordinary
+ * turn is the Worker notification. A native failure, a user Stop, a disabled binding, a
+ * non-zero exit or an active Goal keeps its own terminal meaning instead. The host records
+ * this wait per task, so a later control turn (manual compaction) cannot erase it.
+ */
+function isWaitingForWorkerHandoff(run: ChatRunSnapshot | null | undefined): boolean {
+  return Boolean(run?.workerHandoff
+    && !run.hadError
+    && !run.aborted
+    && run.exitCode === 0
+    && !run.goalActive
+    && !run.stopping);
+}
 
 /** Causes whose terminal must alert. Deliberate user actions stay silent. */
 function causeAlerts(cause: ResidentStopCause): boolean {
@@ -128,6 +146,21 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
   let suspended = false;
   /** Restart recovery is a bootstrap step for this host instance, never a plugin event. */
   let recovered = false;
+  /**
+   * Task ids whose episode is paused for a Worker handoff, mapped to the execution that
+   * handed off. The registry keeps one snapshot per session and a control run (manual
+   * compaction) replaces it, so this host-side record — not the latest snapshot — is what
+   * keeps the episode open until its own ordinary turn, a stop, or a terminal.
+   */
+  const workerHandoffWait = new Map<string, string>();
+
+  /** Whether this episode's recorded handoff wait is still current for its execution. */
+  function isHoldingWorkerHandoff(record: ResidentBindingRecord): boolean {
+    return Boolean(record.enabled
+      && !record.stopCause
+      && record.executionId
+      && workerHandoffWait.get(record.taskId) === record.executionId);
+  }
 
   function toView(record: ResidentBindingRecord): ResidentBindingView {
     // The linked session is the title's single source of truth: a sidebar rename
@@ -213,6 +246,8 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
       terminal,
       executionId,
     })!;
+    // The settlement is committed before the handoff wait is released.
+    workerHandoffWait.delete(record.taskId);
     logSystem(
       record.sessionId,
       terminal.reason
@@ -254,6 +289,9 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
       effort: run.dispatch.effort,
       runtime: run.dispatch.runtimeMode,
     });
+    // An ordinary new turn — the Worker wake included — supersedes the handoff wait;
+    // a control turn never reaches here, which is what keeps that episode open.
+    workerHandoffWait.delete(record.taskId);
     // After the binding update: the entry belongs to THIS execution, never the previous one.
     logSystem(run.sessionId, '运行开始', 'running', 'run');
     emitChanged([record.taskId]);
@@ -542,6 +580,7 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
       });
     }
     residentBindingsDb.remove(record.taskId);
+    workerHandoffWait.delete(record.taskId);
     // The session is kept and becomes an ordinary visible session again.
     dependencies.announceSession(record.sessionId);
     emitChanged([record.taskId]);
@@ -562,6 +601,13 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
     if (chatRunRegistry.isProcessing(sessionId)) return;
     const latestRun = chatRunRegistry.getSnapshot(sessionId);
     const run = latestRun?.dispatch.origin === 'control' ? null : latestRun;
+    // An explicit handoff ended the native turn only so its Worker could continue: the episode
+    // is still running and the Worker's notification starts the ordinary settling turn. The wait
+    // is host state, because a control run (manual compaction) replaced the snapshot without it.
+    if (isHoldingWorkerHandoff(record)) return;
+    // A deferred Worker wake-up never started a native turn: it neither ends the
+    // episode nor does it settle the session, so it is not a candidate at all.
+    if (run?.deferred) return;
     // A foreground stop (chat.abort) is a deliberate user action even though it
     // reaches the host only as a terminal complete: report it silently. A
     // provider terminal that failed (`success: false`, non-zero exit or an
@@ -574,6 +620,67 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
           ? 'user_stopped'
           : failed ? 'failed' : 'completed');
     commitTerminal(record, cause, { failed });
+  }
+
+  /**
+   * Settles the Worker handoff waits that a confirmed app-server stop left
+   * without a native turn. The stop covers the whole Codex app-server process,
+   * so every app-server binding waiting on a Worker handoff is affected, not
+   * only the session that asked for the stop: the native turn died with the
+   * process and can never report its own completion. The episode ends as a
+   * silent user stop, which also keeps a restart from resuming it. Bindings in
+   * another runtime, and bindings whose episode already ended, are untouched.
+   *
+   * Called by the composition root through the websocket chat dependency once
+   * the provider confirms the stop; the queue hold alone is never a Stop.
+   */
+  function onAppServerStopped(): void {
+    if (suspended) return;
+    for (const taskId of [...workerHandoffWait.keys()]) {
+      const record = residentBindingsDb.getByTaskId(taskId);
+      if (!record || (record.status !== 'running' && record.status !== 'stopping')) {
+        workerHandoffWait.delete(taskId);
+        continue;
+      }
+      if (!isHoldingWorkerHandoff(record)) continue;
+      if (sessionRuntimeDb.get(record.sessionId).runtime !== 'app-server') continue;
+      commitTerminal(record, 'user_stopped', { failed: false });
+    }
+  }
+
+  /**
+   * Captures the resident execution a foreground Stop targets, before the abort's round
+   * trip. Returns null when the session has no open binding episode, so an ordinary
+   * chat Stop costs the host nothing.
+   *
+   * Called by the chat handler through composition; the matching settle call follows
+   * only after the provider confirms the stop.
+   */
+  function captureStopTarget(sessionId: string): ResidentStopTarget | null {
+    const record = residentBindingsDb.getBySessionId(sessionId);
+    if (!record || !record.executionId) return null;
+    if (record.status !== 'running' && record.status !== 'stopping') return null;
+    return { taskId: record.taskId, executionId: record.executionId };
+  }
+
+  /**
+   * Settles the episode a confirmed foreground Stop was aimed at. It commits only
+   * while the SAME binding execution is still waiting for a Worker handoff: a turn
+   * admitted meanwhile has its own execution and a terminal already committed by the
+   * ordinary completion path, so this cannot end that newer episode or repeat a
+   * settlement. Until now the handoff wait kept the episode open and a restart would
+   * have resumed it, even though the user asked for a stop.
+   *
+   * Called by the chat handler through composition; returns whether it settled.
+   */
+  function settleStopTarget(target: ResidentStopTarget): boolean {
+    if (suspended) return false;
+    const record = residentBindingsDb.getByTaskId(target.taskId);
+    if (!record || record.executionId !== target.executionId) return false;
+    if (record.status !== 'running' && record.status !== 'stopping') return false;
+    if (workerHandoffWait.get(record.taskId) !== target.executionId) return false;
+    commitTerminal(record, 'user_stopped', { failed: false });
+    return true;
   }
 
   /**
@@ -658,11 +765,22 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
           if (suspended || snapshot.dispatch.origin === 'control') return;
           const current = residentBindingsDb.getBySessionId(sessionId);
           if (!current || (current.status !== 'running' && current.status !== 'stopping')) return;
+          // A deferred wake-up released a reservation whose native turn never
+          // started; it is neither a Stop nor a completion of the episode.
+          if (snapshot.deferred) return;
           // An abort confirmed by the provider is a finished episode even when a
           // held queue or a Stop keeps the dispatcher from ever reporting the
           // session settled. A foreground chat.abort lands here too.
           if (snapshot.aborted) {
             commitTerminal(current, current.stopCause ?? 'user_stopped', { failed: false });
+            return;
+          }
+          // An explicit handoff is a middle turn while its Worker continues; it must not
+          // settle (or fail) the episode. The Worker notification's ordinary turn settles it.
+          // Recorded on the host: the registry's snapshot is replaced by the next run (a
+          // manual compaction's control turn) while the handoff is still open.
+          if (current.enabled && !current.stopCause && isWaitingForWorkerHandoff(snapshot)) {
+            workerHandoffWait.set(current.taskId, snapshot.executionId);
             return;
           }
           // The terminal boundary itself says a Codex goal still owns the thread,
@@ -701,6 +819,9 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
     },
 
     onSessionSettled,
+    onAppServerStopped,
+    captureStopTarget,
+    settleStopTarget,
     recoverAfterRestart,
 
     /** Shape-validated plugin request dispatch; every error becomes a typed IPC failure. */

@@ -58,6 +58,20 @@ type ChatRun = {
   /** Terminal-boundary provider flags (Codex: goal-owned continuation / Stop in progress). */
   goalActive: boolean;
   stopping: boolean;
+  /** True only when `complete` reported an explicit Worker handoff, not a success or Stop. */
+  workerHandoff: boolean;
+  /**
+   * True once run-start listeners were told about this run: at reservation for
+   * an ordinary turn, or at the native turn boundary for a deferred wake-up.
+   */
+  startNotified: boolean;
+  /**
+   * True when this terminal closes a reservation whose native turn never
+   * started — a Worker wake-up that yielded to a user message. It reports the
+   * release to clients but is neither a Stop nor a failure, so resident
+   * settlement must keep the episode and its handoff wait open.
+   */
+  deferred: boolean;
   dispatch: ChatRunDispatch;
 };
 
@@ -226,6 +240,7 @@ function decorateAndRecordEvent(run: ChatRun, message: NormalizedMessage): Norma
     run.exitCode = typeof message.exitCode === 'number' ? message.exitCode : null;
     run.goalActive = message.goalActive === true;
     run.stopping = message.stopping === true;
+    run.workerHandoff = message.workerHandoff === true;
     evictRunLater(run);
   }
 
@@ -272,6 +287,8 @@ function snapshotRun(run: ChatRun): ChatRunSnapshot {
     errorText: run.errorText,
     goalActive: run.goalActive,
     stopping: run.stopping,
+    workerHandoff: run.workerHandoff,
+    deferred: run.deferred,
     startedAt: run.startedAt,
     completedAt: run.completedAt,
     dispatch: run.dispatch,
@@ -349,6 +366,13 @@ export const chatRunRegistry = {
     userId: string | number | null;
     /** Dispatch-boundary snapshot; omitted by control/passive runs that never start a turn. */
     dispatch?: ChatRunDispatch;
+    /**
+     * Leaves the run-start announcement to `announceRunStarted`, for a
+     * wake-up the native runtime may still defer: the reservation must not
+     * take over the resident episode's execution identity until its turn
+     * really starts.
+     */
+    deferStartNotification?: boolean;
   }): ChatRun | null {
     const existing = runs.get(input.appSessionId);
     if (existing && existing.status === 'running') {
@@ -375,6 +399,9 @@ export const chatRunRegistry = {
       errorText: null,
       goalActive: false,
       stopping: false,
+      workerHandoff: false,
+      startNotified: input.deferStartNotification !== true,
+      deferred: false,
       dispatch: input.dispatch ?? {
         origin: 'foreground',
         permissionMode: null,
@@ -400,14 +427,31 @@ export const chatRunRegistry = {
     run.writer.nextTurn = () => {
       const current = runs.get(input.appSessionId);
       if (current?.status === 'running') return current.writer;
-      return this.startRun({ ...input, passive: false, providerSessionId: run.providerSessionId })!.writer;
+      // The continuation continues a native turn that already started, so it
+      // announces its start like any ordinary turn.
+      return this.startRun({
+        ...input, passive: false, deferStartNotification: false, providerSessionId: run.providerSessionId,
+      })!.writer;
     };
     runs.set(input.appSessionId, run);
-    if (run.status === 'running') {
+    if (run.status === 'running' && run.startNotified) {
       const snapshot = snapshotRun(run);
       for (const listener of runStartedListeners) listener({ ...snapshot, sessionId: run.appSessionId });
     }
     return run;
+  },
+
+  /**
+   * Announces one deferred reservation's start at the native turn boundary.
+   * Called by the dispatch that reserved it (Codex app-server, immediately
+   * before `turn/start`); a wake-up the runtime deferred never calls it, so it
+   * never replaces a resident episode's execution identity.
+   */
+  announceRunStarted(run: ChatRun): void {
+    if (run.startNotified || runs.get(run.appSessionId) !== run || run.status !== 'running') return;
+    run.startNotified = true;
+    const snapshot = snapshotRun(run);
+    for (const listener of runStartedListeners) listener({ ...snapshot, sessionId: run.appSessionId });
   },
 
   getRun(appSessionId: string): ChatRun | undefined {
@@ -512,12 +556,14 @@ export const chatRunRegistry = {
    * milliseconds of the previous turn ending) — the session-keyed
    * `completeRun` would terminate that newer run.
    */
-  completeRunIfCurrent(run: ChatRun, opts: { exitCode: number; aborted?: boolean }): void {
+  completeRunIfCurrent(run: ChatRun, opts: { exitCode: number; aborted?: boolean; deferred?: boolean }): void {
     if (runs.get(run.appSessionId) !== run || run.status !== 'running' || run.external) {
       return;
     }
 
-    run.writer.sendComplete(opts);
+    // Recorded before the terminal is recorded, so completion listeners see it.
+    if (opts.deferred) run.deferred = true;
+    run.writer.sendComplete({ exitCode: opts.exitCode, aborted: opts.aborted });
   },
 
   /**

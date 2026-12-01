@@ -29,7 +29,8 @@
 - 完整 `worker_context` 的配置以 `settings.configs` 与 `defaultConfigId` 为准（含兼容投影 `settings.enabled`/`roles`）。
 - 常规派发仅在用户明确选择时传 `configId`、`type`、`model`、`provider`、`effort`。
 - 同一任务因故障回退到默认配置时，用完整 `worker_context` 的 `settings.defaultConfigId` 作为新 `worker_start` 的 `configId`，沿用原 `taskRole` 并使用新 `requestId`。
-- 省略时按已启用配置路由。`configId` 最优先，须存在且启用。否则可选的 `type` 先过滤引擎，再由 `taskRole` 取列表中第一个匹配配置，默认配置不覆盖前面的匹配项。无匹配或未传角色时优先 `defaultConfigId`（若在候选中），否则取列表首项。
+- 省略时按已启用配置路由。`configId` 最优先，须存在且启用。否则可选的 `type` 先过滤引擎，再由 `taskRole` 依列表顺序取仍有并发空位的匹配项。当前匹配项满载时顺延到后续匹配项，未受显式 `type` 或原生选项锁定时可跨引擎。默认配置不覆盖排在前面的匹配项。
+- 匹配项全部满载时在首个通过额度检查的匹配项排队，不占用不含该角色的配置。只有匹配项都因 AGY 额度不可用时才回退后续候选。无匹配或未传角色时优先 `defaultConfigId`（若在候选中），否则取列表首项。
 - 设置页的配置拖动顺序就是该路由顺序。`type` 只是引擎过滤条件，不能替代配置。显式 `type` 须与 `configId` 一致。
 - reasoning 对应 `effort`，合法组合以 MCP schema 和服务端为准。
 

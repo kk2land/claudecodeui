@@ -650,6 +650,12 @@ export type NormalizedMessage = {
   outputFile?: string;
   /** A workflow's `progress` only: where each agent the run spawned stands. */
   agents?: WorkflowAgentProgress[];
+  /**
+   * Set on the terminal `complete` when the turn ended for an explicit Worker handoff rather
+   * than a success or a user Stop. `success`/`aborted` keep their existing meaning; resident
+   * settlement uses this flag to keep the episode open until the Worker's next turn.
+   */
+  workerHandoff?: boolean;
   [key: string]: unknown;
 };
 
@@ -2427,6 +2433,19 @@ export type ChatRunSnapshot = {
    */
   goalActive: boolean;
   stopping: boolean;
+  /**
+   * True only when this terminal was an explicit Worker handoff: the native turn was
+   * interrupted on purpose, so the run is neither a success nor a user Stop. Resident
+   * settlement keeps the episode open and waits for the Worker's next ordinary turn.
+   */
+  workerHandoff: boolean;
+  /**
+   * True when this terminal only released a reservation whose native turn never
+   * started: a Worker wake-up yielded to a user message that won the gate. It is
+   * neither a Stop nor a failure, so resident settlement keeps the episode and
+   * its handoff wait open instead of ending them.
+   */
+  deferred: boolean;
   startedAt: number;
   completedAt: number | null;
   dispatch: ChatRunDispatch;
@@ -2578,6 +2597,21 @@ export type QueuedSessionMessageRecord = {
  * Worker runtime code is imported here; the source of truth remains
  * `plugins/worker/shared/contracts.ts`.
  */
+/**
+ * Closure returned by a provider runtime after it captured the exact native turn that an
+ * explicit `worker_yield` may end. The host calls it only after the plugin confirmed that
+ * handoff; `interrupt` refuses when that turn already ended, when the user stopped the
+ * session, when new input was accepted for the turn since the capture, or while input the turn
+ * accepted from the user is still waiting for its native user item. `true` means the native
+ * interrupt RPC was acknowledged, not that the turn reached idle: the real native terminal still
+ * owns that transition. An unconfirmed outcome rejects with `WORKER_HANDOFF_UNCONFIRMED` while
+ * keeping the no-new-input fence, because the request may still be applied; a deterministic
+ * rejection releases it.
+ */
+export type WorkerYieldHandoff = {
+  interrupt(): Promise<boolean>;
+};
+
 export type {
   CodexWorkerBridge,
   CodexWorkerPrepareSessionInput,
@@ -2600,6 +2634,19 @@ export type {
 // ---------------------------
 
 //----------------- PROJECT SCHEDULER RESIDENT CONTRACTS ------------
+/**
+ * The resident execution a foreground Stop is about to abort, captured before the
+ * provider round trip. The chat handler captures it synchronously and hands it back
+ * only once the provider confirmed the stop, so the host can settle the episode the
+ * Stop was aimed at — never a turn that started meanwhile. `executionId` is the
+ * binding's execution at capture time; a different one means a newer turn owns the
+ * session and the target no longer applies.
+ */
+export type ResidentStopTarget = {
+  taskId: string;
+  executionId: string;
+};
+
 /**
  * Stored resident binding, exactly as `resident_bindings` holds it. The
  * repository maps rows to this shape and the host module maps it to
@@ -2787,8 +2834,15 @@ export type WorkerIpcTransport = {
 export type WorkerHostService = {
   bridge: CodexWorkerBridge;
   fenceCancel(input: WorkerCancelFenceInput): number;
-  /** Checks the current skill setting for a known owner; unknown tokens remain the plugin's responsibility. */
-  assertMcpSkillEnabled(authorization: string | undefined): Promise<void>;
+  /**
+   * One trusted lookup for an MCP request: the returned handoff was captured synchronously,
+   * before the skill check awaits, so a turn started meanwhile is not mistaken for this one.
+   * Null means an unknown token; the request is forwarded so the plugin owns its own answer.
+   * A known, authorized owner always returns an object: a null `handoff` means this turn cannot
+   * be handed off right now, which the proxy reports as `WORKER_YIELD_DEFERRED` rather than as
+   * a host without yield support.
+   */
+  prepareMcpRequest(authorization: string | undefined): Promise<{ handoff: WorkerYieldHandoff | null } | null>;
   initialize(): void;
   restoreOwners(): Promise<void>;
   shutdown(): Promise<void>;

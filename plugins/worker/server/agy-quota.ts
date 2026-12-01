@@ -198,14 +198,28 @@ export const AGY_COOLDOWN_FALLBACK_MS = 60_000;
 /** Cooldown rows the AGY pools read and write; `WorkerStore` already has this shape. */
 export type AgyCooldownStore = {
   cooldown(engine: string): number | null;
+  /** Extends a runtime limit; an older deadline never shortens an active one. */
   setCooldown(engine: string, until: number): number;
+  /** Replaces a quota row outright: a fresh `/usage` read is authoritative, not additive. */
+  replaceCooldown(engine: string, until: number): number;
+  /** Drops a quota row once `/usage` reports that the pool has room again. */
+  clearCooldown(engine: string): void;
 };
 
 /** The pre-pool row key; it stays a fallback block for pools whose quota is still unknown. */
 const LEGACY_COOLDOWN_KEY = "agy";
 
+/** Quota rows mirror the account balance; a success overwrites them without the run-level max. */
 function poolKey(group: AgyQuotaGroupKind): string {
   return "agy:" + group;
+}
+
+/**
+ * Runtime 429 rows live beside the quota rows: a successful `/usage` says nothing about an active
+ * per-minute limit, so those deadlines stay untouched until they expire.
+ */
+function runKey(group: AgyQuotaGroupKind): string {
+  return "agy:run:" + group;
 }
 
 /** What the last successful `/usage` read knows about one pool. */
@@ -234,31 +248,59 @@ export type AgyLimitContext = {
   statuses: Record<AgyQuotaGroupKind, AgyPoolStatus>;
 };
 
+/** A cooldown caused by a run's own 429; reported so a healthy balance is not contradictory. */
+export type AgyCooldownReason = "runtime";
+
+/** One pool's active hold: the latest deadline that applies, plus where it came from. */
+type AgyPoolHold = { until: number; reason?: AgyCooldownReason };
+
 /**
- * Active deadline (epoch ms) for one pool, or null when it may start now. The pool's own row
- * always applies; the pre-pool global row holds back only a pool whose quota is still unknown, so
- * a legacy value from an unattributable source never overrides fresh per-pool data — including a
- * pool that reported exhaustion and has since passed its own reset.
+ * Latest active hold for one pool, or null when it may start now. The quota and runtime rows are
+ * both authoritative: the read that reported room already cleared the quota row, so whatever
+ * remains is live. A row left by an older plugin version is treated as a quota row, and the
+ * pre-pool global row holds back only a pool whose quota is still unknown — an unattributable
+ * value never overrides fresh per-pool data.
  */
+function poolHold(
+  context: AgyLimitContext,
+  group: AgyQuotaGroupKind,
+): AgyPoolHold | null {
+  const { store, now } = context;
+  const holds: AgyPoolHold[] = [];
+  const runtime = store.cooldown(runKey(group));
+  if (runtime !== null && runtime > now)
+    holds.push({ until: runtime, reason: "runtime" });
+  const quota = store.cooldown(poolKey(group));
+  if (quota !== null && quota > now) holds.push({ until: quota });
+  if (!holds.length) {
+    if (context.statuses[group] !== "unknown") return null;
+    const legacy = store.cooldown(LEGACY_COOLDOWN_KEY);
+    return legacy !== null && legacy > now ? { until: legacy } : null;
+  }
+  // The later record is the one that actually reopens the pool; runtime wins a tie so the
+  // overview can explain a deadline that a healthy balance does not.
+  return holds.reduce((latest, hold) => hold.until > latest.until ? hold : latest);
+}
+
+/** Active deadline (epoch ms) for one pool, or null when it may start now. */
 export function agyPoolDeadline(
   context: AgyLimitContext,
   group: AgyQuotaGroupKind,
 ): number | null {
-  const { store, now } = context;
-  const pool = store.cooldown(poolKey(group));
-  if (pool !== null && pool > now) return pool;
-  if (context.statuses[group] !== "unknown") return null;
-  const legacy = store.cooldown(LEGACY_COOLDOWN_KEY);
-  return legacy !== null && legacy > now ? legacy : null;
+  return poolHold(context, group)?.until ?? null;
 }
 
 /** Active pool cooldowns as ISO deadlines, earliest first, for the overview snapshot. */
 export function agyPoolCooldowns(context: AgyLimitContext): AgyQuotaCooldown[] {
   const active: AgyQuotaCooldown[] = [];
   for (const group of AGY_QUOTA_GROUPS) {
-    const until = agyPoolDeadline(context, group);
-    if (until !== null)
-      active.push({ group, until: new Date(until).toISOString() });
+    const hold = poolHold(context, group);
+    if (!hold) continue;
+    active.push({
+      group,
+      until: new Date(hold.until).toISOString(),
+      ...(hold.reason ? { reason: hold.reason } : {}),
+    });
   }
   return active.sort(
     (left, right) => Date.parse(left.until) - Date.parse(right.until),
@@ -276,37 +318,44 @@ export function agyEarliestDeadline(context: AgyLimitContext): number | null {
   return earliest;
 }
 
-/** Stores one pool's deadline without shortening a longer active one. */
+/**
+ * Stores a runtime limit's deadline under its own key without shortening a longer active one. A
+ * quota refresh never touches this row; only the limit itself can expire it.
+ */
 export function applyAgyPoolCooldown(
   store: AgyCooldownStore,
   group: AgyQuotaGroupKind,
   until: number,
 ): void {
-  store.setCooldown(poolKey(group), until);
+  store.setCooldown(runKey(group), until);
 }
 
 /**
- * Applies a fresh `/usage` read to the pool rows and reports whether any pool was held back, so
- * the caller only has to re-arm its wake-up timer.
+ * Applies a fresh `/usage` read's per-pool statuses to the quota rows. A pool the CLI reported
+ * with room has its stale quota row removed; an exhausted pool's row is replaced with this read's
+ * reset (never extended by an older value); a pool the CLI did not report is left untouched,
+ * keeping the query-failure and unknown-group fallback intact.
  */
 export function applyAgyQuota(
   store: AgyCooldownStore,
   parsed: AgyQuotaParsed,
+  statuses: Record<AgyQuotaGroupKind, AgyPoolStatus>,
   now: number,
-): boolean {
-  let applied = false;
+): void {
   for (const group of AGY_QUOTA_GROUPS) {
-    const state = parsed.exhausted[group];
-    if (!state) continue;
-    const reset = state.latestResetAtMs;
-    applyAgyPoolCooldown(
-      store,
-      group,
-      reset !== null && reset > now ? reset : now + AGY_COOLDOWN_FALLBACK_MS,
-    );
-    applied = true;
+    const status = statuses[group];
+    if (status === "unknown") continue;
+    const key = poolKey(group);
+    const current = store.cooldown(key);
+    if (status === "available") {
+      if (current !== null) store.clearCooldown(key);
+      continue;
+    }
+    const reset = parsed.exhausted[group]?.latestResetAtMs ?? null;
+    const until =
+      reset !== null && reset > now ? reset : now + AGY_COOLDOWN_FALLBACK_MS;
+    if (current !== until) store.replaceCooldown(key, until);
   }
-  return applied;
 }
 
 /** One pool's judgement for a start decision. */

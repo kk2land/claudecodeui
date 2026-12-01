@@ -121,6 +121,22 @@ function promptResponse(id, state, scenario, text) {
     sendResult(id, { stopReason: "end_turn", usage });
     return;
   }
+  if (scenario === "report-lines") {
+    // Mirrors agy streaming a run summary as several agent_message_chunk frames; the caller
+    // controls chunk boundaries so a progress line and a structured report can stay separate.
+    const configured = testEnv("TEST_AGY_REPORT_CHUNKS");
+    let chunks = [];
+    if (configured) {
+      try {
+        chunks = JSON.parse(configured);
+      } catch {
+        /* keep no chunks */
+      }
+    }
+    for (const chunk of Array.isArray(chunks) ? chunks : []) sendText(String(chunk));
+    sendResult(id, { stopReason: "end_turn", usage });
+    return;
+  }
   sendText(resultText);
   sendResult(id, { stopReason: "end_turn", usage });
 }

@@ -552,6 +552,8 @@ export function createNormalizedMessage(fields: NormalizedMessageInput): Normali
  *                     is reported as failure
  * - `success`       — exitCode === 0 and not aborted
  * - `aborted`       — run was cancelled by the user
+ * - `workerHandoff` — optional, and only on an explicit Worker handoff's interrupted terminal;
+ *                     it never changes `success` or `aborted`
  */
 export function createCompleteMessage(opts: {
   provider: NormalizedMessage['provider'];
@@ -559,6 +561,7 @@ export function createCompleteMessage(opts: {
   actualSessionId?: string | null;
   exitCode?: number | null;
   aborted?: boolean;
+  workerHandoff?: boolean;
 }): NormalizedMessage {
   const exitCode = typeof opts.exitCode === 'number' ? opts.exitCode : 1;
   const aborted = Boolean(opts.aborted);
@@ -571,6 +574,7 @@ export function createCompleteMessage(opts: {
     exitCode,
     success: exitCode === 0 && !aborted,
     aborted,
+    ...(opts.workerHandoff ? { workerHandoff: true } : {}),
   });
 }
 

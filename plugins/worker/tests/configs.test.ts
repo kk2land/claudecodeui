@@ -494,6 +494,11 @@ test("role routing follows persisted config order instead of the default config"
   });
   assert.equal((await start({ taskRole: "testing" })).worker.configId, "dsh-default");
 
+  // Drain the accepted workers before the capacity-aware reorder checks below, so the assertion
+  // observes config order rather than a still-occupied slot.
+  for (const workerId of started)
+    await waitStatus(service, workerId, ["completed"]);
+
   // Reordering through the canonical settings save changes selection, and the new order persists.
   service.updateSettings({
     configs: [dshDefault, piA],
@@ -506,6 +511,8 @@ test("role routing follows persisted config order instead of the default config"
     ["dsh-default", "pi-a"],
   );
   assert.equal(reopened.defaultConfigId, "dsh-default");
+  for (const workerId of started)
+    await waitStatus(service, workerId, ["completed"]);
 
   // Replaying an accepted request keeps its original config after the order changes.
   const request = startInput({
@@ -1013,4 +1020,172 @@ test("Pi CLI accepts max while AGY ACP preserves only stored legacy max settings
       }),
     /AGY ACP 不支持 effort=max/,
   );
+});
+
+test("role routing spills across matching engines by config order and queues at the first full match", async (t) => {
+  const root = temporaryRoot("worker-configs-capacity-");
+  const { service, project } = createService(t, root, {
+    TEST_SCENARIO: "sleep",
+    TEST_DELAY_MS: "1000",
+  });
+  const configs = [
+    pi({ id: "pi-first", name: "Pi first", roles: ["testing"], concurrency: 1 }),
+    codex({ id: "codex-match", name: "Codex match", roles: ["testing"], concurrency: 1 }),
+    pi({ id: "pi-unrelated", name: "Pi unrelated", roles: ["development"], concurrency: 1 }),
+  ];
+  // The default config deliberately does not list the role.
+  service.updateSettings({ configs, defaultConfigId: "pi-unrelated" });
+  const started: string[] = [];
+  const start = async (overrides: Parameters<typeof startInput>[0]) => {
+    const accepted = await service.start(
+      "owner-1",
+      startInput({ type: undefined, taskRole: "testing", ...overrides }),
+    );
+    started.push(accepted.worker.id);
+    return accepted.worker;
+  };
+
+  const first = await start({ requestId: "capacity-pi" });
+  assert.equal(first.configId, "pi-first");
+  await waitStatus(service, first.id, ["running"]);
+
+  // An explicit type keeps the task on that engine even while the other match has a free slot.
+  const typed = await start({ requestId: "capacity-type", type: "pi" });
+  assert.equal(typed.configId, "pi-first");
+  assert.equal(service.get(typed.id).worker.latestRun?.status, "queued");
+
+  // A native selection locks the engine the same way.
+  const native = await start({ requestId: "capacity-native", model: "explicit-model" });
+  assert.equal(native.configId, "pi-first");
+  assert.equal(service.get(native.id).worker.latestRun?.status, "queued");
+
+  // The first matching config is full, so the same role moves to the next match (another engine).
+  const second = await start({ requestId: "capacity-codex" });
+  assert.equal(second.configId, "codex-match");
+  await waitStatus(service, second.id, ["running"]);
+
+  // All role matches are full: the first match keeps the task queued instead of using the idle
+  // config that does not list the role.
+  const third = await start({ requestId: "capacity-queue" });
+  assert.equal(third.configId, "pi-first");
+  assert.equal(service.get(third.id).worker.latestRun?.status, "queued");
+
+  // An explicit configId is authoritative even while its slots are occupied.
+  const explicit = await start({ requestId: "capacity-explicit", configId: "codex-match" });
+  assert.equal(explicit.configId, "codex-match");
+  assert.equal(service.get(explicit.id).worker.latestRun?.status, "queued");
+
+  const explicitUnrelated = await start({
+    requestId: "capacity-explicit-unrelated",
+    configId: "pi-unrelated",
+  });
+  assert.equal(explicitUnrelated.configId, "pi-unrelated");
+  assert.ok(
+    ["queued", "starting", "running"].includes(
+      service.get(explicitUnrelated.id).worker.latestRun?.status ?? "",
+    ),
+  );
+
+  // The queued role work stays FIFO on the first match after the occupying run finishes.
+  await waitStatus(service, first.id, ["completed"]);
+  await waitStatus(service, typed.id, ["running"]);
+  for (const workerId of started) await waitStatus(service, workerId, ["completed"]);
+  assert.equal(service.state({ projectId: "project-1" }).workers.length, started.length);
+  assert.equal(project, path.join(root, "project"));
+});
+
+test("parallel role starts reserve admitted same-key slots before dispatch", async (t) => {
+  const root = temporaryRoot("worker-configs-parallel-");
+  const { service } = createService(t, root, {
+    TEST_SCENARIO: "sleep",
+    TEST_DELAY_MS: "1000",
+  });
+  const configs = [
+    pi({
+      id: "pi-a",
+      name: "Pi A",
+      roles: ["development", "testing", "code_review"],
+      concurrency: 1,
+    }),
+    codex({
+      id: "codex-b",
+      name: "Codex B",
+      roles: ["development", "testing", "code_review"],
+      concurrency: 1,
+    }),
+  ];
+  service.updateSettings({ configs, defaultConfigId: "pi-a" });
+  const [one, two] = await Promise.all([
+    service.start(
+      "owner-1",
+      startInput({ type: undefined, taskRole: "development", requestId: "parallel-1" }),
+    ),
+    service.start(
+      "owner-1",
+      startInput({ type: undefined, taskRole: "testing", requestId: "parallel-2" }),
+    ),
+  ]);
+  assert.equal(one.worker.configId, "pi-a");
+  assert.equal(two.worker.configId, "codex-b");
+  await waitStatus(service, one.worker.id, ["running"]);
+  await waitStatus(service, two.worker.id, ["running"]);
+  // Both capacity-1 configs are now occupied, so the third role queues at its first match.
+  const three = await service.start(
+    "owner-1",
+    startInput({ type: undefined, taskRole: "code_review", requestId: "parallel-3" }),
+  );
+  assert.equal(three.worker.configId, "pi-a");
+  assert.equal(service.get(three.worker.id).worker.latestRun?.status, "queued");
+  for (const accepted of [one, two, three])
+    await waitStatus(service, accepted.worker.id, ["completed"]);
+});
+
+test("role capacity is scoped to the parent session and project", async (t) => {
+  const root = temporaryRoot("worker-configs-capacity-scope-");
+  const { service, project } = createService(t, root, {
+    TEST_SCENARIO: "sleep",
+    TEST_DELAY_MS: "1000",
+  });
+  const configs = [
+    pi({ id: "pi-a", name: "Pi A", roles: ["testing"], concurrency: 1 }),
+    codex({ id: "codex-b", name: "Codex B", roles: ["testing"], concurrency: 1 }),
+  ];
+  service.updateSettings({ configs, defaultConfigId: "pi-a" });
+  service.registerOwner(
+    { ...owner(project), id: "owner-2", parentSessionId: "parent-2" },
+    "owner-token-2",
+  );
+  service.registerOwner(
+    { ...owner(project), id: "owner-3", projectId: "project-2" },
+    "owner-token-3",
+  );
+  const started: string[] = [];
+  const start = async (ownerId: string, requestId: string) => {
+    const accepted = await service.start(
+      ownerId,
+      startInput({ type: undefined, taskRole: "testing", requestId }),
+    );
+    started.push(accepted.worker.id);
+    return accepted.worker;
+  };
+
+  const first = await start("owner-1", "scope-own-1");
+  assert.equal(first.configId, "pi-a");
+  await waitStatus(service, first.id, ["running"]);
+
+  // Another parent session on the same project has its own `pi-a` slot.
+  const otherParent = await start("owner-2", "scope-other-parent");
+  assert.equal(otherParent.configId, "pi-a");
+  await waitStatus(service, otherParent.id, ["running"]);
+
+  // Another project on the same parent session also has its own slot.
+  const otherProject = await start("owner-3", "scope-other-project");
+  assert.equal(otherProject.configId, "pi-a");
+  await waitStatus(service, otherProject.id, ["running"]);
+
+  // The original key is still full, so its second task spills to the second role match.
+  const sameKey = await start("owner-1", "scope-own-2");
+  assert.equal(sameKey.configId, "codex-b");
+
+  for (const workerId of started) await waitStatus(service, workerId, ["completed"]);
 });

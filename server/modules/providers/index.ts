@@ -10,6 +10,10 @@ export { providerMcpService } from './services/mcp.service.js';
 export { providerCapabilitiesService } from './services/provider-capabilities.service.js';
 export { providerRuntimeService } from './services/provider-runtime.service.js';
 
+// codexAppServerRuntime: used by the workers composition root to capture the exact native
+// Codex turn an explicit `worker_yield` may end. The host proxy never guesses a turn id.
+export { codexAppServerRuntime };
+
 // sessionRetentionService: server bootstrap owns daily cleanup and shutdown ordering.
 export { sessionRetentionService } from './services/session-retention.service.js';
 

@@ -114,6 +114,7 @@ export type {
   ResidentRuntimeSnapshot,
   ResidentSessionInfo,
   ResidentStopCause,
+  ResidentStopTarget,
   ResidentTaskStatus,
   ResidentTerminal,
   SchedulerAgent,
@@ -141,6 +142,7 @@ export type {
   WorkerWakeResult,
   WorkerWakeSource,
   WorkerWakeTurnInput,
+  WorkerYieldHandoff,
   // Session pins and the shared provider request contracts are consumed by the
   // Database, Providers and project-scheduler modules through this barrel.
   CustomProviderModelEffort,
@@ -158,6 +160,13 @@ export {
   STAGE_LOG_DEFAULT_LIMIT,
   STAGE_LOG_MAX_LIMIT,
 } from './types.js';
+
+export {
+  WORKER_YIELD_DEFERRED,
+  WORKER_YIELD_HEADER,
+  WORKER_YIELD_MARKER,
+  WORKER_YIELD_RESPONSE_HEADER,
+} from '../../plugins/worker/shared/contracts.js';
 
 export type {
   IProvider,

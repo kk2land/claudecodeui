@@ -60,6 +60,8 @@ function harness(options: {
   let disposed = false;
   let runTurnImpl: (input: Record<string, unknown>) => Promise<{ started: boolean; error: string | null }> =
     async (input) => { wakeCalls.push(input); return { started: true, error: null }; };
+  let skillGate: Promise<void> | null = null;
+  let yieldImpl: (sessionId: string) => { interrupt(): Promise<boolean> } | null = () => null;
 
   const ipc = {
     requests,
@@ -107,7 +109,10 @@ function harness(options: {
     ipc: ipc as unknown as WorkerIpcClient,
     isEnabled: () => true,
     skills: {
-      listProviderSkills: async (_provider, options) => skills.get(options?.workspacePath ?? '') ?? [],
+      listProviderSkills: async (_provider, options) => {
+        if (skillGate) await skillGate;
+        return skills.get(options?.workspacePath ?? '') ?? [];
+      },
     },
     resolveMcpUrl: () => 'http://127.0.0.1:3001/api/worker-mcp',
     runtime: {
@@ -123,6 +128,7 @@ function harness(options: {
       },
       hasBackgroundWork: (sessionId) => background.has(sessionId),
     },
+    codexWorker: { prepareWorkerYield: (sessionId) => yieldImpl(sessionId) },
     hasActiveRun: (sessionId) => activeRuns.has(sessionId),
     sessions: { getSessionById: (sessionId) => sessions.get(sessionId) ?? null },
     projects: {
@@ -161,6 +167,8 @@ function harness(options: {
     setGoal(sessionId: string, value: boolean) { if (value) goals.add(sessionId); else goals.delete(sessionId); },
     setPhase(sessionId: string, value: string) { phases.set(sessionId, value); },
     setRunTurn(impl: (input: Record<string, unknown>) => Promise<{ started: boolean; error: string | null }>) { runTurnImpl = impl; },
+    setSkillGate(value: Promise<void> | null) { skillGate = value; },
+    setYield(impl: (sessionId: string) => { interrupt(): Promise<boolean> } | null) { yieldImpl = impl; },
     setEnsureReady(impl: () => Promise<boolean>) { ensureReadyImpl = impl; },
     ensureReadyCalls: () => ensureReadyCalls,
     setPauseFailure(value: boolean) { failPause = value; },
@@ -233,13 +241,42 @@ test('current skill policy blocks existing owner credentials and respects the pa
   };
   // Another enabled copy must not bypass an explicit disable.
   h.setSkills('/repo', [disabled, { ...disabled, scope: 'user', sourcePath: '/skills/cloudcli-workers/SKILL.md', enabled: true }]);
-  await assert.rejects(h.service.assertMcpSkillEnabled('Bearer owner-token'), { code: 'WORKER_SKILL_DISABLED', statusCode: 403 });
+  await assert.rejects(h.service.prepareMcpRequest('Bearer owner-token'), { code: 'WORKER_SKILL_DISABLED', statusCode: 403 });
   assert.equal(await h.prepare(), null, 'cached owner registration must consult current settings');
   assert.ok(await h.prepare('session-2'), 'a different workspace remains enabled');
-  await h.service.assertMcpSkillEnabled('Bearer unknown-token');
+  // Unknown tokens are forwarded so the plugin owns their rejection.
+  assert.equal(await h.service.prepareMcpRequest('Bearer unknown-token'), null);
   h.setSkills('/repo', [{ ...disabled, enabled: true }]);
-  await h.service.assertMcpSkillEnabled('Bearer owner-token');
+  assert.deepEqual(await h.service.prepareMcpRequest('Bearer owner-token'), { handoff: null });
   assert.ok(await h.prepare(), 're-enabling restores the same parent');
+});
+
+test('MCP request preparation captures the turn before its first await and rechecks the owner', async () => {
+  const h = harness();
+  await h.prepare();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  h.setSkillGate(gate);
+  const captured: string[] = [];
+  h.setYield((sessionId) => {
+    captured.push(sessionId);
+    return { interrupt: async () => true };
+  });
+  const pending = h.service.prepareMcpRequest('Bearer owner-token');
+  assert.deepEqual(captured, ['session-1'], 'capture must not wait for the skill check');
+  h.setSkillGate(null);
+  release();
+  const prepared = await pending;
+  assert.deepEqual(captured, ['session-1'], 'the pending skill check must not capture a second turn');
+  assert.ok(prepared?.handoff);
+
+  // Unknown tokens are forwarded without a capture or a host-side rejection.
+  h.setYield(() => { throw new Error('unknown tokens must not reach the provider'); });
+  assert.equal(await h.service.prepareMcpRequest('Bearer unknown-token'), null);
+
+  // The closure rechecks the same owner: a stopped owner can no longer hand its turn back.
+  await h.stop();
+  assert.equal(await prepared!.handoff!.interrupt(), false);
 });
 
 test('transport restoration reuses owner authority during an automatic wake-up', async () => {
@@ -608,9 +645,11 @@ test('delivers a progress reminder after user work and retains the original run 
   });
   const content = String(h.wakeCalls[0].content);
   assert.match(content, /Automatic Worker progress reminder \/ execution result \(batch batch-1\)/);
-  assert.match(content, /worker_get for the current run/);
+  assert.match(content, /Match this notification in one worker_context call/);
+  assert.match(content, /read worker_logs by runId/);
   assert.match(content, /deliverables, diff and verification/);
   assert.match(content, /useful progress/);
+  assert.match(content, /worker_list only when the user explicitly asks for status/);
   assert.match(content, /worker_cancel \(pause: false\)/);
   assert.match(content, /confirm the stop before resuming/);
   assert.match(content, /explicit continuation/);

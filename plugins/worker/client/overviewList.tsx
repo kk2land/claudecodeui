@@ -418,7 +418,9 @@ export function WorkerLive({
   // deadline keeps the single generic line.
   const cooldowns = (snapshot.agyCooldowns ?? []).flatMap((item) => {
     const remaining = cooldownRemaining(item.until, now);
-    return remaining === null ? [] : [{ group: item.group, remaining }];
+    return remaining === null
+      ? []
+      : [{ group: item.group, remaining, reason: item.reason }];
   });
   const legacy = cooldowns.length
     ? null
@@ -432,6 +434,7 @@ export function WorkerLive({
             <Clock3 size={13} /> {AGY_QUOTA_GROUP_LABELS[item.group]} 冷却中：
             <strong>{formatCooldown(item.remaining)}</strong>{" "}
             后可启动该组 Antigravity 任务
+            {item.reason === "runtime" ? "（运行限流）" : null}
           </p>
         ))
       ) : legacy !== null ? (

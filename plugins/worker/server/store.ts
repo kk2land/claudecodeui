@@ -331,13 +331,28 @@ export class WorkerStore {
   setCooldown(engine: string, until: number): number {
     const current = this.cooldown(engine);
     const next = Math.max(until, current ?? 0);
+    this.upsertCooldown(engine, next);
+    return next;
+  }
+
+  /** Replaces a deadline outright; a fresh quota read is authoritative, not additive. */
+  replaceCooldown(engine: string, until: number): number {
+    this.upsertCooldown(engine, until);
+    return until;
+  }
+
+  private upsertCooldown(engine: string, until: number): void {
     this.db
       .prepare(`
         INSERT INTO cooldowns(engine,until) VALUES(?,?)
         ON CONFLICT(engine) DO UPDATE SET until=excluded.until
       `)
-      .run(engine, next);
-    return next;
+      .run(engine, until);
+  }
+
+  /** Deletes a stored deadline once the pool reports room again. */
+  clearCooldown(engine: string): void {
+    this.db.prepare("DELETE FROM cooldowns WHERE engine=?").run(engine);
   }
 
   /**

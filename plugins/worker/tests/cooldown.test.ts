@@ -89,7 +89,9 @@ test("agy ACP 429 reset hint cools only the run's pool and refuses the resume", 
     ((2 * 60 + 2) * 60 + 18) * 1000,
   );
   const deadline = new Date(now + ((2 * 60 + 2) * 60 + 18) * 1000).toISOString();
-  assert.deepEqual(service.overview().agyCooldowns, [{ group: "gemini", until: deadline }]);
+  assert.deepEqual(service.overview().agyCooldowns, [
+    { group: "gemini", until: deadline, reason: "runtime" },
+  ]);
   // The resume binds the failed run's pool, so it is refused before a run is allocated.
   const runs = service.get(failed.id).runs.length;
   await quotaRejection(
@@ -188,7 +190,7 @@ test("a cooled pool rejects every agy config that draws from it without delaying
 
 test("a queued agy run in a cooled pool starts again after the deadline expires", async (t) => {
   const root = temporaryRoot("worker-agy-expiry-");
-  const { service } = createService(t, root, {
+  const { service, data } = createService(t, root, {
     TEST_AGY_RELEASE_DIR: root,
     TEST_AGY_RESET_TEXT: "Resets in 1s",
   });
@@ -214,12 +216,23 @@ test("a queued agy run in a cooled pool starts again after the deadline expires"
     }),
   );
   assert.equal(queued.run.status, "queued");
+  // A much later deadline in the other pool must not postpone the freed Gemini pool's wake-up.
+  const db = new Database(path.join(data, "worker.db"));
+  try {
+    db.prepare("INSERT OR REPLACE INTO cooldowns (engine, until) VALUES (?, ?)").run(
+      "agy:run:claude-gpt",
+      Date.now() + 30_000,
+    );
+  } finally {
+    db.close();
+  }
 
   fs.writeFileSync(path.join(root, "release-gemini-4-neon"), "");
   await waitStatus(service, first.worker.id, ["failed"]);
   assert.equal(service.get(queued.worker.id).worker.latestRun?.status, "queued");
+  // Gemini's own expiry is enough for the queue to wake, long before Claude/GPT's 30s deadline.
   assert.equal(
-    (await waitStatus(service, queued.worker.id, ["failed"], 10_000)).latestRun?.status,
+    (await waitStatus(service, queued.worker.id, ["failed"], 8_000)).latestRun?.status,
     "failed",
   );
   // The queued run really launched after the deadline and hit the still-exhausted pool.
@@ -276,7 +289,9 @@ test("the stored deadline and a queued agy run survive a real close and reopen",
   );
   reopened.recoverFromDisk();
   assert.equal(reopened.overview().agyCooldownUntil, deadline);
-  assert.deepEqual(reopened.overview().agyCooldowns, [{ group: "gemini", until: deadline }]);
+  assert.deepEqual(reopened.overview().agyCooldowns, [
+    { group: "gemini", until: deadline, reason: "runtime" },
+  ]);
   assert.equal(reopened.get(queued.worker.id).worker.latestRun?.status, "queued");
 });
 
@@ -1417,4 +1432,170 @@ test("resume keeps the run's effort, so only a matching pool may stand in", asyn
   assert.equal(resumed.id, switched.run.id);
   assert.equal(resumed.model, "claude-opus-4-1-high");
   assert.equal(resumed.effort, "high");
+});
+
+test("a successful /usage clears stale pool rows and wakes the freed pool past the later deadline", async (t) => {
+  const root = temporaryRoot("worker-agy-stale-quota-");
+  const payloadFile = path.join(root, "usage.json");
+  const now = Date.parse("2026-12-01T12:00:00Z");
+  const resetClaude = new Date(now + 3 * 3600 * 1000).toISOString();
+  // The screenshot account: Gemini weekly and 5h both 100%, Claude/GPT weekly raw 0 (shown 0%)
+  // with 5h 100%, so only Claude/GPT is exhausted.
+  writeUsage(payloadFile, [
+    { name: "Gemini Models", buckets: [quotaBucket("weekly", 1), quotaBucket("5h", 1)] },
+    {
+      name: "Claude and GPT models",
+      buckets: [quotaBucket("weekly", 0, resetClaude), quotaBucket("5h", 1)],
+    },
+  ]);
+  const { service, data } = createService(
+    t,
+    root,
+    {},
+    {
+      now: () => now,
+      executablePaths: {
+        pi: piFixture,
+        agy: quotaAgyExecutable(root, payloadFile),
+        "agy-acp": agyAcpFixture,
+      },
+    },
+  );
+  configure(service, [
+    { ...modelConfig("agy-gemini", "gemini-4-neon-high"), concurrency: 1 },
+    modelConfig("agy-claude", "claude-sonnet-4-5"),
+  ]);
+
+  // A Gemini run admitted before the stale rows, plus one queued behind it.
+  const occupying = await service.start(
+    "owner-1",
+    startInput({
+      type: "agy",
+      configId: "agy-gemini",
+      prompt: "[scenario:hang] hold",
+      requestId: "stale-occupying",
+    }),
+  );
+  await waitStatus(service, occupying.worker.id, ["running"]);
+  const queued = await service.start(
+    "owner-1",
+    startInput({ type: "agy", configId: "agy-gemini", requestId: "stale-queued" }),
+  );
+  assert.equal(queued.run.status, "queued");
+
+  // The old plugin kept MAX deadlines under the pool keys, so the overview reported Gemini 4497
+  // and Claude/GPT 8389 minutes while Settings showed room again.
+  const db = new Database(path.join(data, "worker.db"));
+  try {
+    const write = db.prepare(
+      "INSERT OR REPLACE INTO cooldowns (engine, until) VALUES (?, ?)",
+    );
+    write.run("agy:gemini", now + 4497 * 60_000);
+    write.run("agy:claude-gpt", now + 8389 * 60_000);
+  } finally {
+    db.close();
+  }
+  assert.deepEqual(
+    service.overview().agyCooldowns?.map((item) => item.group),
+    ["gemini", "claude-gpt"],
+  );
+
+  // Ending the occupying run frees its slot, but the stale rows still hold the queue.
+  await service.cancel({ workerIds: [occupying.worker.id] }, "ui", "owner-1");
+  await waitStatus(service, occupying.worker.id, ["cancelled", "failed"]);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(service.get(queued.worker.id).worker.latestRun?.status, "queued");
+
+  const refreshed = await service.refreshAgyQuota();
+  assert.deepEqual(
+    refreshed.groups.map((group) =>
+      group.buckets.map((bucket) => bucket.remainingPercent),
+    ),
+    [[100, 100], [0, 100]],
+  );
+  // Gemini's stale row is gone; only Claude/GPT keeps its own current reset.
+  assert.deepEqual(service.overview().agyCooldowns, [
+    { group: "claude-gpt", until: resetClaude },
+  ]);
+  assert.equal(service.overview().agyCooldownUntil, resetClaude);
+  // Reading room for Gemini dispatches the queued run even though Claude/GPT stays closed.
+  assert.equal(
+    (await waitStatus(service, queued.worker.id, ["completed"])).latestRun?.status,
+    "completed",
+  );
+  await quotaRejection(
+    service.start(
+      "owner-1",
+      startInput({ type: "agy", configId: "agy-claude", requestId: "stale-claude-closed" }),
+    ),
+    "claude-gpt",
+    resetClaude,
+  );
+});
+
+test("a successful /usage releases a legacy row that has no per-pool row to clear", async (t) => {
+  const root = temporaryRoot("worker-agy-legacy-release-");
+  const payloadFile = path.join(root, "usage.json");
+  const now = Date.parse("2026-12-01T12:00:00Z");
+  writeUsage(payloadFile, [
+    { name: "Gemini Models", buckets: [quotaBucket("5h", 1)] },
+    { name: "Claude and GPT models", buckets: [quotaBucket("5h", 1)] },
+  ]);
+  const { service, data } = createService(
+    t,
+    root,
+    {},
+    {
+      now: () => now,
+      executablePaths: {
+        pi: piFixture,
+        agy: quotaAgyExecutable(root, payloadFile),
+        "agy-acp": agyAcpFixture,
+      },
+    },
+  );
+  configure(service, [
+    modelConfig("agy-gemini", "gemini-4-neon-high"),
+    modelConfig("agy-claude", "claude-sonnet-4-5"),
+  ]);
+  // Only the pre-pool row exists, so the successful read has no per-pool row to delete.
+  const db = new Database(path.join(data, "worker.db"));
+  try {
+    db.prepare("INSERT OR REPLACE INTO cooldowns (engine, until) VALUES (?, ?)").run(
+      "agy",
+      now + 5 * 86_400_000,
+    );
+  } finally {
+    db.close();
+  }
+  assert.deepEqual(
+    service.overview().agyCooldowns?.map((item) => item.group),
+    ["gemini", "claude-gpt"],
+  );
+
+  await service.refreshAgyQuota();
+  // The read's room releases every pool without touching the legacy row itself.
+  assert.deepEqual(service.overview().agyCooldowns, []);
+  assert.equal(service.overview().agyCooldownUntil, null);
+  const reopened = new Database(path.join(data, "worker.db"));
+  try {
+    assert.deepEqual(reopened.prepare("SELECT engine FROM cooldowns").all(), [
+      { engine: "agy" },
+    ]);
+  } finally {
+    reopened.close();
+  }
+  for (const [configId, requestId] of [
+    ["agy-gemini", "legacy-open-gemini"],
+    ["agy-claude", "legacy-open-claude"],
+  ]) {
+    const started = await service.start(
+      "owner-1",
+      startInput({ type: "agy", configId, requestId }),
+    );
+    assert.equal(
+      (await waitStatus(service, started.worker.id, ["completed"])).latestRun?.status,
+      "completed",
+    );
+  }
 });

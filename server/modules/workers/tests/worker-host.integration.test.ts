@@ -191,6 +191,8 @@ test('worker entry, host IPC and MCP proxy deliver and hold real results for Cod
   const wakeCalls: Record<string, unknown>[] = [];
   let parentBusy = true;
   let proxyPort = 0;
+  let capturedInterrupts = 0;
+  let yieldCapture: { interrupt(): Promise<boolean> } | null = null;
   const host = createWorkerHostService({
     ipc,
     isEnabled: () => true,
@@ -200,6 +202,11 @@ test('worker entry, host IPC and MCP proxy deliver and hold real results for Cod
       isQueueBlocked: () => false,
       hasBackgroundWork: () => false,
       getState: () => ({ runtime: 'app-server', phase: 'idle', queueHeld: false }),
+    },
+    codexWorker: {
+      prepareWorkerYield: () => yieldCapture && {
+        interrupt: async () => { capturedInterrupts += 1; return true; },
+      },
     },
     hasActiveRun: () => parentBusy,
     sessions: { getSessionById: (sessionId) => sessions.get(sessionId) ?? null },
@@ -310,6 +317,33 @@ test('worker entry, host IPC and MCP proxy deliver and hold real results for Cod
   const context = toolResult(await client.callTool({ name: 'worker_context', arguments: {} })) as { owner: WorkerOwner };
   assert.equal(context.owner.parentSessionId, 'session-1', 'the original MCP token remains valid after transport recycling');
 
+  // A valid owner without a captured turn is deferred over the real plugin transport: the
+  // answer is an error and the host interrupt never runs; the ready success below still works.
+  const deferredYield = await client.callTool({ name: 'worker_yield', arguments: {} });
+  assert.equal(deferredYield.isError, true);
+  const deferredText = (deferredYield.content as { type: string; text?: string }[])[0]?.text ?? '';
+  assert.match(deferredText, /当前回合暂不能交接/);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(capturedInterrupts, 0);
+
+  // An explicit worker_yield is accepted through the real proxy, ends the captured turn only
+  // after the marked answer is flushed downstream, and leaves the Worker and owner untouched.
+  yieldCapture = { interrupt: async () => { capturedInterrupts += 1; return true; } };
+  const yielded = toolResult(await client.callTool({ name: 'worker_yield', arguments: {} }));
+  assert.deepEqual(yielded, { handoffRequested: true });
+  await waitFor(() => capturedInterrupts, (count) => count === 1, 2_000);
+  // An ordinary tool call is forwarded the same way but never hands the turn back.
+  toolResult(await client.callTool({ name: 'worker_list', arguments: {} }));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(capturedInterrupts, 1);
+  yieldCapture = null;
+  const afterYield = toolResult(await client.callTool({
+    name: 'worker_list', arguments: {},
+  })) as { workers: Array<{ id: string; latestRun: { status: string } }> };
+  const yieldedWorker = afterYield.workers.find((worker) => worker.id === started.worker.id);
+  assert.equal(yieldedWorker?.id, started.worker.id, 'the handed-off turn must not cancel its Worker');
+  assert.equal(yieldedWorker?.latestRun.status, 'completed');
+
   // The real SQLite outbox keeps the result pending while the parent is busy.
   await new Promise((resolve) => setTimeout(resolve, 800));
   assert.equal(wakeCalls.length, 0);
@@ -347,10 +381,10 @@ test('worker entry, host IPC and MCP proxy deliver and hold real results for Cod
   assert.match(String(wakeCalls[1]!.content), /progress reminder/);
   assert.match(String(wakeCalls[1]!.content), new RegExp(`Run: ${resumed.run.id}`));
   assert.match(String(wakeCalls[1]!.content), /Status: running/);
-  const active = toolResult(await client.callTool({ name: 'worker_get', arguments: { workerId: started.worker.id } })) as {
-    worker: { latestRun: { status: string } };
+  const active = toolResult(await client.callTool({ name: 'worker_list', arguments: {} })) as {
+    workers: Array<{ id: string; latestRun: { status: string } }>;
   };
-  assert.equal(active.worker.latestRun.status, 'running');
+  assert.equal(active.workers.find((worker) => worker.id === started.worker.id)?.latestRun.status, 'running');
   await client.callTool({ name: 'worker_wait', arguments: { workerId: started.worker.id, timeoutSeconds: 20 } });
   await waitFor(() => wakeCalls.length, (count) => count === 3, 8_000);
   assert.match(String(wakeCalls[2]!.content), /Status: completed/);

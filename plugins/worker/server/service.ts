@@ -411,8 +411,13 @@ export class WorkerService {
         };
         this.agyPoolStatuses = agyPoolStatuses(parsed);
         // Each pool cools down independently; a pool with no exhausted window keeps starting.
-        if (!this.closing && !this.storeClosed && applyAgyQuota(this.store, parsed, now))
+        if (!this.closing && !this.storeClosed) {
+          applyAgyQuota(this.store, parsed, this.agyPoolStatuses, now);
+          // A read that released a pool must hand its queue to dispatch, even while another
+          // pool keeps a later deadline: start decisions are made per run's own pool.
           this.scheduleAgyWake();
+          void this.dispatch();
+        }
       } catch (error) {
         this.agyQuotaState = {
           status: "error",
@@ -963,7 +968,7 @@ export class WorkerService {
     // resolves config so an accepted request keeps its retry receipt after a later blacklist save.
     const settings = this.store.settings();
     this.assertProjectWorkersAllowed(owner, settings);
-    const { config, plan } = this.resolveStartConfig(input, settings);
+    const { config, plan } = this.resolveStartConfig(input, settings, owner);
     const type = config.type;
     this.rejectNonCodexProvider(type, input.provider);
     const selection = this.startSelection(type, input, config, plan?.model ?? null);
@@ -1354,10 +1359,18 @@ export class WorkerService {
    * no quota command runs per dispatch, and missing quota data never blocks a candidate. An
    * explicit native selection (model/provider/effort) keeps its meaning by limiting any fallback
    * to the first candidate's engine.
+   *
+   * Role matches are the eligible prefix. One pass spends this owner's synchronous
+   * `(parentSessionId, projectId, configId)` capacity snapshot only on runnable matches, spilling
+   * across matching engines when the request is not type- or native-locked. If every runnable
+   * match is full, the first one keeps the existing FIFO queue rather than moving the task to a
+   * config that does not list the role; only when no match is runnable does the pre-existing
+   * non-matching fallback apply.
    */
   private resolveStartConfig(
     input: WorkerStartInput,
     settings: WorkerSettings,
+    owner: WorkerOwner,
   ): { config: WorkerConfig; plan: AgyStartPlan | null } {
     const configs = settings.configs;
     if (input.configId !== undefined) {
@@ -1393,16 +1406,55 @@ export class WorkerService {
         ? ordered
         : ordered.filter((config) => config.type === lockedType);
     const blocked: AgyBlockedPool[] = [];
+    const role = input.taskRole;
+    let counts: Map<string, number> | null = null;
+    let queueTarget: { config: WorkerConfig; plan: AgyStartPlan | null } | null =
+      null;
     for (const config of eligible) {
+      const matchesRole = role !== undefined && config.roles.includes(role);
+      // Role matches form the eligible prefix; once a runnable match is waiting for a slot, a
+      // non-matching config must not borrow the task past that queue.
+      if (!matchesRole && queueTarget) break;
       const plan = this.agyStartPlan(
         config,
         clean(input.model),
         clean(input.effort) ?? clean(config.effort),
       );
-      if (!plan || plan.blockedUntil === null) return { config, plan };
-      blocked.push(...plan.blocked);
+      if (plan && plan.blockedUntil !== null) {
+        blocked.push(...plan.blocked);
+        continue;
+      }
+      if (!matchesRole) return { config, plan };
+      counts ??= this.startCapacityCounts(owner);
+      if ((counts.get(config.id) ?? 0) < config.concurrency)
+        return { config, plan };
+      queueTarget ??= { config, plan };
     }
+    if (queueTarget) return queueTarget;
     throw agyQuotaFailure(blocked);
+  }
+
+  /**
+   * Synchronous capacity snapshot for one owner: occupying runs plus same-key tasks still resolving
+   * their workspace. Other queued runs (waiting for a slot or an AGY cooldown) are not occupying,
+   * and the dispatch loop remains the only final admission authority.
+   */
+  private startCapacityCounts(owner: WorkerOwner): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const worker of this.store.activeWorkers({
+      parentSessionId: owner.parentSessionId,
+      projectId: owner.projectId,
+    })) {
+      const run = worker.latestRun;
+      if (!run) continue;
+      if (
+        !OCCUPYING.includes(run.status) &&
+        !(run.status === "queued" && this.pendingAdmissions.has(run.id))
+      )
+        continue;
+      counts.set(worker.configId, (counts.get(worker.configId) ?? 0) + 1);
+    }
+    return counts;
   }
 
   /**
@@ -2684,7 +2736,7 @@ export class WorkerService {
     const summary =
       reminderSummary ??
       (status === "completed"
-        ? completedSummary(run)
+        ? completedSummary(run, worker.type)
         : runTaskName(worker, run) +
           " " +
           status +
@@ -2877,10 +2929,9 @@ export class WorkerService {
     const timer = setTimeout(() => {
       this.cooldownTimer = null;
       if (this.closing || this.storeClosed) return;
-      if (agyEarliestDeadline(this.agyContext()) !== null) {
-        this.scheduleAgyWake();
-        return;
-      }
+      // The expired pool can start now even if another pool's later deadline stays armed, so
+      // wake startable runs and only then re-arm for whatever deadline remains.
+      this.scheduleAgyWake();
       void this.dispatch();
     }, Math.min(remaining, MAX_TIMEOUT_MS));
     timer.unref?.();
@@ -3477,6 +3528,29 @@ export class WorkerService {
         && Boolean(worker.latestRun && ACTIVE_REFERENCES.includes(worker.latestRun.status)));
   }
 
+  /**
+   * True while ending this owner's turn can still be woken by a Worker event: a run that may
+   * still notify (`unknown` is excluded because it cannot be confirmed), or an unclaimed
+   * pending notification this owner would auto-wake for. Held, delivered, old-owner and
+   * already-claimed notifications cannot wake a turn, so they do not make a handoff useful.
+   */
+  canHandOffTurn(ownerId: string): boolean {
+    const owner = this.requireOwner(ownerId);
+    if (this.owners.get(ownerId)?.owner.paused) return false;
+    const hasRun = this.store
+      .workers({ projectId: owner.projectId, parentSessionId: owner.parentSessionId })
+      .filter((worker) => worker.type !== "dsh")
+      .some((worker) => worker.ownerId === ownerId
+        && Boolean(worker.latestRun
+          && worker.latestRun.status !== "unknown"
+          && ACTIVE_REFERENCES.includes(worker.latestRun.status)));
+    if (hasRun) return true;
+    return this.store.notifications(ownerId).some((notification) =>
+      notification.ownerId === ownerId
+      && notification.delivery === "pending"
+      && notification.batchId === null);
+  }
+
   notifications(ownerId?: string): WorkerNotification[] {
     return this.store.notifications(ownerId);
   }
@@ -4002,14 +4076,50 @@ function clipSummary(text: string, limit: number): string {
   return chars.length <= limit ? text : chars.slice(0, limit - 1).join("").trimEnd() + "…";
 }
 
-function completedSummary(run: WorkerRun): string {
+/** One complete structured report: 结论 and 验证 fields, then the evidence text. */
+const REPORT_FIELDS =
+  /^结论\s+([^|\s][^|]*?)\s*\|\s*验证\s+([^|\s][^|]*?)\s*\|\s*证据\s+(\S.*?)$/;
+
+/**
+ * Offset of the next complete report at or after `from`, else -1. The whole field shape must match
+ * from that offset, so a bare 结论 inside ordinary evidence does not split the report there.
+ */
+function nextReportStart(text: string, from: number): number {
+  for (
+    let index = text.indexOf("结论", from);
+    index >= 0;
+    index = text.indexOf("结论", index + 1)
+  ) {
+    if (REPORT_FIELDS.test(text.slice(index))) return index;
+  }
+  return -1;
+}
+
+function completedSummary(run: WorkerRun, type: WorkerType): string {
   // Only the first non-blank line is the report; a later format example or decoy must not replace it.
-  const first = (run.finalText ?? "").trimStart().split(/\r?\n/, 1)[0] ?? "";
-  const line = first.replace(/\s+/g, " ").trim();
-  const matched = line.match(
-    /^.*结论\s+([^|\s][^|]*?)\s*\|\s*验证\s+([^|\s][^|]*?)\s*\|\s*证据\s+(\S.*?)$/,
-  );
+  const text = (run.finalText ?? "").trimStart();
+  // AGY ACP has no final-message boundary: streamed chunks persist as concatenated text, so the
+  // report can start anywhere in a line and a later example can follow it on that same line. Take
+  // the first complete report and end its evidence at the next one. Historical AGY CLI output and
+  // every other engine keep the first line only.
+  const lines = (
+    type === "agy" && run.nativeProtocol === "acp"
+      ? text.split(/\r?\n/)
+      : text.split(/\r?\n/, 1)
+  ).map((item) => item.replace(/\s+/g, " ").trim());
+  let matched: RegExpMatchArray | null = null;
+  for (const candidate of lines) {
+    let start = nextReportStart(candidate, 0);
+    while (start >= 0 && !matched) {
+      const next = nextReportStart(candidate, start + 1);
+      const piece = candidate.slice(start, next < 0 ? undefined : next).trimEnd();
+      matched = piece.match(REPORT_FIELDS);
+      start = next;
+    }
+    if (matched) break;
+  }
   if (!matched) {
+    const line = lines[0] ?? "";
     const conclusion = line ? clipSummary(line, 200) : "无最终回复（仅运行结束）";
     return `结论 ${conclusion} | 验证 未提供 | 证据 未提供`;
   }

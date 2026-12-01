@@ -30,6 +30,7 @@ import type {
   ProviderRuntimeWriter,
   StageLogBridge,
   SessionRuntimeSettings,
+  WorkerYieldHandoff,
 } from '@/shared/index.js';
 
 
@@ -55,6 +56,12 @@ type NativeTurn = {
    */
   workerBatchId?: string;
   /**
+   * This turn was ended by an explicit `worker_yield` handoff rather than by the user. Its
+   * native `turn/completed` still arrives as `interrupted`, but the outward completion must not
+   * look like a user Stop (no stop notice, no suggestion) and must clear busy like a normal end.
+   */
+  handoff?: boolean;
+  /**
    * Server-owned delivery proof bound to this exact turn. Fired once by either
    * the matching `turn/started` notification or a `turn/start` acknowledgement
    * that returned this turn's id. Absent on turns this adapter did not submit
@@ -69,6 +76,14 @@ type NativeTurn = {
    * never inherit an ID.
    */
   submittedInput?: NativeSubmittedInput;
+  /**
+   * Steer client IDs whose native `turn/steer` RPC was already sent but whose matching
+   * `userMessage.clientId` native item has not arrived yet. Codex can drop such a steer when
+   * the turn is interrupted, so a Worker handoff waits until this set is empty. An entry is
+   * only removed by a native echo or an explicit RPC failure; an unknown outcome keeps it for
+   * the rest of this turn (a new turn starts with a fresh set) instead of guessing.
+   */
+  pendingSteers: Set<string>;
 };
 
 type NativeSubmittedInput = {
@@ -118,6 +133,14 @@ type NativeSession = {
   children: Set<string>;
   stop: Promise<boolean> | null;
   stopRequested: boolean;
+  /**
+   * Counts input accepted into the current native turn (a new turn's start or a user steer).
+   * A captured Worker handoff compares it before interrupting so input the user added after
+   * the capture is never ended by that handoff.
+   */
+  inputEpoch: number;
+  /** Native turn this adapter is currently interrupting for an explicit `worker_yield`. */
+  yieldTurnId: string | null;
 };
 
 /**
@@ -477,7 +500,7 @@ export class CodexAppServerRuntime implements IProviderRuntime {
     session = {
       id: sessionId, threadId: providerId, writer, context, options: this.persistedOptions(options), startedAt: Date.now(),
       state: { ...this.getState(sessionId), runtime: 'app-server', phase: 'starting', error: undefined }, model: '', modelProvider: null,
-      setup: null, goalMutation: null, turn: null, prediction: null, composerPredictionsOptIn: false, historyReady: Boolean(providerId), completedTurns: new Set(), children: new Set(), stop: null, stopRequested: Boolean(providerId) && this.settings.get(sessionId).queueHeld,
+      setup: null, goalMutation: null, turn: null, prediction: null, composerPredictionsOptIn: false, historyReady: Boolean(providerId), completedTurns: new Set(), children: new Set(), stop: null, stopRequested: Boolean(providerId) && this.settings.get(sessionId).queueHeld, inputEpoch: 0, yieldTurnId: null,
     };
     this.failures.delete(sessionId);
     this.sessions.set(sessionId, session);
@@ -709,10 +732,11 @@ export class CodexAppServerRuntime implements IProviderRuntime {
   private newTurn(session: NativeSession, writer: ProviderRuntimeWriter, id: string | null, composerPredictions = false, workerBatchId?: string): NativeTurn {
     let finish!: () => void;
     const done = new Promise<void>((resolve) => { finish = resolve; });
-    const turn: NativeTurn = { id, writer, done, finish, terminal: false, items: new Map(), composerPredictions, workerBatchId };
+    const turn: NativeTurn = { id, writer, done, finish, terminal: false, items: new Map(), composerPredictions, workerBatchId, pendingSteers: new Set() };
     // Anything still pending belongs to the turn this one replaces, including
-    // a suggestion already shown for it.
+    // a suggestion already shown for it, and a handoff captured for it.
     this.clearPrediction(session);
+    session.yieldTurnId = null;
     session.turn = turn;
     session.writer = writer;
     session.state.turnId = id;
@@ -859,6 +883,7 @@ export class CodexAppServerRuntime implements IProviderRuntime {
       const input = buildInput(turnCommand, options.attachments ?? [...(options.images ?? []), ...(options.files ?? [])],
         options.inputSource === 'voice' && !approvedPlan);
       turn.submittedInput = { clientId: clientUserMessageId, input };
+      session.inputEpoch += 1;
       // Queue dispatch keeps its receipt reserved until input can actually be
       // delivered. A failed provider resume must leave that message queued.
       options.onTurnStarting?.();
@@ -927,6 +952,7 @@ export class CodexAppServerRuntime implements IProviderRuntime {
     const turn = session.turn;
     if (!turn || turn.terminal) return;
     turn.terminal = true;
+    session.yieldTurnId = null;
     if (turn.id) session.completedTurns.add(turn.id);
     if (session.completedTurns.size > 100) session.completedTurns.delete(session.completedTurns.values().next().value!);
     this.cancelRequests(session, turn.id ?? undefined, session.threadId ?? undefined);
@@ -941,15 +967,26 @@ export class CodexAppServerRuntime implements IProviderRuntime {
       session.state.error = undefined;
     }
     this.publish(session);
+    // An explicit handoff is not a user Stop: its native terminal is still real, but the
+    // outward completion clears busy without the stop notice, aborted flag or suggestion.
+    // Only the expected interrupted terminal is a handoff: a native failure, a user Stop, or a
+    // Goal that became active while the interrupt was in flight keeps its own meaning.
+    const handoff = turn.handoff === true
+      && status === 'interrupted'
+      && !error
+      && !session.stopRequested
+      && session.state.goal?.status !== 'active';
     const success = status === 'completed' && !['blocked', 'usageLimited', 'budgetLimited'].includes(session.state.goal?.status ?? '');
-    turn.writer.send({ ...createCompleteMessage({ provider: 'codex', sessionId: session.id, exitCode: status === 'failed' ? 1 : 0, aborted: status === 'interrupted' }),
+    turn.writer.send({ ...createCompleteMessage({ provider: 'codex', sessionId: session.id, exitCode: status === 'failed' ? 1 : 0, aborted: !handoff && status === 'interrupted', workerHandoff: handoff }),
       goalActive: session.state.goal?.status === 'active', stopping: session.stopRequested, turnId: turn.id,
       success });
     // Exactly one terminal notice per actual run: a goal-continued turn belongs
     // to the same run, so only the turn that ends it reports, and the goal guard
     // keeps automatic continuations from sending their own.
     const notice = { userId: turn.writer.userId ?? null, provider: 'codex', sessionId: session.options.sessionId ?? session.id, sessionName: session.options.sessionSummary ?? null };
-    if (status === 'failed') {
+    if (handoff) {
+      // The Worker outbox owns the next turn; no run-stopped or completed push belongs here.
+    } else if (status === 'failed') {
       if (session.state.goal?.status !== 'active') notifyRunFailed({ ...notice, error: error ?? 'Codex turn failed.' });
     } else if (session.stopRequested) {
       // A Stop ends this run; the same one-shot path the SDK adapter reports.
@@ -962,7 +999,7 @@ export class CodexAppServerRuntime implements IProviderRuntime {
     // user has already left, must never start one. The prediction itself is an
     // ordinary model turn on an ephemeral fork, so it is detached from this
     // run promise and can never fail, delay or extend the user's turn.
-    if (turn.composerPredictions && success && !session.stopRequested && !error
+    if (!handoff && turn.composerPredictions && success && !session.stopRequested && !error
       && session.state.goal?.status !== 'active' && this.sessions.get(session.id) === session) {
       this.requestPredictionAfterWorkers(session, turn);
     }
@@ -1352,7 +1389,13 @@ export class CodexAppServerRuntime implements IProviderRuntime {
     if (item?.id) {
       if (item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent') for (const child of item.receiverThreadIds ?? []) if (child !== session.threadId) session.children.add(child);
       if (item.type === 'userMessage') this.correlateSubmittedInput(turn, item);
-      if (item.type === 'userMessage' && item.clientId) this.confirmSteer(session.id, item.clientId);
+      if (item.type === 'userMessage' && item.clientId) {
+        this.confirmSteer(session.id, item.clientId);
+        // A native echo proves this steer actually entered the turn, so a later interrupt can
+        // no longer drop it. Only the synthetic outward event and an RPC acknowledgement are
+        // not proof; those never reach this native notification path.
+        turn.pendingSteers.delete(item.clientId);
+      }
       turn.items.set(item.id, item);
       for (const message of normalizeAppServerItem(item, session.id, turn.id ?? turnId ?? 'starting')) turn.writer.send(message);
     }
@@ -1402,11 +1445,94 @@ export class CodexAppServerRuntime implements IProviderRuntime {
     item.clientId = submitted.clientId;
   }
 
+  /**
+   * Captures the exact live native turn an explicit `worker_yield` may end.
+   *
+   * The returned closure is bound to that turn and to the input it had already accepted, so a
+   * later turn, a user Stop, or a user steer can never be ended by a handoff that was decided
+   * for the old state. A steer the RPC accepted but the model has not received yet has no native
+   * user item, so it keeps this method returning null and `interrupt` refusing until the real
+   * `userMessage` notification confirms it. `interrupt` sends a native `turn/interrupt` only for
+   * that turn and reports `true` once the native RPC acknowledges it; the real `turn/completed`
+   * notification still owns the idle transition, so it never marks the session idle itself. An
+   * unconfirmed interrupt rejects with the host-facing `WORKER_HANDOFF_UNCONFIRMED` code while
+   * keeping the fence.
+   */
+  prepareWorkerYield(sessionId: string): WorkerYieldHandoff | null {
+    const session = this.sessions.get(sessionId);
+    const turn = session?.turn;
+    if (!session || !turn || !turn.id || turn.terminal) return null;
+    if (!this.canEndTurnForHandoff(session)) return null;
+    // A steer whose RPC is acknowledged but whose native echo is still pending may still be
+    // dropped by an interrupt. Defer the handoff until that input is provably in the turn.
+    if (turn.pendingSteers.size > 0) return null;
+    const turnId = turn.id;
+    const epoch = session.inputEpoch;
+    return {
+      interrupt: async () => {
+        if (this.sessions.get(sessionId) !== session || session.turn !== turn) return false;
+        if (turn.terminal || session.inputEpoch !== epoch || !this.canEndTurnForHandoff(session)) return false;
+        if (turn.pendingSteers.size > 0) return false;
+        // A duplicate handoff for the same turn is already in flight; never resend the RPC.
+        if (session.yieldTurnId === turnId) return false;
+        // Synchronous, before the RPC: a steer that starts afterwards is rejected with
+        // STALE_TURN and its draft stays queued for the next turn.
+        session.yieldTurnId = turnId;
+        turn.handoff = true;
+        try {
+          await this.interrupt(session, turn);
+        } catch (error) {
+          // A timeout or unconfirmed result may still have reached the native turn: keep the
+          // fence so a late interrupt cannot end a turn that already accepted new input.
+          // Only a deterministic failure proves no interrupt is pending, so it may release.
+          if (!this.interruptOutcomeUnknown(error)) {
+            if (session.yieldTurnId === turnId) session.yieldTurnId = null;
+            turn.handoff = false;
+            throw error;
+          }
+          // Report the provider-independent outcome: the host must not interpret Codex
+          // transport details. The fence stays, and this never claims idle or delivery.
+          throw new AppError('The native turn interrupt was sent but its result is unconfirmed.', {
+            code: 'WORKER_HANDOFF_UNCONFIRMED', statusCode: 504,
+          });
+        }
+        // The native completion notification owns the idle transition; a handoff never
+        // reports idle on its own, and `true` means only that the RPC was acknowledged.
+        return true;
+      },
+    };
+  }
+
+  /**
+   * Whether a rejected `turn/interrupt` may still be applied by the native turn.
+   *
+   * A timeout (or an RPC flagged `resultUnknown`) leaves the request in flight: releasing the
+   * handoff fence there would let a late interrupt end a later turn that already took new
+   * input. A deterministic rejection cannot be pending, so its fence may be released.
+   */
+  private interruptOutcomeUnknown(error: unknown): boolean {
+    if (!(error instanceof AppError)) return false;
+    if (error.code === 'CODEX_APP_SERVER_TIMEOUT') return true;
+    return (error.details as { resultUnknown?: unknown } | null | undefined)?.resultUnknown === true;
+  }
+
+  /**
+   * A handoff may only end a running turn of an enabled Worker session. A user Stop, an active
+   * or changing Goal, a paused/held queue and every non-running phase keep the turn alive, so
+   * the existing user queue and Goal continuation stay authoritative.
+   */
+  private canEndTurnForHandoff(session: NativeSession): boolean {
+    if (!session.state.workerEnabled || session.state.phase !== 'running') return false;
+    if (session.stopRequested || session.goalMutation) return false;
+    return session.state.goal?.status !== 'active';
+  }
+
   private async interrupt(session: NativeSession, turn: NativeTurn): Promise<void> {
     if (!turn.id || turn.terminal) return;
     this.assertLiveSession(session);
     await this.client.request('turn/interrupt', { threadId: session.threadId, turnId: turn.id });
   }
+
 
   async abort(sessionId: string, invalidateControls = true): Promise<boolean> {
     if (invalidateControls) this.stopVersions.set(sessionId, (this.stopVersions.get(sessionId) ?? 0) + 1);
@@ -1651,12 +1777,31 @@ export class CodexAppServerRuntime implements IProviderRuntime {
     if (action.action === 'runtime' || action.action === 'stop-app-server') throw new Error('Process and runtime controls belong to the provider router.');
     if (action.action === 'steer') {
       const session = this.sessions.get(sessionId);
-      if (!session || session.stopRequested || !session.turn || session.turn.terminal || session.turn.id !== action.expectedTurnId) {
+      const turn = session?.turn;
+      if (!session || session.stopRequested || !turn || turn.terminal || turn.id !== action.expectedTurnId) {
         throw new AppError('The target turn ended or is stopping. Your message is still queued.', { code: 'STALE_TURN', statusCode: 409 });
       }
+      // An explicit Worker handoff already ended this turn natively. Keep the same stale-turn
+      // contract so the caller requeues the steer draft instead of accepting input that this
+      // handoff is about to interrupt.
+      if (session.yieldTurnId === action.expectedTurnId) {
+        throw new AppError('The target turn ended or is stopping. Your message is still queued.', { code: 'STALE_TURN', statusCode: 409 });
+      }
+      // Invalidates any Worker handoff captured before this input: the user's steer wins.
+      session.inputEpoch += 1;
       const input = buildInput(action.content, action.attachments, action.inputSource === 'voice');
-      await this.client.request('turn/steer', { threadId: session.threadId, expectedTurnId: action.expectedTurnId,
-        clientUserMessageId: action.requestId, input });
+      // Register before the RPC: an acknowledgement is not proof that the turn accepted the
+      // input, and a handoff must not interrupt until the native userMessage echo arrives. Only
+      // an explicit rejection proves the steer never entered; a timeout/unknown keeps the entry
+      // so it defers this turn's handoff rather than risking the user's input.
+      turn.pendingSteers.add(action.requestId);
+      try {
+        await this.client.request('turn/steer', { threadId: session.threadId, expectedTurnId: action.expectedTurnId,
+          clientUserMessageId: action.requestId, input });
+      } catch (error) {
+        if (!(error instanceof AppError && error.code === 'CODEX_APP_SERVER_TIMEOUT')) turn.pendingSteers.delete(action.requestId);
+        throw error;
+      }
       // Steer acceptance can precede its native userMessage item by an entire model call.
       for (const message of normalizeAppServerItem({ type: 'userMessage', id: action.requestId, clientId: action.requestId, content: input }, sessionId, action.expectedTurnId)) session.writer.send(message);
       return this.getState(sessionId);

@@ -23,6 +23,10 @@ function text(result: unknown): unknown {
 async function mcpServer(
   service: WorkerService,
   token: string,
+  options: {
+    hostYield?: "ready" | "deferred" | "unsupported";
+    onYield?: () => void;
+  } = {},
 ): Promise<{ url: URL; close: () => Promise<void> }> {
   const app = express();
   app.use(express.json());
@@ -34,7 +38,7 @@ async function mcpServer(
       res.status(401).json({ error: { code: "UNAUTHORIZED", message: "no" } });
       return;
     }
-    const server = createWorkerMcpServer(service, owner);
+    const server = createWorkerMcpServer(service, owner, options);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -92,7 +96,6 @@ test("real MCP handshake exposes 12 tools and executes worker tools", async (t) 
       "worker_cancel",
       "worker_cleanup",
       "worker_context",
-      "worker_get",
       "worker_list",
       "worker_logs",
       "worker_plan_save",
@@ -100,8 +103,11 @@ test("real MCP handshake exposes 12 tools and executes worker tools", async (t) 
       "worker_resume",
       "worker_start",
       "worker_wait",
+      "worker_yield",
     ],
   );
+  const retired = await client.callTool({ name: "worker_get", arguments: { workerId: "retired" } });
+  assert.equal(retired.isError, true, "the retired worker_get tool cannot be called");
   const startSchema = tools.tools.find((tool) => tool.name === "worker_start")
     ?.inputSchema as { properties?: { type?: { enum?: string[] } } } | undefined;
   assert.ok(startSchema?.properties?.type?.enum?.includes("agy"));
@@ -214,8 +220,8 @@ test("real MCP handshake exposes 12 tools and executes worker tools", async (t) 
   assert.ok(waited.notifications.length >= 1);
   const fetched = text(
     await client.callTool({
-      name: "worker_get",
-      arguments: { workerId: started.worker.id },
+      name: "worker_context",
+      arguments: {},
     }),
   ) as { notifications: { id: string }[] };
   assert.deepEqual(
@@ -343,7 +349,7 @@ test("real MCP handshake exposes 12 tools and executes worker tools", async (t) 
   const originalContext = text(await client.callTool({ name: "worker_context", arguments: {} })) as { plan: WorkerPlan };
   assert.deepEqual(originalContext.plan, plan);
   const denied = await other.callTool({
-    name: "worker_get",
+    name: "worker_logs",
     arguments: { workerId: started.worker.id },
   });
   assert.equal(denied.isError, true);
@@ -458,8 +464,9 @@ for (const type of ["pi", "codex"] as const) test(`MCP corrects a slow ${type} t
   await waitFor(() => service.get(started.worker.id).worker.latestRun?.status, (status) => status === "running");
   now += 600_000;
   t.mock.timers.tick(1000);
-  const observed = text(await client.callTool({ name: "worker_get", arguments: { workerId: started.worker.id } })) as { worker: WorkerRecord; notifications: WorkerNotification[] };
-  assert.equal(observed.worker.latestRun?.status, "running");
+  const observed = text(await client.callTool({ name: "worker_context", arguments: {} })) as { activeWorkers: WorkerRecord[]; notifications: WorkerNotification[] };
+  const observedWorker = observed.activeWorkers.find((worker) => worker.id === started.worker.id);
+  assert.equal(observedWorker?.latestRun?.status, "running");
   assert.equal(observed.notifications.length, 1);
   assert.equal(observed.notifications[0]?.status, "running");
   await client.callTool({ name: "worker_ack", arguments: { eventIds: observed.notifications.map((item) => item.id) } });
@@ -480,8 +487,8 @@ for (const type of ["pi", "codex"] as const) test(`MCP corrects a slow ${type} t
   const finished = text(await client.callTool({ name: "worker_wait", arguments: { workerId: started.worker.id, timeoutSeconds: 5 } })) as { worker: WorkerRecord; run: WorkerRun };
   assert.equal(finished.run.status, "completed");
   assert.equal(finished.run.nativeSessionId, stopped.nativeSessionId);
-  assert.equal(finished.run.home, observed.worker.latestRun?.home);
-  assert.equal(finished.worker.cwd, observed.worker.cwd);
+  assert.equal(finished.run.home, observedWorker?.latestRun?.home);
+  assert.equal(finished.worker.cwd, observedWorker?.cwd);
   assert.equal(finished.run.progress.softReminderSentAt, null, "a new run has its own soft budget");
   assert.match(fs.readFileSync(path.join(data, "logs", started.worker.id, resumed.run.id, "prompt.md"), "utf8"), /Preserve the existing edits/);
   assert.deepEqual(service.notifications().map((item) => item.status), ["running", "cancelled", "completed"]);
@@ -591,51 +598,7 @@ test("compact view is opt-in, scoped, and keeps only the current run", async (t)
     [[fullContext.notifications[0]?.id, "pending"]],
   );
 
-  const fullGetRaw = raw(
-    await client.callTool({ name: "worker_get", arguments: { workerId: started.workerId } }),
-  );
-  const fullGet = JSON.parse(fullGetRaw) as {
-    worker: WorkerRecord;
-    runs: WorkerRun[];
-    notifications: WorkerNotification[];
-  };
-  assert.deepEqual(Object.keys(fullGet).sort(), ["notifications", "runs", "worker"]);
-  assert.equal(fullGet.runs.length, 1);
-  assert.match(fullGet.worker.latestRun?.finalText ?? "", /pi answer/);
-  assert.equal(fullGet.notifications.length, 1);
-
-  const compactGetRaw = raw(
-    await client.callTool({
-      name: "worker_get",
-      arguments: { workerId: started.workerId, view: "compact" },
-    }),
-  );
-  const compactGet = JSON.parse(compactGetRaw) as {
-    worker: WorkerRecord;
-    notifications: { id: string; workerId: string; runId: string; status: string; delivery: string; summary: string }[];
-  };
-  assert.deepEqual(Object.keys(compactGet).sort(), ["notifications", "worker"]);
-  assert.equal("runs" in compactGet, false, "compact get omits the run history");
-  assert.deepEqual(
-    compactGet.worker,
-    fullGet.worker,
-    "compact get carries the same current worker, including its run body",
-  );
-  assert.equal(compactGet.worker.latestRun?.id, started.runId);
-  assert.equal(
-    JSON.stringify(compactGet.worker).match(/pi answer/g)?.length,
-    1,
-    "the terminal text is carried once, in the current run only",
-  );
-  assert.deepEqual(Object.keys(compactGet.notifications[0] ?? {}).sort(), [
-    "delivery",
-    "id",
-    "runId",
-    "status",
-    "summary",
-    "workerId",
-  ]);
-  const terminal = compactGet.notifications[0]!;
+  const terminal = fullContext.notifications[0]!;
   assert.equal(terminal.workerId, started.workerId);
   assert.equal(terminal.runId, waited.run.id);
   assert.equal(terminal.delivery, "pending");
@@ -686,13 +649,6 @@ test("compact view is opt-in, scoped, and keeps only the current run", async (t)
 
   // Delivered notifications are consumed; a host Stop/unknown settlement stays visible.
   await client.callTool({ name: "worker_ack", arguments: { eventIds: [terminal.id] } });
-  const afterAck = text(
-    await client.callTool({
-      name: "worker_get",
-      arguments: { workerId: started.workerId, view: "compact" },
-    }),
-  ) as { notifications: unknown[] };
-  assert.deepEqual(afterAck.notifications, []);
   const listAfterAck = text(
     await client.callTool({ name: "worker_list", arguments: { view: "compact" } }),
   ) as { notifications: unknown[]; workers: unknown[] };
@@ -703,7 +659,7 @@ test("compact view is opt-in, scoped, and keeps only the current run", async (t)
   ) as { notifications: unknown[] };
   assert.deepEqual(contextAfterAck.notifications, [], "compact context drops delivered notifications");
   const afterAckFull = text(
-    await client.callTool({ name: "worker_get", arguments: { workerId: started.workerId } }),
+    await client.callTool({ name: "worker_list", arguments: {} }),
   ) as { notifications: WorkerNotification[] };
   assert.deepEqual(
     afterAckFull.notifications.map((item) => [item.id, item.delivery]),
@@ -715,8 +671,8 @@ test("compact view is opt-in, scoped, and keeps only the current run", async (t)
   service.settleNotifications("view-stop-batch", "unknown");
   const stopped = text(
     await client.callTool({
-      name: "worker_get",
-      arguments: { workerId: started.workerId, view: "compact" },
+      name: "worker_list",
+      arguments: { view: "compact" },
     }),
   ) as { notifications: { id: string; delivery: string; workerId: string; runId: string }[] };
   assert.deepEqual(
@@ -730,7 +686,6 @@ test("compact view is opt-in, scoped, and keeps only the current run", async (t)
   for (const [name, full, compact] of [
     ["context", fullContextRaw, compactContextRaw],
     ["list", fullListRaw, compactListRaw],
-    ["get", fullGetRaw, compactGetRaw],
   ] as const) {
     const fullBytes = Buffer.byteLength(full, "utf8");
     const compactBytes = Buffer.byteLength(compact, "utf8");
@@ -766,10 +721,10 @@ test("compact view is opt-in, scoped, and keeps only the current run", async (t)
   ) as unknown;
   assert.deepEqual(otherList, { workers: [], notifications: [] });
   const deniedCompact = await otherClient.callTool({
-    name: "worker_get",
-    arguments: { workerId: started.workerId, view: "compact" },
+    name: "worker_logs",
+    arguments: { workerId: started.workerId },
   });
-  assert.equal(deniedCompact.isError, true, "compact view does not widen ownership");
+  assert.equal(deniedCompact.isError, true, "worker_logs enforces ownership");
 });
 
 test("compact start and resume receipts replay the accepted run across views", async (t) => {
@@ -956,15 +911,15 @@ test("MCP worker_start can fall back to the configured default and keep the orig
   assert.ok(prompt.endsWith("\n\n" + input.prompt));
 });
 
-test('worker_get view:"status" is worker_get-only, omits heavy fields, and preserves compact/full', async (t) => {
+test("worker_list and worker_context keep running progress and terminal failures", async (t) => {
   const root = temporaryRoot("worker-mcp-status-view-");
   const releaseFile = path.join(root, "release");
   const summaryLine =
-    "结论 已实现 worker_get status 视图 | 验证 node --test plugins/worker/tests/mcp.test.ts 通过 | 证据 plugins/worker/server/mcp.ts:299";
+    "结论 已保留状态与终态覆盖 | 验证 node --test plugins/worker/tests/mcp.test.ts 通过 | 证据 plugins/worker/server/mcp.ts";
   const { service, env } = createService(t, root, {
     TEST_SCENARIO: "hold",
     TEST_RELEASE_FILE: releaseFile,
-    TEST_FINAL_TEXT: `${summaryLine}\n\nWaiting for checks...\n补充细节不进入 status 视图。`,
+    TEST_FINAL_TEXT: `${summaryLine}\n\nWaiting for checks...\n补充细节只在完整回包中。`,
   });
   const host = await mcpServer(service, "owner-token");
   t.after(host.close);
@@ -983,7 +938,7 @@ test('worker_get view:"status" is worker_get-only, omits heavy fields, and prese
         properties?: { view?: { enum?: string[] } };
       }
     )?.properties?.view?.enum;
-  assert.deepEqual(viewEnum("worker_get"), ["compact", "status"]);
+  assert.equal(listed.tools.some((tool) => tool.name === "worker_get"), false);
   assert.deepEqual(viewEnum("worker_list"), ["compact"]);
   assert.equal(
     (await client.callTool({ name: "worker_list", arguments: { view: "status" } })).isError,
@@ -1001,57 +956,26 @@ test('worker_get view:"status" is worker_get-only, omits heavy fields, and prese
     (run) => run?.status === "running" && run.progress.currentTool === "read",
   );
 
-  const runningStatusRaw = raw(
-    await client.callTool({
-      name: "worker_get",
-      arguments: { workerId: started.worker.id, view: "status" },
-    }),
-  );
-  const runningCompactRaw = raw(
-    await client.callTool({
-      name: "worker_get",
-      arguments: { workerId: started.worker.id, view: "compact" },
-    }),
-  );
-  const runningStatus = JSON.parse(runningStatusRaw) as {
-    worker: { id: string; cwd: string; latestRun: { id: string; status: string; progress: { currentTool: string | null }; error: unknown } };
-    notifications: unknown[];
-  };
-  assert.equal(runningStatus.worker.id, started.worker.id);
-  assert.equal(runningStatus.worker.latestRun.status, "running");
-  assert.equal(runningStatus.worker.latestRun.progress.currentTool, "read");
-  for (const omitted of ["home", "sessionsRoot", "nativeSessionFile", "configId", "usage", "finalText", "runs"]) {
-    assert.equal(runningStatusRaw.includes(`"${omitted}"`), false, `status must omit ${omitted}`);
-  }
-  assert.ok(Buffer.byteLength(runningStatusRaw, "utf8") < Buffer.byteLength(runningCompactRaw, "utf8"));
+  const runningContext = text(
+    await client.callTool({ name: "worker_context", arguments: {} }),
+  ) as { activeWorkers: WorkerRecord[] };
+  const runningWorker = runningContext.activeWorkers.find((worker) => worker.id === started.worker.id);
+  assert.equal(runningWorker?.latestRun?.status, "running");
+  assert.equal(runningWorker?.latestRun?.progress.currentTool, "read");
 
   fs.writeFileSync(releaseFile, "go", "utf8");
   await waitStatus(service, started.worker.id, ["completed"]);
-  const doneStatusRaw = raw(
-    await client.callTool({
-      name: "worker_get",
-      arguments: { workerId: started.worker.id, view: "status" },
-    }),
-  );
-  const doneStatus = JSON.parse(doneStatusRaw) as {
-    worker: { latestRun: { status: string; finishedAt: string | null } };
-    notifications: Array<{ id: string; summary: string }>;
-  };
-  assert.equal(doneStatus.worker.latestRun.status, "completed");
-  assert.equal(doneStatusRaw.includes("补充细节"), false);
-  assert.equal(doneStatus.notifications[0]?.summary, summaryLine);
+  const doneList = text(
+    await client.callTool({ name: "worker_list", arguments: { status: "completed" } }),
+  ) as { workers: WorkerRecord[]; notifications: Array<{ id: string; summary: string }> };
+  const doneWorker = doneList.workers.find((worker) => worker.id === started.worker.id);
+  assert.equal(doneWorker?.latestRun?.status, "completed");
+  assert.match(doneWorker?.latestRun?.finalText ?? "", /补充细节/);
+  assert.equal(doneList.notifications[0]?.summary, summaryLine);
 
-  const doneCompact = text(
-    await client.callTool({
-      name: "worker_get",
-      arguments: { workerId: started.worker.id, view: "compact" },
-    }),
-  ) as { worker: WorkerRecord };
-  assert.match(doneCompact.worker.latestRun?.finalText ?? "", /补充细节/);
-
-  await client.callTool({ name: "worker_ack", arguments: { eventIds: [doneStatus.notifications[0]!.id] } });
+  await client.callTool({ name: "worker_ack", arguments: { eventIds: [doneList.notifications[0]!.id] } });
   const afterAck = text(
-    await client.callTool({ name: "worker_get", arguments: { workerId: started.worker.id, view: "status" } }),
+    await client.callTool({ name: "worker_list", arguments: { view: "compact" } }),
   ) as { notifications: unknown[] };
   assert.deepEqual(afterAck.notifications, []);
 
@@ -1064,14 +988,16 @@ test('worker_get view:"status" is worker_get-only, omits heavy fields, and prese
     }),
   ) as { worker: WorkerRecord };
   await waitStatus(service, failed.worker.id, ["failed"]);
-  const failStatus = text(
-    await client.callTool({ name: "worker_get", arguments: { workerId: failed.worker.id, view: "status" } }),
+  const failList = text(
+    await client.callTool({ name: "worker_list", arguments: { status: "failed" } }),
   ) as {
-    worker: { latestRun: { status: string; error: { code: string; message: string } | null } };
-    notifications: Array<{ summary: string }>;
+    workers: WorkerRecord[];
+    notifications: Array<{ workerId: string; summary: string }>;
   };
-  assert.equal(failStatus.worker.latestRun.error?.code, "NATIVE_FAILED");
-  assert.match(failStatus.notifications[0]?.summary ?? "", /^failing task failed: fixture pi failure/);
+  const failedWorker = failList.workers.find((worker) => worker.id === failed.worker.id);
+  assert.equal(failedWorker?.latestRun?.error?.code, "NATIVE_FAILED");
+  const failureNotification = failList.notifications.find((item) => item.workerId === failed.worker.id);
+  assert.match(failureNotification?.summary ?? "", /^failing task failed: fixture pi failure/);
 });
 
 test("MCP worker_plan_save supports mutually exclusive task incremental updates and fails safely on legacy schemas", async (t) => {
@@ -1244,4 +1170,63 @@ test("MCP worker_plan_save supports mutually exclusive task incremental updates 
   assert.equal(legacyRejected.isError, true);
   assert.equal(legacySaved, 0);
   assert.deepEqual(service.context("owner-1").plan, afterBoth);
+});
+
+test("worker_yield reports an actual refusal and only succeeds when the host can hand the turn back", async (t) => {
+  const { service } = createService(t, temporaryRoot("worker-yield-mcp-"));
+
+  const plain = await mcpServer(service, "owner-token");
+  t.after(plain.close);
+  const plainClient = new Client({ name: "worker-yield-plain", version: "1.0.0" });
+  t.after(() => plainClient.close());
+  await plainClient.connect(new StreamableHTTPClientTransport(plain.url, {
+    requestInit: { headers: { authorization: "Bearer owner-token" } },
+  }));
+  const unsupported = await plainClient.callTool({ name: "worker_yield", arguments: {} });
+  assert.equal(unsupported.isError, true);
+  assert.match(raw(unsupported), /宿主不支持回合交接/);
+
+  let yields = 0;
+  // A deferred host knows this owner but cannot hand the turn back yet: a distinct, temporary
+  // refusal that never claims the turn was handed off.
+  const deferred = await mcpServer(service, "owner-token", {
+    hostYield: "deferred",
+    onYield: () => { yields += 1; },
+  });
+  t.after(deferred.close);
+  const deferredClient = new Client({ name: "worker-yield-deferred", version: "1.0.0" });
+  t.after(() => deferredClient.close());
+  await deferredClient.connect(new StreamableHTTPClientTransport(deferred.url, {
+    requestInit: { headers: { authorization: "Bearer owner-token" } },
+  }));
+  const pending = await deferredClient.callTool({ name: "worker_yield", arguments: {} });
+  assert.equal(pending.isError, true);
+  assert.match(raw(pending), /暂不能交接/);
+  assert.doesNotMatch(raw(pending), /宿主不支持回合交接/);
+  assert.equal(yields, 0);
+
+  const capable = await mcpServer(service, "owner-token", {
+    hostYield: "ready",
+    onYield: () => { yields += 1; },
+  });
+  t.after(capable.close);
+  const client = new Client({ name: "worker-yield-capable", version: "1.0.0" });
+  t.after(() => client.close());
+  await client.connect(new StreamableHTTPClientTransport(capable.url, {
+    requestInit: { headers: { authorization: "Bearer owner-token" } },
+  }));
+
+  // Nothing is running and no notification is waiting: report the real refusal.
+  const idle = await client.callTool({ name: "worker_yield", arguments: {} });
+  assert.equal(idle.isError, true);
+  assert.match(raw(idle), /当前没有可自动唤醒的 Worker 运行或待领取通知/);
+  assert.equal(yields, 0);
+
+  // A completed run with a pending notification can wake the next turn.
+  const started = await service.start("owner-1", startInput({ requestId: "yield-mcp-1" }));
+  await waitStatus(service, started.worker.id, ["completed"]);
+  const handoff = await client.callTool({ name: "worker_yield", arguments: {} });
+  assert.equal(handoff.isError, undefined);
+  assert.deepEqual(text(handoff), { handoffRequested: true });
+  assert.equal(yields, 1);
 });

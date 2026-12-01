@@ -15,6 +15,12 @@ import type {
   WorkerSettingsInput,
 } from "./shared/index.js";
 import { WorkerFailure } from "./shared/index.js";
+import {
+  WORKER_YIELD_DEFERRED,
+  WORKER_YIELD_HEADER,
+  WORKER_YIELD_MARKER,
+  WORKER_YIELD_RESPONSE_HEADER,
+} from "../shared/contracts.js";
 
 const token = process.env.CLOUDCLI_PLUGIN_TOKEN;
 const directory = process.env.CLOUDCLI_PLUGIN_DATA_DIR;
@@ -225,7 +231,20 @@ app.post("/api/worker-mcp", async (req, res) => {
     res.status(401).json({ error: { code: "UNAUTHORIZED", message: "未授权" } });
     return;
   }
-  const server = createWorkerMcpServer(service, owner);
+  // The host marks only a request whose exact native turn it captured, or defers it when it
+  // knows this owner but cannot hand the turn back right now. Echoing the applied marker is
+  // reserved for an explicit successful `worker_yield`, so a normal answer never ends a turn.
+  // The header is parsed once per request; the tool only consumes the result.
+  const yieldHeader = req.headers[WORKER_YIELD_HEADER];
+  const hostYield = yieldHeader === WORKER_YIELD_MARKER
+    ? "ready" as const
+    : yieldHeader === WORKER_YIELD_DEFERRED ? "deferred" as const : "unsupported" as const;
+  const server = createWorkerMcpServer(service, owner, {
+    hostYield,
+    onYield: () => {
+      if (!res.headersSent) res.setHeader(WORKER_YIELD_RESPONSE_HEADER, WORKER_YIELD_MARKER);
+    },
+  });
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,

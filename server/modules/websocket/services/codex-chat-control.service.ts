@@ -24,6 +24,12 @@ type ControlDependencies = {
   filterAttachments(value: unknown): unknown[];
   /** Requests a dispatch pass when a control makes a queued turn sendable. */
   notifyQueueChanged?(sessionId: string): void;
+  /**
+   * Confirmed stop of the whole Codex app-server process. The resident host
+   * settles the Worker handoff waits whose native turn died with it; the
+   * queue hold alone never means a user stop.
+   */
+  onAppServerStopped?(): void;
 };
 
 type ControlResult = {
@@ -154,6 +160,9 @@ export async function executeCodexChatControl(input: ControlInput, dependencies:
       run.writer.updateWebSocket(connection);
       const options = { ...(input.options ?? {}), sessionId, cwd: session.project_path, projectPath: session.project_path };
       await runtime.control('codex', sessionId, action, options, run.writer);
+      // The provider returns from a stop only once the process is stopped, so
+      // this is the confirmed point where its killed resident turns settle.
+      if (action.action === 'stop-app-server') dependencies.onAppServerStopped?.();
       if (steering) {
         sessionDraftsDb.finishSteer(numericUserId, sessionId, requestId, 'accepted');
         if (steeringTodoIds.length) markTodosSubmitted({ userId: numericUserId, sessionId, todoIds: steeringTodoIds });

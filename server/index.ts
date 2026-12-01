@@ -144,6 +144,13 @@ createWebSocketServer(server, {
         // A busy `chat.send` fallback and a resumed Codex queue both ask the
         // scheduled-messages dispatcher to try the new head immediately.
         notifyQueueChanged: requestQueuedMessageDispatch,
+        // A confirmed Codex app-server stop is process-wide: the resident host
+        // settles the Worker handoff waits it left without a native turn.
+        onAppServerStopped: () => projectSchedulerModule.host.onAppServerStopped(),
+        // A foreground Stop of a resident session is bound to the execution it
+        // was aimed at before the abort round trip, then settled once confirmed.
+        captureResidentStop: (sessionId) => projectSchedulerModule.host.captureStopTarget(sessionId),
+        settleResidentStop: (target) => projectSchedulerModule.host.settleStopTarget(target),
     },
     shell: {
         resolveProviderSessionId: (sessionId, provider) => {

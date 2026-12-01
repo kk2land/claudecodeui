@@ -9,7 +9,11 @@ import {
   onPluginReady,
   sendPluginMessage,
 } from '@/modules/plugins/index.js';
-import { providerRuntimeService, providerSkillsService } from '@/modules/providers/index.js';
+import {
+  codexAppServerRuntime,
+  providerRuntimeService,
+  providerSkillsService,
+} from '@/modules/providers/index.js';
 import {
   projectsDb,
   sessionDraftsDb,
@@ -62,6 +66,7 @@ export function createWorkerModule(options: {
     skills: providerSkillsService,
     resolveMcpUrl: () => mcpUrl,
     runtime: providerRuntimeService,
+    codexWorker: codexAppServerRuntime,
     hasActiveRun: (sessionId) => chatRunRegistry.getRun(sessionId)?.status === 'running',
     sessions: sessionsDb,
     projects: projectsDb,
