@@ -434,6 +434,22 @@ CREATE TABLE IF NOT EXISTS session_pins (
 CREATE INDEX IF NOT EXISTS idx_session_pins_user_order ON session_pins(user_id, pin_id DESC);
 `;
 
+/**
+ * Native Codex turns that ended via a confirmed Worker handoff (`worker_yield`).
+ *
+ * Codex rollouts record an interrupted handoff turn identically to a user Stop
+ * (`turn_aborted` with `reason: "interrupted"`). Recording only confirmed
+ * handoffs here lets history rendering distinguish them authoritatively without
+ * modifying Codex's native rollout files or guessing from transcript strings.
+ */
+export const CODEX_WORKER_HANDOFF_TURNS_TABLE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS codex_worker_handoff_turns (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE ON UPDATE CASCADE,
+    turn_id TEXT NOT NULL,
+    PRIMARY KEY (session_id, turn_id)
+);
+`;
+
 export const INIT_SCHEMA_SQL = `
 -- Initialize authentication database
 PRAGMA foreign_keys = ON;

@@ -4,7 +4,7 @@ import React from 'react';
 import { render } from '@testing-library/react';
 import { describe, expect, it, test } from 'vitest';
 
-import '@/modules/i18n';
+import { i18n } from '@/modules/i18n';
 import { normalizedToChatMessages } from '@/modules/chat/hooks/useChatMessages';
 import MessageComponent from '@/modules/chat/transcript/MessageComponent';
 import { formatAnsweringModelLabel } from '@/modules/chat/utils/modelLabel';
@@ -102,5 +102,49 @@ describe('the model label in the message footer', () => {
     });
 
     assert.equal(container.querySelector('[title^="Answered by"]'), null);
+  });
+});
+
+describe('Worker handoff status row rendering', () => {
+  it('renders a neutral localized waiting row while leaving Turn interrupted untouched', async () => {
+    const previousLanguage = i18n.language;
+    try {
+      await i18n.changeLanguage('zh-CN');
+      const [handoffRow] = normalizedToChatMessages([
+        normalized({
+          id: 'codex:turn-1:worker_handoff',
+          provider: 'codex',
+          kind: 'task_notification',
+          status: 'worker_handoff',
+          summary: 'Waiting for Worker',
+        }),
+      ]);
+      const zhRender = renderMessage(handoffRow);
+      expect(zhRender.container.textContent).toContain('等待 Worker');
+      expect(zhRender.container.querySelector('.bg-gray-400')).not.toBeNull();
+      zhRender.unmount();
+
+      await i18n.changeLanguage('en');
+      const enRender = renderMessage(handoffRow);
+      expect(enRender.container.textContent).toContain('Waiting for Worker');
+      expect(enRender.container.querySelector('.bg-gray-400')).not.toBeNull();
+      enRender.unmount();
+
+      const [stopRow] = normalizedToChatMessages([
+        normalized({
+          id: 'stop-1',
+          provider: 'codex',
+          kind: 'task_notification',
+          status: 'info',
+          summary: 'Turn interrupted',
+        }),
+      ]);
+      const stopRender = renderMessage(stopRow);
+      expect(stopRender.container.textContent).toContain('Turn interrupted');
+      expect(stopRender.container.querySelector('.bg-amber-400')).not.toBeNull();
+      stopRender.unmount();
+    } finally {
+      await i18n.changeLanguage(previousLanguage);
+    }
   });
 });

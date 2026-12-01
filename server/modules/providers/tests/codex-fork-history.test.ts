@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { closeConnection, initializeDatabase, sessionRuntimeDb, sessionsDb } from '@/modules/database/index.js';
 import { CodexSessionsProvider } from '@/modules/providers/list/codex/codex-sessions.provider.js';
 
 type Row = Record<string, unknown>;
@@ -155,5 +155,87 @@ test('missing and invalid inherited history fail visibly instead of returning an
     const cyclic = await rollout(root, 'cycle', [], { history_base: { thread_id: 'cycle', end_byte_offset: 1 } });
     assert.ok(cyclic);
     await assert.rejects(provider.fetchHistory('cycle'), { code: 'CODEX_HISTORY_SOURCE_INVALID' });
+  });
+});
+
+test('archived source and fork sessions preserve confirmed Worker handoff history without masking real stops', async () => {
+  await withRollouts(async (root) => {
+    const pureExecYield = 'const t=await tools.mcp__cloudcli_workers__worker_yield({});if(t.isError)text(t);';
+    const sourceFile = await rollout(root, 'source-native', [
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-handoff' } },
+      { type: 'event_msg', payload: { type: 'item_completed', turn_id: 'turn-handoff',
+        item: { type: 'UserMessage', content: [{ type: 'input_text', text: 'delegate work' }] } } },
+      { type: 'response_item', payload: { type: 'function_call', name: 'mcp__cloudcli_workers__worker_start', call_id: 'start-1', arguments: '{}' } },
+      { type: 'response_item', payload: { type: 'function_call_output', call_id: 'start-1', output: '{"workerId":"w1"}' } },
+      { type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', call_id: 'yield-pure', input: pureExecYield } },
+      { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'yield-pure', output: 'aborted by user' } },
+      { type: 'event_msg', payload: { type: 'turn_aborted', reason: 'interrupted' } },
+
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-real-stop' } },
+      { type: 'event_msg', payload: { type: 'item_completed', turn_id: 'turn-real-stop',
+        item: { type: 'UserMessage', content: [{ type: 'input_text', text: 'stop manually' }] } } },
+      { type: 'response_item', payload: { type: 'function_call', name: 'mcp__cloudcli_workers__worker_yield', call_id: 'yield-unmarked', arguments: '{}' } },
+      { type: 'response_item', payload: { type: 'function_call_output', call_id: 'yield-unmarked', output: 'aborted by user' } },
+      { type: 'event_msg', payload: { type: 'turn_aborted', reason: 'interrupted' } },
+    ], {}, false);
+
+    sessionsDb.createAppSession('app-source', 'codex', root, 'Source');
+    sessionsDb.assignProviderSessionId('app-source', 'source-native');
+    sessionsDb.createSession('source-native', 'codex', root, 'Source', undefined, undefined, sourceFile);
+    sessionRuntimeDb.recordWorkerHandoffTurn('app-source', 'turn-handoff');
+
+    const forkFile = await rollout(root, 'fork-native', [], await reference('source-native', sourceFile), false);
+    sessionsDb.createForkedSession({
+      sessionId: 'app-fork',
+      provider: 'codex',
+      projectPath: root,
+      customName: 'Fork',
+      providerSessionId: 'fork-native',
+      jsonlPath: forkFile,
+      forkedFromSessionId: 'app-source',
+      model: null,
+      effort: null,
+    });
+
+    const provider = new CodexSessionsProvider();
+    const assertForkHandoffHistory = async () => {
+      const history = await provider.fetchHistory('app-fork');
+      const tools = history.messages.filter((message) => message.kind === 'tool_use');
+      const notes = history.messages.filter((message) => message.kind === 'task_notification');
+
+      assert.deepEqual(tools.map((tool) => tool.toolId), ['start-1', 'yield-unmarked']);
+      assert.deepEqual(
+        notes.map((note) => ({ status: note.status, summary: note.summary })),
+        [
+          { status: 'worker_handoff', summary: 'Waiting for Worker' },
+          { status: 'info', summary: 'Turn interrupted' },
+        ],
+      );
+      assert.equal(notes[0]?.id, 'codex:turn-handoff:worker_handoff');
+    };
+
+    // Active source + active fork.
+    await assertForkHandoffHistory();
+
+    // Archiving the source hides it from sidebar forkAncestors, but history keeps handoff rendering.
+    sessionsDb.updateSessionIsArchived('app-source', true);
+    assert.deepEqual(sessionsDb.getForkAncestors('app-fork'), []);
+    await assertForkHandoffHistory();
+
+    // Archiving the fork as well keeps the same history rendering.
+    sessionsDb.updateSessionIsArchived('app-fork', true);
+    await assertForkHandoffHistory();
+
+    // Codex's native archive moves the source transcript, and the app's
+    // synchronizer prunes the stale indexed row, cascading its markers. The
+    // fork must read the archived file and keep rendering the handoff.
+    const archived = path.join(root, '.codex', 'archived_sessions');
+    await mkdir(archived, { recursive: true });
+    await writeFile(path.join(archived, path.basename(sourceFile)), await readFile(sourceFile));
+    await rm(sourceFile);
+    assert.equal(sessionsDb.deleteSessionById('app-source'), true);
+    assert.equal(sessionsDb.getSessionById('app-source'), null);
+    assert.equal(sessionRuntimeDb.getWorkerHandoffTurnIds('app-fork').has('turn-handoff'), true);
+    await assertForkHandoffHistory();
   });
 });

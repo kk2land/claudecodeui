@@ -169,6 +169,7 @@
     },
     "technicalDetails": "技術細節",
     "workersActive": "本工作階段有活動 Worker",
+    "waitingForWorker": "等待 Worker",
     "implementInNewSession": "新工作階段執行",
     "implementInNewSessionTooltip": "在新工作階段實作完整計畫",
     "implementInNewSessionPending": "正在建立新工作階段…",

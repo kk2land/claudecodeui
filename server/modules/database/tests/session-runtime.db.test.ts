@@ -110,3 +110,100 @@ test('a stored session-runtime row for a legacy provider survives reconnecting w
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('confirmed Codex Worker handoff turn markers persist across reconnect and cascade on session delete', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const directory = await mkdtemp(join(tmpdir(), 'codex-handoff-turns-'));
+  const previous = process.env.DATABASE_PATH;
+  closeConnection();
+  process.env.DATABASE_PATH = join(directory, 'auth.db');
+  try {
+    await initializeDatabase();
+    sessionsDb.createAppSession('handoff-session', 'codex', directory);
+    sessionRuntimeDb.recordWorkerHandoffTurn('handoff-session', 'turn-1');
+    sessionRuntimeDb.recordWorkerHandoffTurn('handoff-session', 'turn-1');
+    sessionRuntimeDb.recordWorkerHandoffTurn('missing-session', 'turn-x');
+    closeConnection();
+    await initializeDatabase();
+    assert.deepEqual([...sessionRuntimeDb.getWorkerHandoffTurnIds('handoff-session')], ['turn-1']);
+    assert.equal(sessionRuntimeDb.getWorkerHandoffTurnIds('missing-session').size, 0);
+    assert.equal(sessionRuntimeDb.getWorkerHandoffTurnIds('').size, 0);
+    assert.equal(sessionsDb.deleteSessionById('handoff-session'), true);
+    assert.equal(sessionRuntimeDb.getWorkerHandoffTurnIds('handoff-session').size, 0);
+  } finally {
+    closeConnection();
+    if (previous === undefined) delete process.env.DATABASE_PATH; else process.env.DATABASE_PATH = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('worker handoff turn lookup follows same-project same-provider fork chains including archived sessions and cycles', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const directory = await mkdtemp(join(tmpdir(), 'codex-handoff-forks-'));
+  const otherDirectory = join(directory, 'other-project');
+  const previous = process.env.DATABASE_PATH;
+  closeConnection();
+  process.env.DATABASE_PATH = join(directory, 'auth.db');
+  try {
+    await initializeDatabase();
+    const seedFork = (id: string, parent: string, projectPath = directory, provider = 'codex') => {
+      sessionsDb.createForkedSession({
+        sessionId: id,
+        provider,
+        projectPath,
+        customName: id,
+        providerSessionId: `native-${id}`,
+        jsonlPath: join(directory, `${id}.jsonl`),
+        forkedFromSessionId: parent,
+        model: null,
+        effort: null,
+      });
+    };
+
+    sessionsDb.createAppSession('root', 'codex', directory);
+    seedFork('child', 'root');
+    seedFork('grandchild', 'child');
+    sessionRuntimeDb.recordWorkerHandoffTurn('root', 'turn-root');
+    sessionRuntimeDb.recordWorkerHandoffTurn('child', 'turn-child');
+    sessionRuntimeDb.recordWorkerHandoffTurn('grandchild', 'turn-grandchild');
+
+    assert.deepEqual(
+      [...sessionRuntimeDb.getWorkerHandoffTurnIds('grandchild')].sort(),
+      ['turn-child', 'turn-grandchild', 'turn-root'],
+    );
+
+    sessionsDb.updateSessionIsArchived('root', true);
+    sessionsDb.updateSessionIsArchived('child', true);
+    sessionsDb.updateSessionIsArchived('grandchild', true);
+    assert.deepEqual(
+      [...sessionRuntimeDb.getWorkerHandoffTurnIds('grandchild')].sort(),
+      ['turn-child', 'turn-grandchild', 'turn-root'],
+    );
+
+    // Branch constraints: do not cross project or provider boundaries.
+    seedFork('other-project-fork', 'root', otherDirectory, 'codex');
+    sessionsDb.createAppSession('claude-root', 'claude', directory);
+    sessionRuntimeDb.recordWorkerHandoffTurn('claude-root', 'turn-claude');
+    seedFork('other-provider-fork', 'claude-root', directory, 'codex');
+    assert.equal(sessionRuntimeDb.getWorkerHandoffTurnIds('other-project-fork').size, 0);
+    assert.equal(sessionRuntimeDb.getWorkerHandoffTurnIds('other-provider-fork').size, 0);
+
+    // Damaged cyclic fork metadata terminates cleanly.
+    seedFork('cycle-a', 'cycle-b');
+    seedFork('cycle-b', 'cycle-a');
+    sessionRuntimeDb.recordWorkerHandoffTurn('cycle-a', 'turn-cycle-a');
+    sessionRuntimeDb.recordWorkerHandoffTurn('cycle-b', 'turn-cycle-b');
+    assert.deepEqual(
+      [...sessionRuntimeDb.getWorkerHandoffTurnIds('cycle-a')].sort(),
+      ['turn-cycle-a', 'turn-cycle-b'],
+    );
+  } finally {
+    closeConnection();
+    if (previous === undefined) delete process.env.DATABASE_PATH; else process.env.DATABASE_PATH = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
+});

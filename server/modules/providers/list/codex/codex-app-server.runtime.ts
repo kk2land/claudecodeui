@@ -3,7 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { notifyRunFailed, notifyRunStopped } from '@/modules/notifications/index.js';
 import { sessionRuntimeDb, sessionDraftsDb } from '@/modules/database/index.js';
 import { codexAppServerTransport } from '@/modules/providers/list/codex/codex-app-server.transport.js';
-import { normalizeAppServerItem, VOICE_INPUT_CUE } from '@/modules/providers/list/codex/codex-app-server.events.js';
+import {
+  createCodexWorkerHandoffMessage,
+  isPureCodexWorkerYieldAppServerItem,
+  normalizeAppServerItem,
+  VOICE_INPUT_CUE,
+} from '@/modules/providers/list/codex/codex-app-server.events.js';
 import { CodexComposerPredictions } from '@/modules/providers/list/codex/codex-composer-predictions.provider.js';
 import { CodexPredictionConfigProvider } from '@/modules/providers/list/codex/codex-prediction-config.provider.js';
 import { CodexSessionsProvider } from '@/modules/providers/list/codex/codex-sessions.provider.js';
@@ -84,6 +89,13 @@ type NativeTurn = {
    * the rest of this turn (a new turn starts with a fresh set) instead of guessing.
    */
   pendingSteers: Set<string>;
+  /**
+   * Single in-flight pure `worker_yield` item ID held in `turn.items` while the
+   * handoff outcome is undecided. Confirmed handoffs drop it so the live stream
+   * never flashes an internal tool card or "aborted by user" error; refusals,
+   * user Stops, failures, and continued turn activity flush it intact.
+   */
+  pendingYieldItemId?: string | null;
 };
 
 type NativeSubmittedInput = {
@@ -283,7 +295,7 @@ export class CodexAppServerRuntime implements IProviderRuntime {
 
   constructor(
     private readonly client: CodexRpcClient = codexAppServerTransport,
-    private readonly settings: Pick<typeof sessionRuntimeDb, 'get' | 'update'> = sessionRuntimeDb,
+    private readonly settings: Pick<typeof sessionRuntimeDb, 'get' | 'update'> & Partial<Pick<typeof sessionRuntimeDb, 'recordWorkerHandoffTurn'>> = sessionRuntimeDb,
     private readonly stopTimeoutMs = 10_000,
     private readonly confirmSteer = (sessionId: string, requestId: string) => sessionDraftsDb.confirmSteer(sessionId, requestId),
     private readonly readStoredMessages = async (sessionId: string): Promise<NormalizedMessage[]> =>
@@ -958,15 +970,6 @@ export class CodexAppServerRuntime implements IProviderRuntime {
     this.cancelRequests(session, turn.id ?? undefined, session.threadId ?? undefined);
     session.state.turnId = null;
     session.state.phase = session.stopRequested ? 'stopping' : status === 'failed' ? 'failed' : 'idle';
-    if (error) {
-      session.state.error = error;
-      turn.writer.send(createNormalizedMessage({ provider: 'codex', sessionId: session.id, kind: 'error', content: error }));
-    } else if (status === 'completed' && !session.stopRequested) {
-      // A normal completion supersedes an earlier startup-acknowledgement
-      // warning; a failed or stopped turn keeps its own error instead.
-      session.state.error = undefined;
-    }
-    this.publish(session);
     // An explicit handoff is not a user Stop: its native terminal is still real, but the
     // outward completion clears busy without the stop notice, aborted flag or suggestion.
     // Only the expected interrupted terminal is a handoff: a native failure, a user Stop, or a
@@ -976,6 +979,31 @@ export class CodexAppServerRuntime implements IProviderRuntime {
       && !error
       && !session.stopRequested
       && session.state.goal?.status !== 'active';
+    if (handoff) {
+      turn.pendingYieldItemId = null;
+    } else if (turn.pendingYieldItemId) {
+      this.flushPendingYieldItem(session, turn, turn.id ?? 'starting');
+    }
+    if (error) {
+      session.state.error = error;
+      turn.writer.send(createNormalizedMessage({ provider: 'codex', sessionId: session.id, kind: 'error', content: error }));
+    } else if (status === 'completed' && !session.stopRequested) {
+      // A normal completion supersedes an earlier startup-acknowledgement
+      // warning; a failed or stopped turn keeps its own error instead.
+      session.state.error = undefined;
+    }
+    this.publish(session);
+    if (handoff && turn.id) {
+      // Persist synchronously before `complete` triggers a history refresh so live
+      // and reopened transcripts agree immediately; isolate DB errors so terminal
+      // completion and Worker wake-up never stall.
+      try {
+        this.settings.recordWorkerHandoffTurn?.(session.id, turn.id);
+      } catch (recordError) {
+        console.warn(`[CodexAppServer] Failed to record Worker handoff for ${session.id}/${turn.id}:`, recordError);
+      }
+      turn.writer.send(createCodexWorkerHandoffMessage(session.id, turn.id));
+    }
     const success = status === 'completed' && !['blocked', 'usageLimited', 'budgetLimited'].includes(session.state.goal?.status ?? '');
     turn.writer.send({ ...createCompleteMessage({ provider: 'codex', sessionId: session.id, exitCode: status === 'failed' ? 1 : 0, aborted: !handoff && status === 'interrupted', workerHandoff: handoff }),
       goalActive: session.state.goal?.status === 'active', stopping: session.stopRequested, turnId: turn.id,
@@ -1397,8 +1425,30 @@ export class CodexAppServerRuntime implements IProviderRuntime {
         turn.pendingSteers.delete(item.clientId);
       }
       turn.items.set(item.id, item);
-      for (const message of normalizeAppServerItem(item, session.id, turn.id ?? turnId ?? 'starting')) turn.writer.send(message);
+      const effectiveTurnId = turn.id ?? turnId ?? 'starting';
+      const itemId = String(item.id);
+      if (isPureCodexWorkerYieldAppServerItem(item)) {
+        if (turn.pendingYieldItemId && turn.pendingYieldItemId !== itemId) {
+          this.flushPendingYieldItem(session, turn, effectiveTurnId);
+        }
+        turn.pendingYieldItemId = itemId;
+        if (item.completed && (!turn.handoff || session.stopRequested)) {
+          this.flushPendingYieldItem(session, turn, effectiveTurnId);
+        }
+        return;
+      }
+      for (const message of normalizeAppServerItem(item, session.id, effectiveTurnId)) turn.writer.send(message);
     }
+  }
+
+  /** Flushes the held pure `worker_yield` snapshot from `turn.items` once handoff is ruled out. */
+  private flushPendingYieldItem(session: NativeSession, turn: NativeTurn, turnId: string): void {
+    const itemId = turn.pendingYieldItemId;
+    turn.pendingYieldItemId = null;
+    if (!itemId) return;
+    const held = turn.items.get(itemId);
+    if (!held) return;
+    for (const message of normalizeAppServerItem(held, session.id, turnId)) turn.writer.send(message);
   }
 
   /**
@@ -1488,6 +1538,9 @@ export class CodexAppServerRuntime implements IProviderRuntime {
           if (!this.interruptOutcomeUnknown(error)) {
             if (session.yieldTurnId === turnId) session.yieldTurnId = null;
             turn.handoff = false;
+            if (turn.pendingYieldItemId && turn.items.get(turn.pendingYieldItemId)?.completed) {
+              this.flushPendingYieldItem(session, turn, turn.id ?? turnId);
+            }
             throw error;
           }
           // Report the provider-independent outcome: the host must not interpret Codex

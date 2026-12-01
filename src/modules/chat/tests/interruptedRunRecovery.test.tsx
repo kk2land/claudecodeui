@@ -71,3 +71,49 @@ test('the store rejects rows with missing, non-string or empty IDs without affec
   });
   expect(result.current.getMessages('session-1').map((message) => message.id)).toEqual(['history', 'next-prompt']);
 });
+
+test('a confirmed Worker handoff waiting notice deduplicates cleanly across live complete and history refresh', async () => {
+  let listener: (event: ServerEvent) => void = () => {};
+  const idle = vi.fn();
+  const handoffNotice: NormalizedMessage = {
+    id: 'codex:turn-1:worker_handoff',
+    kind: 'task_notification',
+    status: 'worker_handoff',
+    summary: 'Waiting for Worker',
+    provider: 'codex',
+    sessionId: 'session-1',
+    timestamp: '2026-10-23T05:00:05.000Z',
+  };
+  sessionMessages.mockResolvedValue({
+    ok: true,
+    json: async () => ({ data: { messages: [row('history'), handoffNotice], total: 2, hasMore: false } }),
+  });
+
+  const { result } = renderHook(() => {
+    const store = useSessionStore();
+    useChatRealtimeHandlers({
+      isActive: true, subscribe: (fn) => { listener = fn; return () => {}; }, provider: 'codex',
+      selectedSession: { id: 'session-1' } as ProjectSession, currentSessionId: 'session-1',
+      setTokenBudget: () => {}, pendingPermissionRequests: [], setPendingPermissionRequests: () => {},
+      streamTimerRef: { current: null }, accumulatedStreamRef: { current: '' },
+      lastSeqRef: { current: new Map() }, executionIdsRef: { current: new Map() },
+      statusCheckSentAtRef: { current: new Map() }, onSessionProcessing: () => {}, onSessionIdle: idle,
+      onSessionBackground: () => idle(),
+      requestLatestMessages: async (sid) => { await store.refreshLatestFromServer(sid); },
+      sessionStore: store,
+    });
+    return store;
+  });
+
+  await act(async () => { await result.current.fetchFromServer('session-1'); });
+  await act(async () => {
+    listener(handoffNotice);
+    listener({ kind: 'complete', sessionId: 'session-1', aborted: false, success: false, workerHandoff: true });
+  });
+
+  const notifications = result.current.getMessages('session-1').filter((message) => message.kind === 'task_notification');
+  expect(notifications).toHaveLength(1);
+  expect(notifications[0]?.id).toBe('codex:turn-1:worker_handoff');
+  expect(notifications[0]?.status).toBe('worker_handoff');
+  expect(idle).toHaveBeenCalled();
+});

@@ -44,6 +44,8 @@ function harness(config: { keepaliveIntervalMs?: number } = {}) {
     onExit(listener) { exit = listener; return () => {}; },
   };
   const settings = new Map<string, SessionRuntimeSettings>();
+  const recordedHandoffs: Array<{ sessionId: string; turnId: string }> = [];
+  let recordHandoffError: Error | null = null;
   const settingsDb = {
     get: (id: string): SessionRuntimeSettings => settings.get(id) ?? { runtime: 'app-server' as const, mode: 'default' as const, queueHeld: false },
     update(id: string, patch: Partial<SessionRuntimeSettings>) {
@@ -53,6 +55,10 @@ function harness(config: { keepaliveIntervalMs?: number } = {}) {
     },
     holdCodexAppServerQueues() {
       for (const [id, value] of settings) if (value.runtime === 'app-server') this.update(id, { queueHeld: true });
+    },
+    recordWorkerHandoffTurn(sessionId: string, turnId: string) {
+      if (recordHandoffError) throw recordHandoffError;
+      recordedHandoffs.push({ sessionId, turnId });
     },
   };
   const runtime = new CodexAppServerRuntime(rpc, settingsDb, 100, () => {}, async () => [], 30_000, {
@@ -95,8 +101,9 @@ function harness(config: { keepaliveIntervalMs?: number } = {}) {
   };
   runtime.setWorkerBridge(bridge);
   return {
-    runtime, bridge, bridgeCalls, stoppedSessions, calls, events, writer, context, settingsDb, hasActiveWorkerChecks,
+    runtime, bridge, bridgeCalls, stoppedSessions, calls, events, writer, context, settingsDb, hasActiveWorkerChecks, recordedHandoffs,
     setPrepare(value: Record<string, unknown> | null) { prepareConfig = value; },
+    setRecordHandoffError(error: Error | null) { recordHandoffError = error; },
     setStopSession(impl: (sessionId: string) => Promise<boolean>) { stopImpl = impl; },
     setClose(impl: () => Promise<void>) { closeImpl = impl; },
     setActiveWorkers(value: boolean | ((sessionId: string) => boolean)) { activeWorkers = value; },
@@ -754,4 +761,168 @@ test('an active Goal owns the turn and refuses a Worker handoff until it clears'
     if (previous === undefined) delete process.env.CLOUDCLI_CODEX_GOAL_ENABLED;
     else process.env.CLOUDCLI_CODEX_GOAL_ENABLED = previous;
   }
+});
+
+test('confirmed live handoff hides pure worker_yield errors, keeps real tools, and isolates DB write failures', async () => {
+  for (const yieldItem of [
+    { type: 'mcpToolCall', id: 'yield-mcp', server: 'cloudcli_workers', tool: 'worker_yield', arguments: {} },
+    { type: 'dynamicToolCall', id: 'yield-v2', namespace: 'mcp__cloudcli_workers', tool: 'worker_yield', arguments: {} },
+    {
+      type: 'dynamicToolCall',
+      id: 'yield-exec',
+      tool: 'exec',
+      arguments: '// @exec: {"max_output_tokens": 300}\nconst t=await tools.mcp__cloudcli_workers__worker_yield({});if(t.isError)text(t);',
+    },
+  ]) {
+    const h = harness();
+    const run = h.runtime.run('dispatch workers', { ...options, userTurn: true }, h.writer, h.context);
+    await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
+
+    // Earlier real work must remain visible.
+    h.event({
+      method: 'item/completed',
+      params: {
+        threadId: 'native-thread',
+        turnId: 'turn-1',
+        item: { type: 'mcpToolCall', id: 'start-1', server: 'cloudcli_workers', tool: 'worker_start', arguments: { taskName: 't1' }, result: { workerId: 'w1' } },
+      },
+    });
+    // Pure yield starts while an earlier command finishes right after it; unrelated completions must not flush the pending yield card.
+    h.event({ method: 'item/started', params: { threadId: 'native-thread', turnId: 'turn-1', item: { ...yieldItem, status: 'inProgress' } } });
+    h.event({
+      method: 'item/completed',
+      params: {
+        threadId: 'native-thread',
+        turnId: 'turn-1',
+        item: { type: 'commandExecution', id: 'cmd-prev', command: 'echo ok', aggregatedOutput: 'ok\n', exitCode: 0, status: 'completed' },
+      },
+    });
+    assert.equal(h.events.some((event) => event.toolId === yieldItem.id), false);
+    assert.equal(h.events.some((event) => event.kind === 'tool_use' && event.toolId === 'cmd-prev'), true);
+
+    const handoff = h.runtime.prepareWorkerYield('session-1');
+    assert.ok(handoff);
+    const interrupted = handoff.interrupt();
+    await eventually(() => h.calls.some((call) => call.method === 'turn/interrupt'));
+    h.event({
+      method: 'item/completed',
+      params: { threadId: 'native-thread', turnId: 'turn-1', item: { ...yieldItem, status: 'failed', error: { message: 'aborted by user' } } },
+    });
+    // A trailing non-yield event after the held error must not flush the aborted yield card before turn/completed.
+    h.event({
+      method: 'item/commandExecution/outputDelta',
+      params: { threadId: 'native-thread', turnId: 'turn-1', itemId: 'cmd-prev', delta: 'done\n' },
+    });
+    assert.equal(h.events.some((event) => event.toolId === yieldItem.id), false);
+    assert.equal(h.events.some((event) => String(event.content ?? '').includes('aborted by user')), false);
+
+    h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'interrupted' } } });
+    assert.equal(await interrupted, true);
+    await run;
+
+    assert.deepEqual(h.recordedHandoffs, [{ sessionId: 'session-1', turnId: 'turn-1' }]);
+    assert.equal(h.events.some((event) => event.toolId === yieldItem.id), false);
+    assert.equal(h.events.some((event) => String(event.content ?? '').includes('aborted by user')), false);
+    assert.equal(h.events.some((event) => event.kind === 'tool_use' && event.toolName === 'mcp__cloudcli_workers__worker_start'), true);
+    const waiting = h.events.filter((event) => event.kind === 'task_notification');
+    assert.equal(waiting.length, 1);
+    assert.equal(waiting[0].id, 'codex:turn-1:worker_handoff');
+    assert.equal(waiting[0].status, 'worker_handoff');
+    assert.equal(waiting[0].summary, 'Waiting for Worker');
+    await h.runtime.close();
+  }
+
+  // Direct native turn/completed(interrupted) without yield item/completed must not leave an orphan in_progress card.
+  const directTerminal = harness();
+  const directRun = directTerminal.runtime.run('dispatch direct', { ...options, userTurn: true }, directTerminal.writer, directTerminal.context);
+  await eventually(() => directTerminal.calls.some((call) => call.method === 'turn/start'));
+  directTerminal.event({
+    method: 'item/started',
+    params: { threadId: 'native-thread', turnId: 'turn-1', item: { type: 'mcpToolCall', id: 'yield-direct', server: 'cloudcli_workers', tool: 'worker_yield', arguments: {}, status: 'inProgress' } },
+  });
+  directTerminal.event({
+    method: 'item/completed',
+    params: { threadId: 'native-thread', turnId: 'turn-1', item: { type: 'commandExecution', id: 'cmd-1', command: 'pwd', aggregatedOutput: '/repo\n', exitCode: 0, status: 'completed' } },
+  });
+  const directHandoff = directTerminal.runtime.prepareWorkerYield('session-1');
+  assert.ok(directHandoff);
+  const directInterrupted = directHandoff.interrupt();
+  await eventually(() => directTerminal.calls.some((call) => call.method === 'turn/interrupt'));
+  directTerminal.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'interrupted' } } });
+  assert.equal(await directInterrupted, true);
+  await directRun;
+  assert.equal(directTerminal.events.some((event) => event.toolId === 'yield-direct'), false);
+  assert.equal(directTerminal.events.some((event) => event.kind === 'tool_use' && event.toolId === 'cmd-1'), true);
+  assert.equal(directTerminal.events.filter((event) => event.kind === 'task_notification')[0]?.status, 'worker_handoff');
+  await directTerminal.runtime.close();
+
+  // A failure recording the marker must never prevent terminal completion from settling.
+  const failingDb = harness();
+  failingDb.setRecordHandoffError(new Error('sqlite busy'));
+  const run = failingDb.runtime.run('dispatch', { ...options, userTurn: true }, failingDb.writer, failingDb.context);
+  await eventually(() => failingDb.calls.some((call) => call.method === 'turn/start'));
+  const handoff = failingDb.runtime.prepareWorkerYield('session-1');
+  assert.ok(handoff);
+  const interrupted = handoff.interrupt();
+  await eventually(() => failingDb.calls.some((call) => call.method === 'turn/interrupt'));
+  failingDb.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'interrupted' } } });
+  assert.equal(await interrupted, true);
+  await run;
+  assert.equal(failingDb.events.filter((event) => event.kind === 'complete')[0]?.workerHandoff, true);
+  assert.equal(failingDb.events.filter((event) => event.kind === 'task_notification')[0]?.status, 'worker_handoff');
+  await failingDb.runtime.close();
+});
+
+test('refused live worker_yield, real Stop, and mixed exec scripts remain visible without handoff status', async () => {
+  const h = harness();
+  const run = h.runtime.run('check yield', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
+
+  // Refused yield completes without handoff and must flush its diagnostic immediately.
+  h.event({
+    method: 'item/started',
+    params: { threadId: 'native-thread', turnId: 'turn-1', item: { type: 'mcpToolCall', id: 'refused-1', server: 'cloudcli_workers', tool: 'worker_yield', arguments: {}, status: 'inProgress' } },
+  });
+  h.event({
+    method: 'item/completed',
+    params: { threadId: 'native-thread', turnId: 'turn-1', item: { type: 'mcpToolCall', id: 'refused-1', server: 'cloudcli_workers', tool: 'worker_yield', arguments: {}, status: 'failed', error: { message: 'YIELD_DEFERRED' } } },
+  });
+  assert.equal(h.events.some((event) => event.kind === 'tool_result' && event.toolId === 'refused-1' && String(event.content).includes('YIELD_DEFERRED')), true);
+
+  // Mixed exec script doing extra work via alias must never be treated as pure yield.
+  h.event({
+    method: 'item/completed',
+    params: {
+      threadId: 'native-thread',
+      turnId: 'turn-1',
+      item: {
+        type: 'dynamicToolCall',
+        id: 'mixed-exec-1',
+        tool: 'exec',
+        arguments: 'const run=tools.shell_command;await run({command:"ls"});await tools.mcp__cloudcli_workers__worker_yield({});',
+        status: 'completed',
+        result: 'ok',
+      },
+    },
+  });
+  assert.equal(h.events.some((event) => event.kind === 'tool_use' && event.toolId === 'mixed-exec-1'), true);
+
+  // Real user Stop flushes any in-flight yield and never records a handoff.
+  h.event({
+    method: 'item/started',
+    params: { threadId: 'native-thread', turnId: 'turn-1', item: { type: 'mcpToolCall', id: 'stopped-yield', server: 'cloudcli_workers', tool: 'worker_yield', arguments: {}, status: 'inProgress' } },
+  });
+  const stopping = h.runtime.abort('session-1');
+  h.event({
+    method: 'item/completed',
+    params: { threadId: 'native-thread', turnId: 'turn-1', item: { type: 'mcpToolCall', id: 'stopped-yield', server: 'cloudcli_workers', tool: 'worker_yield', arguments: {}, status: 'failed', error: { message: 'aborted by user' } } },
+  });
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'interrupted' } } });
+  await stopping;
+  await run;
+
+  assert.deepEqual(h.recordedHandoffs, []);
+  assert.equal(h.events.some((event) => event.kind === 'tool_result' && event.toolId === 'stopped-yield' && String(event.content).includes('aborted by user')), true);
+  assert.equal(h.events.some((event) => event.kind === 'task_notification'), false);
+  await h.runtime.close();
 });

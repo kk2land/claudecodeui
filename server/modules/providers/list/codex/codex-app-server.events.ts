@@ -1,6 +1,107 @@
 import type { AnyRecord, NormalizedMessage } from '@/shared/index.js';
 import { createNormalizedMessage, unifiedDiffToTexts, parseFilesInputTag } from '@/shared/index.js';
 
+const CODEX_WORKER_MCP_SERVER = 'cloudcli_workers';
+const CODEX_WORKER_YIELD_TOOL = 'worker_yield';
+const CODEX_WORKER_YIELD_QUALIFIED_TOOL = `mcp__${CODEX_WORKER_MCP_SERVER}__${CODEX_WORKER_YIELD_TOOL}`;
+const CODEX_WORKER_HANDOFF_SUMMARY = 'Waiting for Worker';
+const CODEX_WORKER_HANDOFF_STATUS = 'worker_handoff';
+
+const PURE_YIELD_CALL = '(?:await\\s+)?tools\\.mcp__cloudcli_workers__worker_yield\\s*\\(\\s*(?:\\{\\s*\\})?\\s*\\)';
+const PURE_YIELD_OUTPUT = '(?:text|json|print|console\\.(?:log|error|warn))';
+const EXEC_HEADER_PATTERN = /^\/\/\s*@exec:\s*\{[^\r\n]*\}\s*\r?\n/;
+const PURE_YIELD_BARE_PATTERN = new RegExp(
+  `^(?:return\\s+)?(?:${PURE_YIELD_OUTPUT}\\s*\\(\\s*${PURE_YIELD_CALL}\\s*\\)|${PURE_YIELD_CALL})\\s*;?$`,
+);
+const PURE_YIELD_BOUND_PATTERN = new RegExp(
+  `^(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${PURE_YIELD_CALL}\\s*;?\\s*(?:`
+  + `return\\s+\\1`
+  + `|${PURE_YIELD_OUTPUT}\\s*\\(\\s*\\1(?:\\?\\.\\w+|\\.\\w+)*\\s*\\)`
+  + `|if\\s*\\(\\s*\\1(?:\\?\\.|\\.)isError\\s*\\)\\s*(?:\\{\\s*)?(?:${PURE_YIELD_OUTPUT}\\s*\\(\\s*\\1(?:\\?\\.\\w+|\\.\\w+)*\\s*\\)|return\\s+\\1)\\s*;?(?:\\s*\\})?`
+  + `)?\\s*;?$`,
+);
+
+/**
+ * Builds the canonical quiet status row for a confirmed Codex Worker handoff.
+ *
+ * Used by both `CodexAppServerRuntime` (live) and `CodexSessionsProvider`
+ * (history) so both emit the exact same message identity and status, letting
+ * the client store deduplicate the live-to-history handoff without flicker.
+ */
+export function createCodexWorkerHandoffMessage(
+  sessionId: string | null,
+  turnId: string,
+  timestamp?: string,
+): NormalizedMessage {
+  return createNormalizedMessage({
+    id: `codex:${turnId}:worker_handoff`,
+    sessionId,
+    ...(timestamp ? { timestamp } : {}),
+    provider: 'codex',
+    kind: 'task_notification',
+    status: CODEX_WORKER_HANDOFF_STATUS,
+    summary: CODEX_WORKER_HANDOFF_SUMMARY,
+    turnId,
+  });
+}
+
+/**
+ * Whether a direct Codex tool call targets the internal `worker_yield` MCP tool.
+ *
+ * Used by `CodexAppServerRuntime` and `CodexSessionsProvider` to recognize
+ * direct handoff tool calls without suppressing unrelated tools.
+ */
+export function isCodexWorkerYieldToolName(name: unknown, serverOrNamespace?: unknown): boolean {
+  if (typeof name !== 'string' || !name) return false;
+  if (name === CODEX_WORKER_YIELD_QUALIFIED_TOOL) return true;
+  if (name !== CODEX_WORKER_YIELD_TOOL) return false;
+  return serverOrNamespace === CODEX_WORKER_MCP_SERVER
+    || serverOrNamespace === `mcp:${CODEX_WORKER_MCP_SERVER}`
+    || serverOrNamespace === `mcp__${CODEX_WORKER_MCP_SERVER}`;
+}
+
+function readExecScriptSource(input: unknown): string | null {
+  if (typeof input === 'string') return input;
+  if (!input || typeof input !== 'object') return null;
+  const record = input as AnyRecord;
+  for (const field of ['input', 'code', 'script']) {
+    if (typeof record[field] === 'string') return record[field];
+  }
+  return null;
+}
+
+/**
+ * Whether a Codex `exec` script is strictly a thin wrapper around
+ * `tools.mcp__cloudcli_workers__worker_yield` (with optional result/error
+ * forwarding) and performs no other work.
+ *
+ * Used by `CodexAppServerRuntime` and `CodexSessionsProvider` so pure yield
+ * wrappers (such as `const t=await tools.mcp__cloudcli_workers__worker_yield({});if(t.isError)text(t);`)
+ * are suppressed only on confirmed handoffs while mixed or aliased scripts stay visible.
+ */
+export function isPureCodexWorkerYieldExecScript(input: unknown): boolean {
+  const source = readExecScriptSource(input)?.trim().replace(EXEC_HEADER_PATTERN, '').trimStart();
+  if (!source || !source.includes(CODEX_WORKER_YIELD_QUALIFIED_TOOL)) return false;
+  return PURE_YIELD_BARE_PATTERN.test(source) || PURE_YIELD_BOUND_PATTERN.test(source);
+}
+
+/**
+ * Whether a live Codex app-server item is an internal pure `worker_yield` call.
+ *
+ * Used by `CodexAppServerRuntime` to hold that item back while the handoff
+ * outcome is undecided, preventing an aborted-tool flash on confirmed handoffs.
+ */
+export function isPureCodexWorkerYieldAppServerItem(item: AnyRecord): boolean {
+  if (item.type === 'mcpToolCall') {
+    return isCodexWorkerYieldToolName(item.tool, item.server ?? item.namespace);
+  }
+  if (item.type === 'dynamicToolCall') {
+    if (isCodexWorkerYieldToolName(item.tool, item.server ?? item.namespace)) return true;
+    if (item.tool === 'exec') return isPureCodexWorkerYieldExecScript(item.arguments);
+  }
+  return false;
+}
+
 /**
  * Server-owned companion text appended to a spoken turn as another Text part.
  *

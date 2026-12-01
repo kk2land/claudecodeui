@@ -45,4 +45,38 @@ export const sessionRuntimeDb = {
       ON CONFLICT(session_id) DO UPDATE SET queue_held = 1`)
       .run(this.getDefaultCodexRuntime());
   },
+  /** Providers records a confirmed native Codex Worker handoff turn so history matches live status. */
+  recordWorkerHandoffTurn(sessionId: string, turnId: string): void {
+    if (!sessionId || !turnId) return;
+    getConnection().prepare(`INSERT OR IGNORE INTO codex_worker_handoff_turns(session_id, turn_id)
+      SELECT session_id, ? FROM sessions WHERE session_id = ?`)
+      .run(turnId, sessionId);
+  },
+  /**
+   * Providers reads confirmed Worker handoff turns for an app session and any
+   * same-project, same-provider fork ancestors, including archived sessions.
+   */
+  getWorkerHandoffTurnIds(sessionId: string): Set<string> {
+    if (!sessionId) return new Set();
+    // Follow the actual fork chain rather than sidebar visibility: archived
+    // ancestors still back paginated fork rollouts, and UNION stops on cycles.
+    const rows = getConnection().prepare(
+      `WITH RECURSIVE fork_chain(session_id, project_path, provider, forked_from_session_id) AS (
+         SELECT session_id, project_path, provider, forked_from_session_id
+         FROM sessions
+         WHERE session_id = ?
+         UNION
+         SELECT parent.session_id, parent.project_path, parent.provider, parent.forked_from_session_id
+         FROM sessions AS parent
+         JOIN fork_chain AS child
+           ON parent.session_id = child.forked_from_session_id
+          AND parent.project_path = child.project_path
+          AND parent.provider = child.provider
+       )
+       SELECT DISTINCT turns.turn_id
+       FROM codex_worker_handoff_turns AS turns
+       JOIN fork_chain ON fork_chain.session_id = turns.session_id`,
+    ).all(sessionId) as Array<{ turn_id: string }>;
+    return new Set(rows.map((row) => row.turn_id));
+  },
 };

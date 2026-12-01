@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { closeConnection, initializeDatabase, sessionRuntimeDb, sessionsDb } from '@/modules/database/index.js';
 import { CodexSessionSynchronizer } from '@/modules/providers/list/codex/codex-session-synchronizer.provider.js';
 import { CodexSessionsProvider, parseCodexExecScript, readCodexMemoryCitations } from '@/modules/providers/list/codex/codex-sessions.provider.js';
 import { normalizeAppServerItem, VOICE_INPUT_CUE } from '@/modules/providers/list/codex/codex-app-server.events.js';
@@ -837,6 +837,95 @@ test('Codex legacy user_message rows keep their send identity, turn and long mul
       assert.equal(users[2]?.content, 'ID-less legacy prompt');
       assert.equal(users[2]?.clientMessageId, undefined);
       assert.ok(users[2]?.id);
+    });
+  } finally {
+    restoreHomeDir();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Codex history renders confirmed Worker handoffs neutrally while preserving prior refusals, mixed exec, and Stops', { concurrency: false }, async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'codex-worker-handoff-history-'));
+  const workspacePath = path.join(tempRoot, 'workspace');
+  await mkdir(workspacePath, { recursive: true });
+  const restoreHomeDir = patchHomeDir(tempRoot);
+
+  try {
+    const providerSessionId = 'codex-handoff-history-1';
+    const transcriptPath = await writeCodexTranscript(tempRoot, providerSessionId, workspacePath);
+    const pureExecYield = 'const t=await tools.mcp__cloudcli_workers__worker_yield({});if(t.isError)text(t);';
+    const headerPureExecYield = `// @exec: {"max_output_tokens": 300}\n${pureExecYield}`;
+    const entries = [
+      // Turn 1 (confirmed handoff): normal tool + refused yield immediately followed by accepted @exec-header yield.
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-handoff-exec' } },
+      { type: 'event_msg', payload: { type: 'user_message', message: 'start work' } },
+      { type: 'response_item', payload: { type: 'function_call', name: 'mcp__cloudcli_workers__worker_start', call_id: 'start-1', arguments: '{}' } },
+      { type: 'response_item', payload: { type: 'function_call_output', call_id: 'start-1', output: '{"workerId":"w1"}' } },
+      { type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', call_id: 'yield-refused', input: pureExecYield } },
+      { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'yield-refused', output: 'YIELD_DEFERRED' } },
+      { type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', call_id: 'yield-accepted', input: headerPureExecYield } },
+      { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'yield-accepted', output: 'aborted by user' } },
+      { type: 'event_msg', payload: { type: 'turn_aborted', reason: 'interrupted' } },
+
+      // Turn 2 (confirmed handoff): Codex 0.169.1 native direct MCP worker_yield suppressed cleanly.
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-handoff-mcp' } },
+      { type: 'event_msg', payload: { type: 'user_message', message: 'continue' } },
+      { type: 'response_item', payload: { type: 'function_call', name: 'worker_yield', namespace: 'mcp__cloudcli_workers', call_id: 'yield-mcp', arguments: '{}' } },
+      { type: 'response_item', payload: { type: 'function_call_output', call_id: 'yield-mcp', output: 'aborted by user' } },
+      { type: 'event_msg', payload: { type: 'turn_aborted', reason: 'interrupted' } },
+
+      // Turn 3 (confirmed handoff): mixed exec doing real work via alias stays visible even with an @exec header.
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-handoff-mixed' } },
+      { type: 'event_msg', payload: { type: 'user_message', message: 'run mixed' } },
+      { type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', call_id: 'exec-mixed', input: '// @exec: {"max_output_tokens": 300}\nconst run=tools.worker_start;await run({});await tools.mcp__cloudcli_workers__worker_yield({});' } },
+      { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'exec-mixed', output: 'started worker' } },
+      { type: 'event_msg', payload: { type: 'turn_aborted', reason: 'interrupted' } },
+
+      // Turn 4 (unmarked — e.g. real Stop or legacy history with yield): stays Turn interrupted and keeps tool card.
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-real-stop' } },
+      { type: 'event_msg', payload: { type: 'user_message', message: 'stop me' } },
+      { type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', call_id: 'yield-unconfirmed', input: pureExecYield } },
+      { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'yield-unconfirmed', output: 'aborted by user' } },
+      { type: 'event_msg', payload: { type: 'turn_aborted', reason: 'interrupted' } },
+    ];
+    await appendFile(
+      transcriptPath,
+      `${entries.map((entry, index) => JSON.stringify({
+        timestamp: new Date(Date.UTC(2026, 10, 1, 12, 0, index)).toISOString(),
+        ...entry,
+      })).join('\n')}\n`,
+    );
+
+    await withIsolatedDatabase(async () => {
+      sessionsDb.createAppSession('app-handoff-1', 'codex', workspacePath);
+      sessionsDb.assignProviderSessionId('app-handoff-1', providerSessionId);
+      await new CodexSessionSynchronizer().synchronize();
+      sessionRuntimeDb.recordWorkerHandoffTurn('app-handoff-1', 'turn-handoff-exec');
+      sessionRuntimeDb.recordWorkerHandoffTurn('app-handoff-1', 'turn-handoff-mcp');
+      sessionRuntimeDb.recordWorkerHandoffTurn('app-handoff-1', 'turn-handoff-mixed');
+
+      const history = await new CodexSessionsProvider().fetchHistory('app-handoff-1');
+      const tools = history.messages.filter((message) => message.kind === 'tool_use');
+      const notes = history.messages.filter((message) => message.kind === 'task_notification');
+
+      // Confirmed pure yield calls are hidden; prior normal tools, prior refused yield, mixed exec, and real Stop stay.
+      assert.deepEqual(
+        tools.map((tool) => tool.toolId),
+        ['start-1', 'yield-refused', 'exec-mixed', 'yield-unconfirmed'],
+      );
+      assert.equal(tools.find((tool) => tool.toolId === 'yield-refused')?.toolResult?.content, 'YIELD_DEFERRED');
+      assert.equal(tools.find((tool) => tool.toolId === 'exec-mixed')?.toolResult?.content, 'started worker');
+      assert.equal(tools.find((tool) => tool.toolId === 'yield-unconfirmed')?.toolResult?.content, 'aborted by user');
+
+      assert.deepEqual(
+        notes.map((note) => ({ id: note.id, status: note.status, summary: note.summary })),
+        [
+          { id: 'codex:turn-handoff-exec:worker_handoff', status: 'worker_handoff', summary: 'Waiting for Worker' },
+          { id: 'codex:turn-handoff-mcp:worker_handoff', status: 'worker_handoff', summary: 'Waiting for Worker' },
+          { id: 'codex:turn-handoff-mixed:worker_handoff', status: 'worker_handoff', summary: 'Waiting for Worker' },
+          { id: notes[3]?.id, status: 'info', summary: 'Turn interrupted' },
+        ],
+      );
     });
   } finally {
     restoreHomeDir();

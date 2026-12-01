@@ -5,7 +5,12 @@ import readline from 'node:readline';
 
 import { sessionRuntimeDb, sessionsDb } from '@/modules/database/index.js';
 import { codexAppServer } from '@/modules/providers/list/codex/codex-app-server.client.js';
-import { normalizeVoiceInput } from '@/modules/providers/list/codex/codex-app-server.events.js';
+import {
+  createCodexWorkerHandoffMessage,
+  isCodexWorkerYieldToolName,
+  isPureCodexWorkerYieldExecScript,
+  normalizeVoiceInput,
+} from '@/modules/providers/list/codex/codex-app-server.events.js';
 import { codexAppServerTransport } from '@/modules/providers/list/codex/codex-app-server.transport.js';
 import { parseFilesInputTag, toImageAttachments } from '@/shared/image-attachments.js';
 import type {
@@ -1244,14 +1249,21 @@ const CODEX_COLLABORATION_CONTROL_TOOLS = new Set([
  * `normalizeHistoryEntry` turns into `NormalizedMessage`s.
  */
 async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryResult> {
-  const sessionFilePath = sessionsDb.getSessionById(sessionId)?.jsonl_path;
+  const session = sessionsDb.getSessionById(sessionId);
+  const sessionFilePath = session?.jsonl_path;
 
   if (!sessionFilePath) {
     console.warn(`Codex session file not found for session ${sessionId}`);
     return { messages: [], total: 0, hasMore: false };
   }
 
-  const messages: AnyRecord[] = [];
+  const workerHandoffTurnIds = sessionRuntimeDb.getWorkerHandoffTurnIds(sessionId);
+
+  let messages: AnyRecord[] = [];
+  /** For each confirmed handoff turn, the call id of its latest tool call iff it was a pure `worker_yield`. */
+  const lastPureYieldCallByTurn = new Map<string, string>();
+  /** Confirmed handoff tool call ids suppressed when their turn's `turn_aborted` is seen. */
+  const suppressedYieldCallIds = new Set<string>();
   let tokenUsage: AnyRecord | null = null;
 
   /** Call ids whose orchestration wrapper must never reach the transcript. */
@@ -1382,11 +1394,27 @@ async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryR
       }
 
       if (payload.type === 'turn_aborted') {
-        messages.push({
-          type: 'status_note',
-          timestamp,
-          content: payload.reason === 'interrupted' ? 'Turn interrupted' : `Turn aborted (${String(payload.reason ?? 'unknown')})`,
-        });
+        const turnId = readNonEmptyString(payload.turn_id) ?? turns.getCurrentTurnId();
+        if (payload.reason === 'interrupted' && turnId && workerHandoffTurnIds.has(turnId)) {
+          const handoffCallId = lastPureYieldCallByTurn.get(turnId);
+          if (handoffCallId) {
+            suppressedYieldCallIds.add(handoffCallId);
+            lastPureYieldCallByTurn.delete(turnId);
+          }
+          messages.push({
+            type: 'status_note',
+            uuid: `codex:${turnId}:worker_handoff`,
+            timestamp,
+            content: 'Waiting for Worker',
+            handoffTurnId: turnId,
+          });
+        } else {
+          messages.push({
+            type: 'status_note',
+            timestamp,
+            content: payload.reason === 'interrupted' ? 'Turn interrupted' : `Turn aborted (${String(payload.reason ?? 'unknown')})`,
+          });
+        }
         continue;
       }
 
@@ -1567,6 +1595,20 @@ async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryR
       const callId = readNonEmptyString(payload.call_id) ?? generateMessageId('codex-call');
       const name = readNonEmptyString(payload.name) ?? 'tool';
       const rawInput = payload.type === 'custom_tool_call' ? payload.input : payload.arguments;
+
+      // Track only whether the latest tool call in a confirmed handoff turn is
+      // a pure `worker_yield`. Any other tool call (including mixed `exec`)
+      // clears the candidate, and a second pure yield replaces an earlier
+      // refused one so prior diagnostics stay intact.
+      if (turnId && workerHandoffTurnIds.has(turnId)) {
+        const isPureYield = isCodexWorkerYieldToolName(name, payload.namespace)
+          || (name === 'exec' && isPureCodexWorkerYieldExecScript(rawInput));
+        if (isPureYield) {
+          lastPureYieldCallByTurn.set(turnId, callId);
+        } else {
+          lastPureYieldCallByTurn.delete(turnId);
+        }
+      }
 
       if (name === 'spawn_agent') {
         let taskName = 'agent';
@@ -1854,6 +1896,14 @@ async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryR
     }
   }
 
+  if (suppressedYieldCallIds.size > 0) {
+    messages = messages.filter((row) => !(
+      (row.type === 'tool_use' || row.type === 'tool_result')
+      && typeof row.toolCallId === 'string'
+      && suppressedYieldCallIds.has(row.toolCallId)
+    ));
+  }
+
   // Every file row needs a result or the UI shows it as still running. The
   // patch outcome is known only after `patch_apply_end` (which may never
   // arrive), so results are emitted once the whole file has been read.
@@ -2045,6 +2095,9 @@ export class CodexSessionsProvider implements IProviderSessions {
     const baseId = raw.uuid || generateMessageId('codex');
 
     if (raw.type === 'status_note' && typeof raw.content === 'string') {
+      if (typeof raw.handoffTurnId === 'string') {
+        return [createCodexWorkerHandoffMessage(sessionId, raw.handoffTurnId, ts)];
+      }
       return [createNormalizedMessage({
         id: baseId,
         sessionId,

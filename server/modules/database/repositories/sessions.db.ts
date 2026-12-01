@@ -4,6 +4,7 @@ import { getConnection } from '@/modules/database/connection.js';
 import { projectsDb } from '@/modules/database/repositories/projects.db.js';
 import { residentBindingsDb } from '@/modules/database/repositories/resident-bindings.db.js';
 import { scheduledTaskSessionsDb } from '@/modules/database/repositories/scheduled-task-sessions.db.js';
+import { sessionRuntimeDb } from '@/modules/database/repositories/session-runtime.db.js';
 import { normalizeProjectPath } from '@/shared/index.js';
 import type { ClearedContextSegment, SessionForkAncestor } from '@/shared/index.js';
 
@@ -312,6 +313,10 @@ export const sessionsDb = {
    * `jsonl_path` immediately, because a fork's transcript file exists before
    * the row does — and the filesystem watcher would otherwise index it as an
    * unrelated session under its own id.
+   *
+   * Confirmed Worker handoff turns of the fork chain are copied onto the new
+   * row, so its history keeps rendering after Codex's native archive and the
+   * synchronizer prune the source row and cascade its markers away.
    */
   createForkedSession(input: {
     sessionId: string;
@@ -351,6 +356,12 @@ export const sessionsDb = {
         input.effort,
         input.forkedFromSessionId,
       );
+      // The fork now owns the markers it inherited: pruning the source row must
+      // not change how this fork renders its frozen prefix. Reading the chain
+      // from the fork keeps the same project/provider boundary as later lookups.
+      for (const turnId of sessionRuntimeDb.getWorkerHandoffTurnIds(input.sessionId)) {
+        sessionRuntimeDb.recordWorkerHandoffTurn(input.sessionId, turnId);
+      }
     }))();
 
     return input.sessionId;
