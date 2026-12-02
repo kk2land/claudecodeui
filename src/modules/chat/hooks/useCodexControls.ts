@@ -19,13 +19,15 @@ type Args = {
   project: Project | null;
   /** False while another workspace tab covers the chat; only gates Worker activity polling. */
   chatActive?: boolean;
+  /** Bumped on every New Session click; a new chat's allocation stays scoped to the click that started it. */
+  newSessionTrigger?: number;
   options: Record<string, unknown>;
   sendMessage(message: unknown): void;
   onSessionEstablished(sessionId: string, context: SessionEstablishedContext): void;
 };
 
 /** ChatInterface owns this controller; all native controls wait for a scoped server acknowledgement. */
-export function useCodexControls({ enabled, sessionId, project, chatActive = true, options, sendMessage, onSessionEstablished }: Args): CodexControls {
+export function useCodexControls({ enabled, sessionId, project, chatActive = true, newSessionTrigger, options, sendMessage, onSessionEstablished }: Args): CodexControls {
   const { subscribe } = useWebSocket();
   const nativeControls = useProviderCapabilities().codex?.nativeControls;
   const goalsEnabled = nativeControls?.goal === true;
@@ -44,9 +46,9 @@ export function useCodexControls({ enabled, sessionId, project, chatActive = tru
   const delivery = useSyncExternalStore(subscribeToChatDrafts, useCallback(() => sessionId ? readQueuedDelivery(sessionId) : null, [sessionId]), () => null);
   // Opening /goal exposes the editor even when the native thread has no goal yet.
   const [visibleGoals, setVisibleGoals] = useState<Set<string>>(new Set());
-  // Returning to the same project after navigation still owns a fresh allocation scope.
-  const allocationScope = useMemo(() => ({ enabled, sessionId, projectId: project?.projectId }),
-    [enabled, sessionId, project?.projectId]);
+  // Returning to the same project or starting a New Session still owns a fresh allocation scope.
+  const allocationScope = useMemo(() => ({ enabled, sessionId, projectId: project?.projectId, newSessionTrigger }),
+    [enabled, sessionId, project?.projectId, newSessionTrigger]);
   // Only the allocation owned by the current Codex selection can block its controls.
   const [creatingSession, setCreatingSession] = useState<{ scope: typeof allocationScope } | null>(null);
   const creation = useRef<{ scope: typeof allocationScope; promise: Promise<string> | null } | null>(null);
@@ -147,10 +149,25 @@ export function useCodexControls({ enabled, sessionId, project, chatActive = tru
     const entry: NonNullable<typeof creation.current> = { scope: allocationScope, promise: null };
     creation.current = entry;
     setCreatingSession(entry);
+    // Snapshot the composer's selection and New Session trigger when allocation
+    // begins so POST and onSessionEstablished describe the same chat even if
+    // options change while the request is in flight.
+    const { model, effort, permissionMode } = optionsRef.current;
+    const selection = {
+      ...(model !== undefined ? { model } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+      ...(permissionMode !== undefined ? { permissionMode } : {}),
+    };
+    const creationNewSessionTrigger = allocationScope.newSessionTrigger;
     entry.promise = (async () => {
       let succeeded = false;
       try {
-        const response = await api.providers.createSession({ provider: 'codex', projectPath: project.fullPath || project.path || '', initialMessage: '' });
+        const response = await api.providers.createSession({
+          provider: 'codex',
+          projectPath: project.fullPath || project.path || '',
+          initialMessage: '',
+          ...selection,
+        });
         if (!response.ok) throw new Error('Could not create a Codex session.');
         const body = await response.json();
         const id = body.data?.sessionId;
@@ -161,7 +178,13 @@ export function useCodexControls({ enabled, sessionId, project, chatActive = tru
         // what the user typed. The project scope's queue is left untouched.
         const draftScope = `project:${project.projectId}`;
         migrateDraftScope(draftScope, id);
-        onSessionEstablished(id, { provider: 'codex', project, summary: body.data?.sessionName || 'Codex' });
+        onSessionEstablished(id, {
+          provider: 'codex',
+          project,
+          summary: body.data?.sessionName || 'Codex',
+          selection,
+          newSessionTrigger: creationNewSessionTrigger,
+        });
         succeeded = true;
         return id as string;
       } finally {

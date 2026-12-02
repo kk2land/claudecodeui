@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { closeConnection, initializeDatabase, projectTodosDb, projectsDb, sessionDraftsDb, sessionRuntimeDb, sessionsDb, userDb } from '@/modules/database/index.js';
+import { providerModelsService } from '@/modules/providers/index.js';
 import { dispatchQueuedMessages } from '@/modules/scheduled-messages/index.js';
 import { handleChatConnection, runDetachedChatTurn } from '@/modules/websocket/services/chat-websocket.service.js';
 import { chatRunRegistry } from '@/modules/websocket/services/chat-run-registry.service.js';
@@ -205,6 +206,124 @@ for (const savedEffort of [null, 'low']) {
     });
   });
 }
+
+test('a first Codex app-server turn ignores the saved effort of an older model', async () => {
+  await harness(async (h) => {
+    h.state.phase = 'idle'; h.state.turnId = null;
+    // A blank plan/model picker allocated the session with an extracted model and
+    // effort; native model-provider persistence then confirmed another model before
+    // the first turn, clearing the older model's saved effort.
+    sessionRuntimeDb.update(h.sessionId, {
+      runtime: 'app-server',
+      modelSelection: { modelProvider: 'beta', model: 'old-model' },
+    });
+    sessionsDb.setSessionEffort(h.sessionId, 'low');
+    sessionRuntimeDb.update(h.sessionId, {
+      modelSelection: { modelProvider: 'beta', model: 'confirmed-model' },
+    });
+    assert.equal(sessionsDb.getSessionById(h.sessionId)?.effort, null);
+    let receivedModel: unknown;
+    let receivedEffort: unknown;
+    h.runtime.run = async (_provider, _content, options) => {
+      receivedModel = options.model;
+      receivedEffort = options.effort;
+      options.onTurnStarting?.();
+    };
+
+    const result = await runDetachedChatTurn({
+      sessionId: h.sessionId, userId: h.userId, content: 'first native turn',
+      options: { model: 'confirmed-model', effort: 'high' },
+    }, { runtime: h.runtime });
+
+    assert.equal(result.started, true);
+    assert.equal(receivedModel, 'confirmed-model');
+    assert.equal(receivedEffort, 'high');
+    assert.equal(sessionsDb.getSessionById(h.sessionId)?.model, 'confirmed-model');
+    assert.equal(sessionsDb.getSessionById(h.sessionId)?.effort, 'high');
+  });
+});
+
+test('Codex app-server dispatch uses per-turn permissionMode without overwriting an explicitly saved mode', async () => {
+  await harness(async (h) => {
+    h.state.phase = 'idle';
+    h.state.turnId = null;
+    sessionRuntimeDb.update(h.sessionId, {
+      runtime: 'app-server',
+      modelSelection: { modelProvider: 'openai', model: 'remote-model' },
+    });
+    providerModelsService.recordSessionSelection('codex', h.sessionId, {
+      model: 'remote-model',
+      permissionMode: 'default',
+    });
+    assert.equal(sessionsDb.getSessionById(h.sessionId)?.permission_mode, 'default');
+    assert.ok(providerModelsService.setSessionPermissionMode('codex', h.sessionId, 'bypassPermissions'));
+    assert.equal(sessionsDb.getSessionById(h.sessionId)?.permission_mode, 'bypassPermissions');
+
+    const observed: Array<{ content: string; runtimeMode: unknown; registryMode: string | null }> = [];
+    let foregroundDone!: () => void;
+    const foregroundDispatched = new Promise<void>((resolve) => { foregroundDone = resolve; });
+    h.runtime.run = async (_provider, content, options) => {
+      observed.push({
+        content,
+        runtimeMode: options.permissionMode,
+        registryMode: chatRunRegistry.getSnapshot(h.sessionId)?.dispatch.permissionMode ?? null,
+      });
+      options.onTurnStarting?.();
+      if (content === 'foreground turn') foregroundDone();
+    };
+
+    h.socket.emit('message', JSON.stringify({
+      type: 'chat.send',
+      sessionId: h.sessionId,
+      content: 'foreground turn',
+      options: { model: 'remote-model', effort: 'high', permissionMode: 'acceptEdits' },
+    }));
+    await foregroundDispatched;
+    await settle();
+
+    assert.deepEqual(observed, [{
+      content: 'foreground turn',
+      runtimeMode: 'acceptEdits',
+      registryMode: 'acceptEdits',
+    }]);
+    assert.equal(sessionsDb.getSessionById(h.sessionId)?.model, 'remote-model');
+    assert.equal(sessionsDb.getSessionById(h.sessionId)?.effort, 'high');
+    assert.equal(sessionsDb.getSessionById(h.sessionId)?.permission_mode, 'bypassPermissions');
+  });
+});
+
+test('a foreground turn backfills a save-less permission mode and a detached turn does not', async () => {
+  await harness(async (h) => {
+    h.state.phase = 'idle';
+    h.state.turnId = null;
+    let foregroundDone!: () => void;
+    const foregroundDispatched = new Promise<void>((resolve) => { foregroundDone = resolve; });
+    h.runtime.run = async (_provider, content, options) => {
+      options.onTurnStarting?.();
+      if (content === 'foreground turn') foregroundDone();
+    };
+    assert.equal(sessionsDb.getSessionById(h.sessionId)?.permission_mode, null);
+
+    // A detached turn carries its own mode but must never write it to the row.
+    const detached = await runDetachedChatTurn({
+      sessionId: h.sessionId, userId: h.userId, content: 'scheduled text',
+      options: { permissionMode: 'acceptEdits' },
+    }, { runtime: h.runtime });
+    assert.equal(detached.started, true);
+    assert.equal(sessionsDb.getSessionById(h.sessionId)?.permission_mode, null);
+
+    // The first interactive turn is the only carrier of the user's choice.
+    h.socket.emit('message', JSON.stringify({
+      type: 'chat.send',
+      sessionId: h.sessionId,
+      content: 'foreground turn',
+      options: { permissionMode: 'acceptEdits' },
+    }));
+    await foregroundDispatched;
+    await settle();
+    assert.equal(sessionsDb.getSessionById(h.sessionId)?.permission_mode, 'acceptEdits');
+  });
+});
 
 test('the first prompt names a session allocated for plan controls and broadcasts its title', async () => {
   await harness(async (h) => {

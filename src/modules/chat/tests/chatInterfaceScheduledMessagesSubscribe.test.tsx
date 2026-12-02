@@ -8,7 +8,7 @@ import '@/modules/i18n';
 import type ChatComposer from '@/modules/chat/composer/ChatComposer';
 import type CommandResultModal from '@/modules/chat/modals/CommandResultModal';
 import { api } from '@/shared/api';
-import type { LLMProvider, Project, ProjectSession, ServerEvent } from '@/shared/types';
+import type { LLMProvider, Project, ProjectSession, ServerEvent, SessionEstablishedContext } from '@/shared/types';
 
 /**
  * The scheduled-message banner follows the server's `scheduled_messages_changed`
@@ -26,6 +26,7 @@ const harness = vi.hoisted(() => ({
   servicesAvailable: true,
   hasModelSelection: true,
   selectedModel: 'openai/gpt-5.6-sol' as string | null,
+  permissionMode: 'default',
   effortOptions: [{ value: 'low' }, { value: 'high' }],
   // A loaded native catalog is authoritative; null keeps the static fallback.
   nativeCatalogLoaded: true,
@@ -40,6 +41,7 @@ const harness = vi.hoisted(() => ({
     model,
   })),
   selectProviderEffort: vi.fn(async () => {}),
+  seedSessionSelection: vi.fn(),
   composer: vi.fn((_props: ComponentProps<typeof ChatComposer>) => null),
   commandModal: vi.fn((_props: ComponentProps<typeof CommandResultModal>) => null),
   // The websocket context's own function; ChatInterface must pass this one on, not a stand-in.
@@ -74,8 +76,9 @@ vi.mock('@/modules/command-palette', () => ({ usePaletteOpsRegister: () => {} })
 vi.mock('@/modules/chat/hooks/useChatProviderState', () => ({
   useChatProviderState: () => ({ provider: harness.provider, pendingPermissionRequests: [], providerModelCatalog: {}, currentProviderModelOptions: [],
     currentProviderModel: 'openai/gpt-5.6-sol', currentProviderEffort: 'high', currentProviderEffortOptions: harness.effortOptions,
+    permissionMode: harness.permissionMode,
     selectProviderEffort: harness.selectProviderEffort, selectProviderModel: harness.selectProviderModel,
-    seedSessionSelection: () => {}, savesPickOnSession: () => false, hiddenModelProviders: [] }),
+    seedSessionSelection: harness.seedSessionSelection, savesPickOnSession: () => false, hiddenModelProviders: [] }),
 }));
 vi.mock('@/modules/chat/hooks/useCodexControls', () => ({
   useCodexControls: harness.useCodexControls,
@@ -126,6 +129,7 @@ beforeEach(() => {
   harness.servicesAvailable = true;
   harness.hasModelSelection = true;
   harness.selectedModel = 'openai/gpt-5.6-sol';
+  harness.permissionMode = 'default';
   harness.effortOptions = [{ value: 'low' }, { value: 'high' }];
   harness.nativeCatalogLoaded = true;
   harness.nativeEffortValues = null;
@@ -171,6 +175,47 @@ test('forwards the Chat tab active state to the Codex controller without disabli
   args = harness.useCodexControls.mock.calls.at(-1)![0] as { enabled: boolean; chatActive: boolean };
   assert.equal(args.enabled, true);
   assert.equal(args.chatActive, true);
+});
+
+test('forwards newSessionTrigger, selection options and selection seeding to useCodexControls', () => {
+  harness.provider = 'codex';
+  harness.sessionId = null;
+  harness.permissionMode = 'acceptEdits';
+  const view = render(<ChatInterface isActive selectedProject={project}
+    selectedSession={null} newSessionTrigger={4} ws={null} sendMessage={() => {}} />);
+  let args = harness.useCodexControls.mock.calls.at(-1)![0] as {
+    newSessionTrigger?: number;
+    options: Record<string, unknown>;
+    onSessionEstablished(sessionId: string, context: SessionEstablishedContext): void;
+  };
+  assert.equal(args.newSessionTrigger, 4);
+  assert.deepEqual(args.options, {
+    model: 'openai/gpt-5.6-sol',
+    effort: 'high',
+    permissionMode: 'acceptEdits',
+  });
+
+  act(() => {
+    args.onSessionEstablished('codex-new-1', {
+      provider: 'codex',
+      project,
+      summary: 'Codex',
+      selection: { model: 'openai/gpt-5.6-sol', effort: 'high', permissionMode: 'acceptEdits' },
+      newSessionTrigger: 4,
+    });
+  });
+  assert.deepEqual(harness.seedSessionSelection.mock.calls, [[{
+    provider: 'codex',
+    sessionId: 'codex-new-1',
+    selection: { model: 'openai/gpt-5.6-sol', effort: 'high', permissionMode: 'acceptEdits' },
+    projectPath: project.fullPath,
+    newSessionTrigger: 4,
+  }]]);
+
+  view.rerender(<ChatInterface isActive selectedProject={project}
+    selectedSession={null} newSessionTrigger={5} ws={null} sendMessage={() => {}} />);
+  args = harness.useCodexControls.mock.calls.at(-1)![0] as typeof args;
+  assert.equal(args.newSessionTrigger, 5);
 });
 
 

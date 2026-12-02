@@ -1,10 +1,55 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { act, fireEvent, render, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 
 import '@/modules/i18n';
 import { ConversationOutput } from '@/modules/chat/ConversationOutput';
+import { TranscriptSessionContext } from '@/modules/chat/context/TranscriptSessionContext';
+import { ToolRenderer } from '@/modules/chat/tools/ToolRenderer';
+import { PluginsProvider, useOptionalPlugins } from '@/modules/plugins';
 import type { WorkerConversationMessage } from '@/shared/types';
+import type * as SharedApi from '@/shared/api';
 import { UiPreferencesProvider } from '@/shared/context/UiPreferencesContext';
+
+const { loadRendererMock, enabledPlugin } = vi.hoisted(() => ({
+  loadRendererMock: vi.fn(),
+  enabledPlugin: {
+    name: 'demo', displayName: 'Demo', version: '1', description: '', author: '', icon: '',
+    type: 'module', slot: 'tab', entry: 'dist/index.js', server: null, permissions: [],
+    enabled: true, serverRunning: false, dirName: 'demo', repoUrl: null,
+    toolRenderers: ['mcp__demo__*'],
+  },
+}));
+
+// The real workspace barrel pulls in the whole app; the renderer only needs the optional project actions.
+vi.mock('@/modules/project-workspace', () => ({ useOptionalProjectActions: () => null }));
+vi.mock('@/shared/context/ThemeContext', () => ({ useTheme: () => ({ isDarkMode: false }) }));
+vi.mock('@/shared/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof SharedApi>();
+  return {
+    ...actual,
+    api: {
+      ...actual.api,
+      plugins: {
+        ...actual.api.plugins,
+        list: vi.fn(async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ plugins: [enabledPlugin], canManagePlugins: false }),
+        })),
+      },
+    },
+  };
+});
+vi.mock('@/modules/plugins/tool-renderers/loadToolRendererModule', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, loadToolRendererModule: loadRendererMock };
+});
+
+/** Reports when the plugin list has actually reached the context, so a negative assertion is not a race. */
+function PluginCountProbe() {
+  return <span data-testid="plugin-count">{useOptionalPlugins().length}</span>;
+}
 
 /**
  * The Worker conversation view is the main transcript, read-only, over rows a plugin parsed from
@@ -500,5 +545,62 @@ describe('ConversationOutput late content growth', () => {
 
     view.unmount();
     expect(observations.size).toBe(0);
+  });
+});
+
+describe('ConversationOutput plugin isolation', () => {
+  beforeEach(() => {
+    loadRendererMock.mockReset();
+  });
+
+  test('keeps the host tool row when a plugin claims the tool', async () => {
+    const view = render(
+      <MemoryRouter>
+        <PluginsProvider>
+          <UiPreferencesProvider>
+            <ConversationOutput
+              provider="pi"
+              messages={[{
+                id: 'tool-1', role: 'tool', text: '', toolId: 'call-1',
+                toolName: 'mcp__demo__go', toolInput: { query: '宿主参数' }, toolOutput: '宿主结果',
+              }]}
+            />
+            <PluginCountProbe />
+          </UiPreferencesProvider>
+        </PluginsProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(view.getByTestId('plugin-count').textContent).toBe('1'));
+    expect(view.getByText('宿主参数')).toBeTruthy();
+    expect(loadRendererMock).not.toHaveBeenCalled();
+  });
+
+  test('the interactive chat still hands a claimed tool to its plugin', async () => {
+    loadRendererMock.mockResolvedValue({
+      renderTool: (node: HTMLElement) => {
+        node.textContent = '插件渲染';
+      },
+    });
+    const view = render(
+      <MemoryRouter initialEntries={['/session/main-chat']}>
+        <PluginsProvider>
+          <TranscriptSessionContext.Provider value={{ sessionId: 'main-chat' }}>
+            <ToolRenderer
+              mode="input"
+              toolName="mcp__demo__go"
+              toolInput={{ query: '主聊天参数' }}
+              toolResult={{ content: 'ok' }}
+              toolId="call-1"
+            />
+            <PluginCountProbe />
+          </TranscriptSessionContext.Provider>
+        </PluginsProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(view.getByTestId('plugin-count').textContent).toBe('1'));
+    await waitFor(() => expect(view.getByText('插件渲染')).toBeTruthy());
+    expect(loadRendererMock).toHaveBeenCalled();
   });
 });

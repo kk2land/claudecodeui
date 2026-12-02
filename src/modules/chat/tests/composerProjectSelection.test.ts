@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
+import { CODEX_MODEL_PROVIDERS_CHANGED_EVENT } from '@/shared/constants';
 import type { Project, ProjectSession } from '@/shared/types';
 import { resetUserPreferences } from '@/shared/userSettings';
 
@@ -25,8 +26,13 @@ const { backend } = vi.hoisted(() => {
     /** Awaited before a save writes the row, or before a read answers. */
     beforeSave: null as Promise<void> | null,
     beforeRead: null as Promise<void> | null,
+    /** Awaited before the project selection read answers. */
+    beforeProjectRead: null as Promise<void> | null,
+    /** Answers the project selection read with a non-JSON HTTP failure. */
+    failProjectRead: false,
     failEffort: false,
     reads: 0,
+    projectReads: 0,
     savedModes: [] as Array<[string, string, string]>,
     async save(field: keyof Row, value: string) {
       if (backend.beforeSave) {
@@ -61,7 +67,18 @@ vi.mock('@/shared/api', () => ({
               DEFAULT: 'sonnet',
             },
           }
-          : null,
+          : provider === 'codex'
+            ? {
+              models: {
+                OPTIONS: ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'].map((value) => ({
+                  value,
+                  label: value,
+                  effort: { values: [{ value: 'low' }, { value: 'high' }, { value: 'max' }] },
+                })),
+                DEFAULT: 'gpt-5.6-sol',
+              },
+            }
+            : null,
       }),
       capabilities: async () => backend.okJson({ success: true, data: null }),
       sessionActiveModel: async () => {
@@ -81,7 +98,20 @@ vi.mock('@/shared/api', () => ({
         backend.savedModes.push([provider, sessionId, mode]);
         return backend.save('permissionMode', mode);
       },
-      projectSelection: async () => backend.okJson({ success: true, data: backend.project }),
+      projectSelection: async () => {
+        backend.projectReads += 1;
+        if (backend.beforeProjectRead) {
+          await backend.beforeProjectRead;
+        }
+        if (backend.failProjectRead) {
+          return {
+            ok: false,
+            status: 502,
+            json: async () => { throw new SyntaxError('Unexpected token <'); },
+          };
+        }
+        return backend.okJson({ success: true, data: backend.project });
+      },
     },
   },
 }));
@@ -153,8 +183,11 @@ beforeEach(() => {
   backend.project = { model: 'opus', effort: null, permissionMode: 'acceptEdits' };
   backend.beforeSave = null;
   backend.beforeRead = null;
+  backend.beforeProjectRead = null;
+  backend.failProjectRead = false;
   backend.failEffort = false;
   backend.reads = 0;
+  backend.projectReads = 0;
   backend.savedModes = [];
 });
 
@@ -653,4 +686,134 @@ test('a send that answers after an existing session was opened leaves that sessi
   assert.equal(result.current.currentProviderModel, 'opus');
   assert.equal(result.current.currentProviderEffort, 'low');
   assert.equal(result.current.permissionMode, 'plan');
+});
+
+test('a blank Codex draft re-reads the project selection when the default gateway changes', async () => {
+  localStorage.setItem('codex-model', 'gpt-5.6-sol');
+  localStorage.setItem('codex-effort', 'low');
+  backend.project = { model: 'gpt-5.6-terra', effort: 'max', permissionMode: 'acceptEdits' };
+  const { result } = await renderProviderState(null);
+
+  act(() => {
+    result.current.setProvider('codex');
+  });
+  await waitFor(() => {
+    assert.equal(result.current.currentProviderModel, 'gpt-5.6-terra');
+    assert.equal(result.current.currentProviderEffort, 'max');
+    assert.equal(result.current.permissionMode, 'acceptEdits');
+  });
+
+  // The default gateway changes while the draft is open. The re-read is held
+  // so the immediate invalidation is observable before it answers.
+  const reread = gate();
+  backend.beforeProjectRead = reread.promise;
+  const readsBefore = backend.projectReads;
+  backend.project = { model: 'gpt-5.6-luna', effort: 'high', permissionMode: 'acceptEdits' };
+  act(() => {
+    window.dispatchEvent(new Event(CODEX_MODEL_PROVIDERS_CHANGED_EVENT));
+  });
+
+  // The previous gateway's inherited model and effort are gone at once, so the
+  // composer falls back to the provider defaults; the permission mode stays.
+  assert.equal(result.current.currentProviderModel, 'gpt-5.6-sol');
+  assert.equal(result.current.currentProviderEffort, 'low');
+  assert.equal(result.current.permissionMode, 'acceptEdits');
+
+  backend.beforeProjectRead = null;
+  await act(async () => {
+    reread.open();
+  });
+
+  await waitFor(() => {
+    assert.equal(backend.projectReads, readsBefore + 1);
+    assert.equal(result.current.currentProviderModel, 'gpt-5.6-luna');
+    assert.equal(result.current.currentProviderEffort, 'high');
+  });
+  assert.equal(result.current.permissionMode, 'acceptEdits');
+});
+
+test('a failed gateway refresh keeps the draft permission mode and does not restore the old model', async () => {
+  const loadFailed = vi.spyOn(console, 'error').mockImplementation(() => {});
+  localStorage.setItem('codex-model', 'gpt-5.6-sol');
+  localStorage.setItem('codex-effort', 'low');
+  // Deliberately different from the inherited mode: a null project selection
+  // would fall back to this instead.
+  localStorage.setItem('permissionMode-last-codex', 'default');
+  backend.project = { model: 'gpt-5.6-terra', effort: 'max', permissionMode: 'acceptEdits' };
+  const { result } = await renderProviderState(null);
+
+  act(() => {
+    result.current.setProvider('codex');
+  });
+  await waitFor(() => {
+    assert.equal(result.current.currentProviderModel, 'gpt-5.6-terra');
+    assert.equal(result.current.permissionMode, 'acceptEdits');
+  });
+
+  const readsBefore = backend.projectReads;
+  backend.failProjectRead = true;
+  act(() => {
+    window.dispatchEvent(new Event(CODEX_MODEL_PROVIDERS_CHANGED_EVENT));
+  });
+
+  // The event already dropped the old gateway's model and effort.
+  assert.equal(result.current.currentProviderModel, 'gpt-5.6-sol');
+  await waitFor(() => assert.equal(backend.projectReads, readsBefore + 1));
+  await waitFor(() => {
+    assert.ok(loadFailed.mock.calls.some(([message]) => String(message).includes('Error loading the project')));
+  });
+
+  // The failed re-read neither restores the old model nor loses the mode.
+  assert.equal(result.current.currentProviderModel, 'gpt-5.6-sol');
+  assert.equal(result.current.currentProviderEffort, 'low');
+  assert.equal(result.current.permissionMode, 'acceptEdits');
+  loadFailed.mockRestore();
+});
+
+test('a native model confirmed during a slow read keeps that model and merges the row\'s other fields', async () => {
+  localStorage.setItem('codex-model', 'gpt-5.6-sol');
+  localStorage.setItem('permissionMode-last-codex', 'acceptEdits');
+  // The row still has the model the app-server replaced.
+  backend.row = { model: 'gpt-5.6-sol', effort: 'high', permissionMode: 'default' };
+  const responseGate = gate();
+  backend.beforeRead = responseGate.promise;
+  const { result } = await renderProviderState({ id: 'codex-native', __provider: 'codex' } as ProjectSession);
+  await waitFor(() => assert.equal(backend.reads, 1));
+
+  // The app-server acknowledges a model while the row read is still paused.
+  act(() => result.current.syncSessionModel('codex', 'codex-native', 'gpt-5.6-terra'));
+  assert.equal(result.current.currentProviderModel, 'gpt-5.6-terra');
+
+  backend.beforeRead = null;
+  await act(async () => { responseGate.open(); });
+
+  await waitFor(() => assert.equal(result.current.permissionMode, 'default'));
+  // The confirmed model survives the older row; effort and mode merge from it.
+  assert.equal(result.current.currentProviderModel, 'gpt-5.6-terra');
+  assert.equal(result.current.currentProviderEffort, 'high');
+});
+
+test('a native model sync no longer discards the effort and permission a slow read loads', async () => {
+  localStorage.setItem('codex-model', 'gpt-5.6-sol');
+  localStorage.setItem('permissionMode-last-codex', 'acceptEdits');
+  backend.row = { model: 'gpt-5.6-terra', effort: 'high', permissionMode: 'default' };
+  const responseGate = gate();
+  backend.beforeRead = responseGate.promise;
+  const { result } = await renderProviderState({ id: 'codex-paused', __provider: 'codex' } as ProjectSession);
+  await waitFor(() => assert.equal(backend.reads, 1));
+
+  await act(async () => {
+    await result.current.selectProviderEffort('codex', 'low');
+  });
+  // ChatInterface calls this once app-server confirmed the applied model.
+  act(() => result.current.syncSessionModel('codex', 'codex-paused', 'gpt-5.6-terra'));
+  backend.beforeRead = null;
+  await act(async () => { responseGate.open(); });
+
+  // The pick started while the read ran, so it reads the row again.
+  await waitFor(() => assert.equal(backend.reads, 2));
+  await waitFor(() => assert.equal(result.current.permissionMode, 'default'));
+  assert.equal(result.current.currentProviderModel, 'gpt-5.6-terra');
+  assert.equal(result.current.currentProviderEffort, 'low');
+  assert.equal(backend.row.permissionMode, 'default');
 });

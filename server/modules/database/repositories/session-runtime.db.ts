@@ -31,8 +31,19 @@ export const sessionRuntimeDb = {
         runtime = excluded.runtime, mode = excluded.mode, queue_held = excluded.queue_held,
         model_provider = excluded.model_provider`)
         .run(sessionId, settings.runtime, settings.mode, Number(settings.queueHeld), settings.modelSelection?.modelProvider ?? null);
-      if (patch.modelSelection) db.prepare('UPDATE sessions SET model = ? WHERE session_id = ?')
-        .run(patch.modelSelection.model, sessionId);
+      if (patch.modelSelection) {
+        // Switching away from an already-chosen model before the first native
+        // turn invalidates that model's saved effort so the composer's choice
+        // for the new model takes effect.
+        db.prepare(`UPDATE sessions
+          SET model = ?,
+              effort = CASE
+                WHEN provider_session_id IS NULL AND model IS NOT NULL AND model IS NOT ? THEN NULL
+                ELSE effort
+              END
+          WHERE session_id = ?`)
+          .run(patch.modelSelection.model, patch.modelSelection.model, sessionId);
+      }
     })();
     return settings;
   },

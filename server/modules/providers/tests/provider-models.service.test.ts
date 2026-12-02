@@ -4,6 +4,8 @@ import test from 'node:test';
 import { CODEX_PREDEFINED_MODELS } from '@/modules/providers/list/codex/codex-models.provider.js';
 import { createProviderModelsService } from '@/modules/providers/services/provider-models.service.js';
 import type {
+  CodexModelCatalog,
+  CodexModelProviders,
   CustomProviderModelInput,
   CustomProviderModelRecord,
   LLMProvider,
@@ -49,7 +51,9 @@ const createSessionStore = (
       }
     },
     // Stands in for "the project's latest session": the last row inserted.
-    getLatestProjectSelection: () => [...sessions.values()].at(-1) ?? null,
+    // Tests that need per-project rows replace this with a path-aware lookup.
+    getLatestProjectSelection: (_projectPath?: string, _provider?: string) =>
+      [...sessions.values()].at(-1) ?? null,
   };
 };
 
@@ -129,6 +133,47 @@ const createSettingsStore = () => {
   };
 };
 
+/** In-memory stand-in for Codex's native model-provider directory and catalogs. */
+const createCodexModelDirectory = (
+  catalogs: Record<string, Array<{ value: string; efforts?: string[] }>>,
+  defaultProvider = 'gateway',
+) => {
+  const calls: string[] = [];
+  return {
+    calls,
+    list: async (): Promise<CodexModelProviders> => {
+      calls.push('list');
+      return {
+        defaultProvider,
+        hasCustomProviders: defaultProvider !== 'openai',
+        canChangeDefault: true,
+        providers: [{
+          id: defaultProvider,
+          name: defaultProvider,
+          baseUrl: 'http://gateway.invalid',
+          canEdit: true,
+          settings: { type: 'customGateway', auth: { mode: 'none' } },
+        }],
+      };
+    },
+    models: async (modelProvider: string): Promise<CodexModelCatalog> => {
+      calls.push(`models:${modelProvider}`);
+      const rows = catalogs[modelProvider] ?? [];
+      return {
+        modelProvider,
+        models: rows.map((row) => row.value),
+        items: rows.map((row) => ({
+          value: row.value,
+          label: row.value,
+          isDefault: false,
+          hidden: false,
+          ...(row.efforts?.length ? { effort: { values: row.efforts.map((value) => ({ value })) } } : {}),
+        })),
+      };
+    },
+  };
+};
+
 const createTestService = (options: {
   catalog?: ReturnType<typeof createCatalogStore>;
   sessions?: ReturnType<typeof createSessionStore>;
@@ -137,6 +182,8 @@ const createTestService = (options: {
   activeModel?: (provider: LLMProvider, sessionId?: string) => string | undefined;
   onCatalogRead?: (provider: LLMProvider) => void;
   models?: (provider: LLMProvider) => ProviderModelsDefinition;
+  codexModelProviders?: ReturnType<typeof createCodexModelDirectory>;
+  defaultCodexRuntime?: () => 'app-server' | 'sdk';
 } = {}) => {
   const catalog = options.catalog ?? createCatalogStore();
   const sessions = options.sessions ?? createSessionStore();
@@ -145,6 +192,8 @@ const createTestService = (options: {
     catalog,
     sessions,
     settings,
+    ...(options.codexModelProviders ? { codexModelProviders: options.codexModelProviders } : {}),
+    ...(options.defaultCodexRuntime ? { defaultCodexRuntime: options.defaultCodexRuntime } : {}),
     resolveProvider: (provider) => ({
       models: {
         getSupportedModels: async () => {
@@ -663,9 +712,9 @@ test('setSessionPermissionMode checks the mode against the session row provider'
   assert.equal(service.readSessionPermissionMode('session-1'), null);
 });
 
-test('resolveProjectSelection returns the latest session selection, or nulls', () => {
+test('resolveProjectSelection returns the latest session selection, or nulls', async () => {
   const empty = createTestService({ sessions: createSessionStore() }).service;
-  assert.deepEqual(empty.resolveProjectSelection('claude', '/repo'), {
+  assert.deepEqual(await empty.resolveProjectSelection('claude', '/repo'), {
     provider: 'claude',
     model: null,
     effort: null,
@@ -676,10 +725,135 @@ test('resolveProjectSelection returns the latest session selection, or nulls', (
   const { service } = createTestService({ sessions });
   service.setSessionPermissionMode('claude', 'session-1', 'plan');
 
-  assert.deepEqual(service.resolveProjectSelection('claude', '/repo'), {
+  assert.deepEqual(await service.resolveProjectSelection('claude', '/repo'), {
     provider: 'claude',
     model: 'opus',
     effort: 'high',
+    permissionMode: 'plan',
+  });
+});
+
+test('a new Codex app-server chat keeps a model the default service still lists', async () => {
+  const directory = createCodexModelDirectory({
+    gateway: [{ value: 'gpt-5.4', efforts: ['low', 'high'] }],
+  });
+  const sessions = createSessionStore({ 'codex-1': 'gpt-5.4' }, { 'codex-1': 'high' });
+  const { service } = createTestService({ sessions, codexModelProviders: directory });
+  service.setSessionPermissionMode('codex', 'codex-1', 'acceptEdits');
+
+  assert.deepEqual(await service.resolveProjectSelection('codex', '/repo'), {
+    provider: 'codex',
+    model: 'gpt-5.4',
+    effort: 'high',
+    permissionMode: 'acceptEdits',
+  });
+  // Read the real default service, then that service's catalog — nothing else.
+  assert.deepEqual(directory.calls, ['list', 'models:gateway']);
+});
+
+test('an inherited model the default service no longer lists falls back to the composer default', async () => {
+  // The default service was switched, so the previously inherited model is gone.
+  const directory = createCodexModelDirectory({
+    gateway: [{ value: 'gpt-5.4', efforts: ['low', 'high'] }],
+  });
+  const sessions = createSessionStore({ 'codex-1': 'gpt-5.3-codex' }, { 'codex-1': 'high' });
+  const { service } = createTestService({ sessions, codexModelProviders: directory });
+  service.setSessionPermissionMode('codex', 'codex-1', 'acceptEdits');
+
+  assert.deepEqual(await service.resolveProjectSelection('codex', '/repo'), {
+    provider: 'codex',
+    model: null,
+    effort: null,
+    permissionMode: 'acceptEdits',
+  });
+});
+
+test('an inherited effort the catalog does not declare is dropped while the model stays', async () => {
+  const directory = createCodexModelDirectory({
+    gateway: [{ value: 'gpt-5.4', efforts: ['low', 'medium'] }],
+  });
+  const sessions = createSessionStore({ 'codex-1': 'gpt-5.4' }, { 'codex-1': 'high' });
+  const { service } = createTestService({ sessions, codexModelProviders: directory });
+
+  assert.deepEqual(await service.resolveProjectSelection('codex', '/repo'), {
+    provider: 'codex',
+    model: 'gpt-5.4',
+    effort: null,
+    permissionMode: null,
+  });
+});
+
+test('an unreadable Codex directory clears model and effort but keeps the permission mode', async () => {
+  const directory: ReturnType<typeof createCodexModelDirectory> = {
+    calls: [],
+    list: async () => {
+      throw new Error('app-server unavailable');
+    },
+    models: async () => {
+      throw new Error('unreachable');
+    },
+  };
+  const sessions = createSessionStore({ 'codex-1': 'gpt-5.4' }, { 'codex-1': 'high' });
+  const { service } = createTestService({ sessions, codexModelProviders: directory });
+  service.setSessionPermissionMode('codex', 'codex-1', 'acceptEdits');
+
+  assert.deepEqual(await service.resolveProjectSelection('codex', '/repo'), {
+    provider: 'codex',
+    model: null,
+    effort: null,
+    permissionMode: 'acceptEdits',
+  });
+});
+
+test('only a new Codex app-server chat reads the native model directory', async () => {
+  const directory = createCodexModelDirectory({ gateway: [{ value: 'gpt-5.4' }] });
+  const sessions = createSessionStore({ 'codex-1': 'gpt-5.4' }, { 'codex-1': 'high' });
+
+  // The SDK runtime does not submit a native model, so nothing needs verifying.
+  const sdk = createTestService({
+    sessions,
+    codexModelProviders: directory,
+    defaultCodexRuntime: () => 'sdk',
+  }).service;
+  assert.deepEqual(await sdk.resolveProjectSelection('codex', '/repo'), {
+    provider: 'codex',
+    model: 'gpt-5.4',
+    effort: 'high',
+    permissionMode: null,
+  });
+
+  const claude = createTestService({
+    sessions: createSessionStore(),
+    codexModelProviders: directory,
+  }).service;
+  assert.equal((await claude.resolveProjectSelection('claude', '/repo')).model, null);
+  assert.deepEqual(directory.calls, []);
+});
+
+test('every project is verified with its own inherited selection across directories', async () => {
+  const directory = createCodexModelDirectory({
+    gateway: [{ value: 'gpt-5.4', efforts: ['low', 'high'] }],
+  });
+  const rows: Record<string, { model: string | null; effort: string | null; permission_mode: string | null }> = {
+    '/repo/alpha': { model: 'gpt-5.4', effort: 'high', permission_mode: 'acceptEdits' },
+    '/repo/beta': { model: 'gpt-5.3-codex', effort: 'high', permission_mode: 'plan' },
+  };
+  const sessions = {
+    ...createSessionStore(),
+    getLatestProjectSelection: (projectPath?: string) => rows[projectPath ?? ''] ?? null,
+  };
+  const { service } = createTestService({ sessions, codexModelProviders: directory });
+
+  assert.deepEqual(await service.resolveProjectSelection('codex', '/repo/alpha'), {
+    provider: 'codex',
+    model: 'gpt-5.4',
+    effort: 'high',
+    permissionMode: 'acceptEdits',
+  });
+  assert.deepEqual(await service.resolveProjectSelection('codex', '/repo/beta'), {
+    provider: 'codex',
+    model: null,
+    effort: null,
     permissionMode: 'plan',
   });
 });

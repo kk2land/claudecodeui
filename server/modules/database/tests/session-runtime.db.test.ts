@@ -207,3 +207,68 @@ test('worker handoff turn lookup follows same-project same-provider fork chains 
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('modelSelection update clears saved effort only when changing an unstarted session away from a prior model', async () => {
+  const previous = process.env.DATABASE_PATH;
+  closeConnection();
+  process.env.DATABASE_PATH = ':memory:';
+  try {
+    await initializeDatabase();
+    // Empty prior model keeps saved effort when a model is first chosen.
+    sessionsDb.createAppSession('unstarted', 'codex', '/tmp');
+    sessionsDb.setSessionEffort('unstarted', 'low');
+    sessionsDb.setSessionPermissionMode('unstarted', 'acceptEdits');
+    sessionRuntimeDb.update('unstarted', {
+      mode: 'plan',
+      queueHeld: true,
+      modelSelection: { modelProvider: 'alpha', model: 'model-a' },
+    });
+    assert.equal(sessionsDb.getSessionById('unstarted')?.model, 'model-a');
+    assert.equal(sessionsDb.getSessionById('unstarted')?.effort, 'low');
+
+    // Re-selecting the same model keeps saved effort.
+    sessionRuntimeDb.update('unstarted', {
+      modelSelection: { modelProvider: 'alpha', model: 'model-a' },
+    });
+    assert.equal(sessionsDb.getSessionById('unstarted')?.effort, 'low');
+
+    // Switching away from a prior model before native thread start clears effort
+    // while preserving mode, queue hold and permission mode.
+    sessionRuntimeDb.update('unstarted', {
+      modelSelection: { modelProvider: 'beta', model: 'model-b' },
+    });
+    assert.equal(sessionsDb.getSessionById('unstarted')?.model, 'model-b');
+    assert.equal(sessionsDb.getSessionById('unstarted')?.effort, null);
+    assert.equal(sessionsDb.getSessionById('unstarted')?.permission_mode, 'acceptEdits');
+    assert.deepEqual(sessionRuntimeDb.get('unstarted'), {
+      runtime: sessionRuntimeDb.getDefaultCodexRuntime(),
+      mode: 'plan',
+      queueHeld: true,
+      modelSelection: { modelProvider: 'beta', model: 'model-b' },
+    });
+
+    // Switching from a chosen model to null also clears saved effort.
+    sessionsDb.setSessionEffort('unstarted', 'high');
+    sessionRuntimeDb.update('unstarted', {
+      modelSelection: { modelProvider: 'gamma', model: null },
+    });
+    assert.equal(sessionsDb.getSessionById('unstarted')?.model, null);
+    assert.equal(sessionsDb.getSessionById('unstarted')?.effort, null);
+
+    // A started native thread retains its saved effort when modelSelection changes.
+    sessionsDb.createAppSession('started', 'codex', '/tmp');
+    sessionsDb.assignProviderSessionId('started', 'native-thread-1');
+    sessionRuntimeDb.update('started', {
+      modelSelection: { modelProvider: 'alpha', model: 'model-a' },
+    });
+    sessionsDb.setSessionEffort('started', 'low');
+    sessionRuntimeDb.update('started', {
+      modelSelection: { modelProvider: 'beta', model: 'model-b' },
+    });
+    assert.equal(sessionsDb.getSessionById('started')?.model, 'model-b');
+    assert.equal(sessionsDb.getSessionById('started')?.effort, 'low');
+  } finally {
+    closeConnection();
+    if (previous === undefined) delete process.env.DATABASE_PATH; else process.env.DATABASE_PATH = previous;
+  }
+});

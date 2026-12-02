@@ -264,13 +264,21 @@ test('an approved plan creates one target and sends the complete plan to the nat
 
   assert.equal(harness.createSession.mock.calls.length, 1);
   assert.deepEqual(harness.createSession.mock.calls[0][0], {
-    provider: 'codex', projectPath: '/work/repo', initialMessage: markdown,
+    provider: 'codex',
+    projectPath: '/work/repo',
+    initialMessage: markdown,
+    model: 'a-model',
+    effort: 'high',
+    permissionMode: 'default',
   });
   assert.equal(harness.sendMessage.mock.calls.length, 1);
   const frame = harness.sendMessage.mock.calls[0][0];
   assert.equal(frame.type, 'chat.send');
   assert.equal(frame.sessionId, 'target-session');
   assert.equal(frame.options.collaborationMode, 'default');
+  assert.equal(frame.options.model, 'a-model');
+  assert.equal(frame.options.effort, 'high');
+  assert.equal(frame.options.permissionMode, 'default');
   assert.deepEqual(frame.options.approvedPlan, {
     markdown,
     modelSelection: { modelProvider: 'alpha', model: 'a-model' },
@@ -383,10 +391,19 @@ test('the plan send uses the actual route model and its effort, not a pending sa
 
   await act(async () => { await harness.planHandoff!.implementInNewSession({ markdown: '# Plan' }); });
 
+  assert.deepEqual(harness.createSession.mock.calls[0][0], {
+    provider: 'codex',
+    projectPath: '/work/repo',
+    initialMessage: '# Plan',
+    model: 'a-model',
+    effort: 'high',
+    permissionMode: 'default',
+  });
   const frame = harness.sendMessage.mock.calls[0][0];
   // The native route is still the applied 'a-model'; 'next-model' is only pending.
   assert.equal(frame.options.model, 'a-model');
   assert.equal(frame.options.effort, 'high');
+  assert.equal(frame.options.permissionMode, 'default');
   assert.deepEqual(frame.options.approvedPlan.modelSelection, { modelProvider: 'alpha', model: 'a-model' });
 });
 

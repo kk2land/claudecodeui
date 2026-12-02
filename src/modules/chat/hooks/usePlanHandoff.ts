@@ -117,11 +117,19 @@ export function usePlanHandoff({
     inFlightRef.current = true;
     setPending(true);
     try {
+      // Snapshot the resolved selection once so the created session row and the
+      // first turn agree before any `active-model` read races ahead of `chat.send`.
+      const selection = {
+        model,
+        effort,
+        permissionMode: resolvePermissionModeForProvider('codex', permissionMode),
+      };
       const response = await api.providers.createSession({
         provider: 'codex',
         projectPath,
         // The plan names the new conversation; its prompt is the implement message below.
         initialMessage: markdown,
+        ...selection,
       });
       const body = await response.json().catch(() => null) as CreateSessionBody | null;
       const targetSessionId = body?.data?.sessionId;
@@ -149,9 +157,7 @@ export function usePlanHandoff({
         content,
         options: {
           collaborationMode: 'default',
-          model,
-          effort,
-          permissionMode: resolvePermissionModeForProvider('codex', permissionMode),
+          ...selection,
           toolsSettings,
           skipPermissions: toolsSettings?.skipPermissions || false,
           clientMessageId: createUuid(),

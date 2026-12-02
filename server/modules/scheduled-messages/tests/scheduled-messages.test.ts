@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { closeConnection, getConnection, initializeDatabase, scheduledMessagesDb, sessionDraftsDb, sessionRuntimeDb, sessionsDb, userDb } from '@/modules/database/index.js';
-import { providerRuntimeService } from '@/modules/providers/index.js';
+import { providerModelsService, providerRuntimeService } from '@/modules/providers/index.js';
 import { AppError } from '@/shared/index.js';
 import type { ProviderRuntimeGateway } from '@/shared/index.js';
 import {
@@ -1793,5 +1793,97 @@ test('a session\'s next due message stays pending while its earlier send is goin
     // The earlier pass sends it right after the first, not a poll later.
     assert.deepEqual(started, ['first', 'second']);
     assert.equal(await dispatchDueScheduledMessages(runtime), 0);
+  });
+});
+
+test('Codex app-server queued and scheduled turns run with their own permissionMode without overwriting a newly saved session mode', async () => {
+  await withIsolatedDatabase(async (userId) => {
+    const sessionId = 'codex-mode-preservation';
+    sessionsDb.createAppSession(sessionId, 'codex', '/tmp', 'Codex mode preservation');
+    sessionRuntimeDb.update(sessionId, {
+      runtime: 'app-server',
+      modelSelection: { modelProvider: 'openai', model: 'gpt-5.4' },
+    });
+
+    // Session-creation initialization still writes model + permission mode.
+    providerModelsService.recordSessionSelection('codex', sessionId, {
+      model: 'gpt-5.4',
+      permissionMode: 'default',
+    });
+    assert.equal(sessionsDb.getSessionById(sessionId)?.permission_mode, 'default');
+
+    // Older queued and scheduled turns captured earlier permission modes.
+    sessionDraftsDb.saveDraft(userId, sessionId, {
+      queuedMessages: [{
+        id: 'queued-old-mode',
+        content: 'queued turn with old mode',
+        options: { model: 'gpt-5.4', effort: 'high', permissionMode: 'default' },
+        attachments: [],
+      }],
+    });
+    scheduledMessagesService.schedule({
+      userId,
+      sessionId,
+      content: 'scheduled turn with old mode',
+      options: { model: 'gpt-5.4', effort: 'low', permissionMode: 'acceptEdits' },
+      scheduledFor: new Date(Date.now() - 1_000).toISOString(),
+    });
+
+    // The user later switches and explicitly saves a newer session permission mode.
+    assert.ok(providerModelsService.setSessionPermissionMode('codex', sessionId, 'bypassPermissions'));
+    assert.equal(sessionsDb.getSessionById(sessionId)?.permission_mode, 'bypassPermissions');
+
+    const observed: Array<{
+      command: string;
+      runtimePermissionMode: unknown;
+      registryPermissionMode: string | null;
+    }> = [];
+    const runtime: ProviderRuntimeGateway = {
+      hasRuntime: () => true,
+      hasBackgroundWork: () => false,
+      steer: async () => false,
+      askSideQuestion: async () => ({ status: 'error', error: 'No side questions here.', answer: '' }),
+      getState: () => ({
+        runtime: 'app-server',
+        mode: 'default',
+        turnId: null,
+        phase: 'idle',
+        goal: null,
+        questions: [],
+      }),
+      getPendingApprovalsForSession: () => [],
+      resolveToolApproval: () => {},
+      stopBackgroundTask: async () => false,
+      abort: async () => true,
+      run: async (_provider, command, options: QueueRunOptions) => {
+        observed.push({
+          command,
+          runtimePermissionMode: options.permissionMode,
+          registryPermissionMode: chatRunRegistry.getSnapshot(sessionId)?.dispatch.permissionMode ?? null,
+        });
+        options.onTurnStarting?.();
+      },
+    };
+
+    assert.equal(await dispatchQueuedMessages(runtime, { sessionId }), 1);
+    assert.equal(sessionsDb.getSessionById(sessionId)?.permission_mode, 'bypassPermissions');
+    assert.equal(sessionsDb.getSessionById(sessionId)?.effort, 'high');
+
+    assert.equal(await dispatchDueScheduledMessages(runtime), 1);
+    assert.equal(sessionsDb.getSessionById(sessionId)?.permission_mode, 'bypassPermissions');
+    assert.equal(sessionsDb.getSessionById(sessionId)?.model, 'gpt-5.4');
+
+    assert.deepEqual(observed, [
+      {
+        command: 'queued turn with old mode',
+        runtimePermissionMode: 'default',
+        registryPermissionMode: 'default',
+      },
+      {
+        command: 'scheduled turn with old mode',
+        runtimePermissionMode: 'acceptEdits',
+        registryPermissionMode: 'acceptEdits',
+      },
+    ]);
   });
 });

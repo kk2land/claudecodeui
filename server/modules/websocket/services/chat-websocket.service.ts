@@ -740,11 +740,24 @@ async function dispatchRun(
   let deferred = false;
   try {
     // Record what this turn runs with so reopening the session later restores the
-    // same model, reasoning effort and permission mode, and so the resume path
-    // has a session-scoped model answer to use. A failed write only costs that
-    // restore, so it never fails the turn.
+    // same model and reasoning effort, and so the resume path has a
+    // session-scoped model answer to use. The permission mode is backfilled only
+    // when it is still missing: a legacy client's Plan Handoff POST names no mode,
+    // and an already-allocated session may have no saved mode, so an interactive
+    // turn is then the only carrier of the user's choice. Queued, scheduled and
+    // detached turns keep their own permission without overwriting a newer saved
+    // one. Read the row here, immediately before the write, because resolving an
+    // edit anchor can await after this run's session was read. A failed write only
+    // costs that restore, so it never fails the turn.
     try {
-      providerModelsService.recordSessionSelection(provider, sessionId, clientOptions);
+      const backfillPermissionMode = Boolean(ws)
+        && permissionMode !== null
+        && providerModelsService.readSessionPermissionMode(sessionId) === null;
+      providerModelsService.recordSessionSelection(provider, sessionId, {
+        model: clientOptions.model,
+        effort: clientOptions.effort,
+        ...(backfillPermissionMode ? { permissionMode } : {}),
+      });
     } catch (error) {
       console.error('Failed to record the session selection:', error);
     }

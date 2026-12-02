@@ -177,6 +177,7 @@ test('the hook creates one target, sends once to the returned id and carries the
   const sendMessage = vi.fn();
   const onSessionEstablished = vi.fn();
   const onSessionProcessing = vi.fn();
+  const resolvePermissionModeForProvider = vi.fn(() => 'acceptEdits' as const);
   const markdown = '## Plan\n\n1. Keep every word';
 
   const { result } = renderHook(() => usePlanHandoff({
@@ -189,16 +190,22 @@ test('the hook creates one target, sends once to the returned id and carries the
     content: 'Implement the plan.',
     model: 'gpt-native',
     effort: 'medium',
-    permissionMode: 'default',
-    resolvePermissionModeForProvider: (_provider, mode) => mode as 'default',
+    permissionMode: 'plan',
+    resolvePermissionModeForProvider,
     modelSelection: { modelProvider: 'alpha', model: 'gpt-native' },
   }));
 
   await act(async () => { await result.current.implementInNewSession({ markdown }); });
 
+  assert.deepEqual(resolvePermissionModeForProvider.mock.calls, [['codex', 'plan']]);
   assert.equal(apiMocks.createSession.mock.calls.length, 1);
   assert.deepEqual(apiMocks.createSession.mock.calls[0][0], {
-    provider: 'codex', projectPath: '/work/repo', initialMessage: markdown,
+    provider: 'codex',
+    projectPath: '/work/repo',
+    initialMessage: markdown,
+    model: 'gpt-native',
+    effort: 'medium',
+    permissionMode: 'acceptEdits',
   });
   assert.deepEqual(onSessionEstablished.mock.calls[0],
     ['target-session', { provider: 'codex', project, summary: 'Plan' }]);
@@ -212,7 +219,7 @@ test('the hook creates one target, sends once to the returned id and carries the
   assert.equal(frame.options.collaborationMode, 'default');
   assert.equal(frame.options.model, 'gpt-native');
   assert.equal(frame.options.effort, 'medium');
-  assert.equal(frame.options.permissionMode, 'default');
+  assert.equal(frame.options.permissionMode, 'acceptEdits');
   assert.deepEqual(frame.options.approvedPlan, {
     markdown,
     modelSelection: { modelProvider: 'alpha', model: 'gpt-native' },

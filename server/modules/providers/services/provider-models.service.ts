@@ -1,4 +1,5 @@
-import { appConfigDb, isRetiredSessionProvider, providerModelsDb, sessionsDb } from '@/modules/database/index.js';
+import { appConfigDb, isRetiredSessionProvider, providerModelsDb, sessionsDb, sessionRuntimeDb } from '@/modules/database/index.js';
+import { codexModelProviderService } from '@/modules/providers/list/codex/codex-model-provider.service.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
 import { providerCapabilitiesService } from '@/modules/providers/services/provider-capabilities.service.js';
 import type {
@@ -10,6 +11,7 @@ import type {
   ProviderModelOption,
   ProviderModelsDefinition,
   ProviderSessionModel,
+  SessionRuntimeSettings,
 } from '@/shared/index.js';
 import { AppError } from '@/shared/index.js';
 
@@ -45,11 +47,23 @@ type ProviderModelsCatalogStore = Pick<
 /** App-wide key-value settings, narrowed to what the "custom models only" flag needs. */
 type ProviderModelsSettingsStore = Pick<typeof appConfigDb, 'get' | 'set'>;
 
+/** The selection a new chat inherits from the project's latest session. */
+type ProjectSelection = {
+  provider: LLMProvider;
+  model: string | null;
+  effort: string | null;
+  permissionMode: string | null;
+};
+
 type ProviderModelsServiceDependencies = {
   resolveProvider?: (provider: LLMProvider) => Pick<IProvider, 'models'>;
   catalog?: ProviderModelsCatalogStore;
   sessions?: ProviderModelsSessionStore;
   settings?: ProviderModelsSettingsStore;
+  /** Codex's native model directory; injectable so tests never start the real app-server. */
+  codexModelProviders?: Pick<typeof codexModelProviderService, 'list' | 'models'>;
+  /** Deployment default runtime; a new Codex chat on the SDK never inherits the native directory. */
+  defaultCodexRuntime?: () => SessionRuntimeSettings['runtime'];
 };
 
 /**
@@ -198,6 +212,8 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
   const catalog = dependencies.catalog ?? providerModelsDb;
   const sessions = dependencies.sessions ?? sessionsDb;
   const settings = dependencies.settings ?? appConfigDb;
+  const codexModelProviders = dependencies.codexModelProviders ?? codexModelProviderService;
+  const defaultCodexRuntime = dependencies.defaultCodexRuntime ?? (() => sessionRuntimeDb.getDefaultCodexRuntime());
 
   const isCustomModelsOnly = (provider: LLMProvider): boolean => (
     settings.get(customModelsOnlyConfigKey(provider)) === 'true'
@@ -513,21 +529,72 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
   );
 
   /**
+   * Clears the model and the effort that belongs to it, keeping the mode.
+   * Used when the inherited model cannot be verified for the current service.
+   */
+  const clearInheritedModel = (selection: ProjectSelection): ProjectSelection => ({
+    ...selection,
+    model: null,
+    effort: null,
+  });
+
+  /**
+   * Verifies a new Codex app-server chat's inherited model against the model
+   * catalog of Codex's current default service.
+   *
+   * A new thread starts on that default service and submits the inherited model
+   * unchanged, so a model the service no longer lists (the default service was
+   * switched, or the catalog moved on) would fail its first turn. The effort is
+   * kept only when the catalog entry declares it; the permission mode does not
+   * depend on the model and always stays. An unreadable directory or catalog
+   * clears model and effort too, so the composer keeps its regular fallback
+   * instead of offering an unverified model.
+   *
+   * Consumers: `resolveProjectSelection` for new Codex chats. Other providers,
+   * the SDK runtime and projects without an inherited model never read the
+   * native directory.
+   */
+  const verifyCodexInheritance = async (selection: ProjectSelection): Promise<ProjectSelection> => {
+    if (selection.provider !== 'codex' || !selection.model || defaultCodexRuntime() !== 'app-server') {
+      return selection;
+    }
+    try {
+      const directory = await codexModelProviders.list();
+      const catalog = await codexModelProviders.models(directory.defaultProvider);
+      if (!catalog.models.includes(selection.model)) {
+        return clearInheritedModel(selection);
+      }
+      const entry = catalog.items.find((item) => item.value === selection.model);
+      const levels = entry?.effort?.values.map((level) => level.value) ?? [];
+      return {
+        ...selection,
+        effort: selection.effort && levels.includes(selection.effort) ? selection.effort : null,
+      };
+    } catch {
+      return clearInheritedModel(selection);
+    }
+  };
+
+  /**
    * What a new chat in a project starts with: the selection of the provider's
    * most recently active session there. Nulls mean the project has no answer
    * and the composer keeps its per-provider default.
+   *
+   * For a new Codex app-server chat the inherited model is verified against the
+   * native catalog of the current default service first, because the runtime
+   * submits it unchanged on the new thread.
    */
-  const resolveProjectSelection = (
+  const resolveProjectSelection = async (
     provider: LLMProvider,
     projectPath: string,
-  ): { provider: LLMProvider; model: string | null; effort: string | null; permissionMode: string | null } => {
+  ): Promise<ProjectSelection> => {
     const row = sessions.getLatestProjectSelection(projectPath, provider);
-    return {
+    return verifyCodexInheritance({
       provider,
       model: row?.model?.trim() || null,
       effort: row?.effort?.trim() || null,
       permissionMode: row?.permission_mode?.trim() || null,
-    };
+    });
   };
 
   /**

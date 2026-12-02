@@ -1037,7 +1037,9 @@ router.get(
         statusCode: 400,
       });
     }
-    res.json(createApiSuccessResponse(providerModelsService.resolveProjectSelection(provider, workspacePath)));
+    res.json(createApiSuccessResponse(
+      await providerModelsService.resolveProjectSelection(provider, workspacePath),
+    ));
   }),
 );
 

@@ -10,7 +10,7 @@ import type { PendingPermissionRequest, PermissionMode,
   ProviderModelOption,
   ProviderModelsDefinition,
   SessionEstablishedContext } from '@/shared/types';
-import { DEFAULT_EFFORT_VALUE } from '@/shared/constants';
+import { CODEX_MODEL_PROVIDERS_CHANGED_EVENT, DEFAULT_EFFORT_VALUE } from '@/shared/constants';
 import { readSelectedProvider, writeSelectedProvider } from '@/shared/selectedProvider';
 
 const FALLBACK_PROVIDER_EFFORT_VALUES: Partial<Record<LLMProvider, readonly string[]>> = {
@@ -242,6 +242,11 @@ export function useChatProviderState({
   const providerModelsRequestIdRef = useRef(0);
   const sessionSelectionLoadRequestIdRef = useRef(0);
   const sessionModelMutationIdRef = useRef(0);
+  // The model generation a native (app-server) confirmation gave the session
+  // it belongs to. A read that was already open keeps that confirmed model
+  // instead of the row's older one, while its effort and permission mode
+  // still merge.
+  const nativeModelConfirmationRef = useRef<{ key: string; generation: number } | null>(null);
   const sessionEffortMutationIdRef = useRef(0);
 
   const [projectSelection, setProjectSelection] = useState<ProjectProviderSelection | null>(null);
@@ -698,22 +703,32 @@ export function useChatProviderState({
     pickedProjectFieldsRef.current = new Map();
   }, [newSessionTrigger, selectedProjectPath, selectedSessionId]);
 
-  // A new chat starts from what the project's latest session ran with.
+  // A new chat starts from what the project's latest session ran with. In a
+  // blank Codex chat that selection comes from the app-server's default
+  // gateway, so a settings change re-reads it instead of leaving the previous
+  // gateway's model and effort in place. A request id, not a boolean, makes a
+  // new request or the cleanup invalidate an older response.
   useEffect(() => {
     if (selectedSessionId || !selectedProjectPath) {
       return;
     }
 
-    let cancelled = false;
-    const loadProjectSelection = async () => {
+    let requestId = 0;
+    const loadProjectSelection = async (keepSelectionOnFailure = false) => {
+      const currentRequest = ++requestId;
       try {
         const response = await api.providers.projectSelection(provider, selectedProjectPath);
         const body = (await response.json()) as ProjectSelectionApiResponse;
-        if (cancelled) {
+        if (currentRequest !== requestId) {
           return;
         }
         if (!body.success || !body.data) {
-          setProjectSelection(null);
+          // An event re-read may fail after the gateway change already cleared
+          // the inherited model and effort; keeping the draft's mode and picks
+          // is safer than falling back to unrelated per-provider defaults.
+          if (!keepSelectionOnFailure) {
+            setProjectSelection(null);
+          }
           return;
         }
         const unlessPicked = (field: ProjectSelectionField) => (
@@ -729,16 +744,43 @@ export function useChatProviderState({
           permissionMode: unlessPicked('permissionMode'),
         });
       } catch (error) {
-        if (!cancelled) {
+        if (currentRequest === requestId) {
           console.error('Error loading the project model and permission mode:', error);
-          setProjectSelection(null);
+          if (!keepSelectionOnFailure) {
+            setProjectSelection(null);
+          }
         }
       }
     };
 
     void loadProjectSelection();
+
+    if (provider !== 'codex') {
+      return () => {
+        requestId += 1;
+      };
+    }
+
+    const onModelProvidersChanged = () => {
+      // The gateway owns the inherited model and effort; the scope's permission
+      // mode and explicit picks are kept. The re-read answers with the new
+      // gateway's values.
+      const picked = pickedProjectFieldsRef.current;
+      setProjectSelection((current) => (
+        current?.provider === provider && current.projectPath === selectedProjectPath
+          ? {
+            ...current,
+            model: picked.has(`${provider}:model`) ? current.model : null,
+            effort: picked.has(`${provider}:effort`) ? current.effort : null,
+          }
+          : current
+      ));
+      void loadProjectSelection(true);
+    };
+    window.addEventListener(CODEX_MODEL_PROVIDERS_CHANGED_EVENT, onModelProvidersChanged);
     return () => {
-      cancelled = true;
+      requestId += 1;
+      window.removeEventListener(CODEX_MODEL_PROVIDERS_CHANGED_EVENT, onModelProvidersChanged);
     };
   }, [newSessionTrigger, provider, selectedProjectPath, selectedSessionId]);
 
@@ -871,6 +913,11 @@ export function useChatProviderState({
     // save delays it by SESSION_SAVE_WAIT_MS at most. It starts with the first
     // wait, so a slow read does not use it up before there is anything to wait for.
     let deadline: AbortSignal | null = null;
+    // Captured before the read: a native confirmation that lands while it is
+    // open is newer than the row and must not be replaced by it.
+    const nativeModelGenerationAtRead = nativeModelConfirmationRef.current?.key === targetSessionKey
+      ? nativeModelConfirmationRef.current.generation
+      : 0;
 
     const loadSessionSelection = async () => {
       try {
@@ -909,9 +956,19 @@ export function useChatProviderState({
         // A save that outlasted the wait has not reached the row yet; its
         // field keeps what the composer already shows.
         const stillSaving = new Set(pendingSessionSavesRef.current.get(selectedSessionId)?.values());
+        // Only this target's confirmed model is protected: another session's
+        // confirmation, or one from before the read, does not qualify.
+        const nativeModelChanged = nativeModelConfirmationRef.current?.key === targetSessionKey
+          && nativeModelConfirmationRef.current.generation !== nativeModelGenerationAtRead;
         setSessionSelection((current) => {
           const own = current?.sessionId === selectedSessionId && current.provider === targetProvider ? current : null;
-          const resolve = (field: ProjectSelectionField) => (own && stillSaving.has(field) ? own[field] : row[field]);
+          const resolve = (field: ProjectSelectionField) => {
+            if (field === 'model' && own && own.model !== null
+              && (stillSaving.has(field) || nativeModelChanged)) {
+              return own.model;
+            }
+            return own && stillSaving.has(field) ? own[field] : row[field];
+          };
           return {
             provider: targetProvider,
             sessionId: selectedSessionId,
@@ -946,15 +1003,23 @@ export function useChatProviderState({
     };
   }, [selectedSessionId, provider, waitForSessionSaves]);
 
-  /** Adopts a confirmed native model without changing defaults or losing the session's loaded effort. */
+  /**
+   * Adopts a confirmed native model without changing defaults or losing the
+   * session's loaded effort. Also before the row has answered: the confirmed
+   * model then stands in, and the load merges its effort and permission mode.
+   */
   const syncSessionModel = useCallback((targetProvider: LLMProvider, sessionId: string, model: string) => {
-    if (selectedSessionKeyRef.current !== getSessionSelectionKey(targetProvider, sessionId)
-      || sessionSelection?.provider !== targetProvider || sessionSelection.sessionId !== sessionId
-      || sessionSelection.model === model) return;
-    sessionSelectionLoadRequestIdRef.current += 1;
+    const targetSessionKey = getSessionSelectionKey(targetProvider, sessionId);
+    if (selectedSessionKeyRef.current !== targetSessionKey) return;
+    if (sessionSelection?.provider === targetProvider && sessionSelection.sessionId === sessionId
+      && sessionSelection.model === model) return;
+    // Advance only the model generation: a read still in flight stays valid so
+    // its effort and permission mode can merge, and it keeps this model.
     sessionModelMutationIdRef.current += 1;
+    nativeModelConfirmationRef.current = { key: targetSessionKey, generation: sessionModelMutationIdRef.current };
     setSessionSelection((current) => current?.provider === targetProvider && current.sessionId === sessionId
-      ? { ...current, model } : current);
+      ? { ...current, model }
+      : { provider: targetProvider, sessionId, model, effort: null, permissionMode: null });
   }, [sessionSelection]);
 
   /**

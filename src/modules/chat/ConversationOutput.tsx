@@ -1,6 +1,10 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { ChatMessage, WorkerConversationMessage } from '@/shared/types';
+import {
+  READ_ONLY_TRANSCRIPT_SESSION,
+  TranscriptSessionContext,
+} from '@/modules/chat/context/TranscriptSessionContext';
 import MessageComponent from '@/modules/chat/transcript/MessageComponent';
 import ToolGroupContainer from '@/modules/chat/transcript/ToolGroupContainer';
 import { getIntrinsicMessageKey } from '@/modules/chat/utils/messageKeys';
@@ -197,76 +201,78 @@ export const ConversationOutput = memo(function ConversationOutput({
   const returnToNewest = useCallback(() => applyFollow(true), [applyFollow]);
 
   return (
-    <div
-      ref={rootRef}
-      className={
-        scrollContainer
-          ? 'px-3 py-3'
-          : 'h-full overflow-y-auto px-3 py-3'
-      }
-    >
-      <div ref={contentRef} className="space-y-3">
-        {groupedMessages.length === 0 && (
-          <p className="text-xs text-muted-foreground">还没有对话输出。</p>
-        )}
-        {(() => {
-          // Mirrors ChatMessagesPane: a row's `prevMessage` is the previous rendered row, and a
-          // group hands its first child the row before the group.
-          let prevMessage: ChatMessage | null = null;
+    <TranscriptSessionContext.Provider value={READ_ONLY_TRANSCRIPT_SESSION}>
+      <div
+        ref={rootRef}
+        className={
+          scrollContainer
+            ? 'px-3 py-3'
+            : 'h-full overflow-y-auto px-3 py-3'
+        }
+      >
+        <div ref={contentRef} className="space-y-3">
+          {groupedMessages.length === 0 && (
+            <p className="text-xs text-muted-foreground">还没有对话输出。</p>
+          )}
+          {(() => {
+            // Mirrors ChatMessagesPane: a row's `prevMessage` is the previous rendered row, and a
+            // group hands its first child the row before the group.
+            let prevMessage: ChatMessage | null = null;
 
-          return groupedMessages.map((item) => {
-            if (isToolGroupItem(item)) {
-              const groupPrevMessage = prevMessage;
-              prevMessage = item.messages[item.messages.length - 1] ?? prevMessage;
+            return groupedMessages.map((item) => {
+              if (isToolGroupItem(item)) {
+                const groupPrevMessage = prevMessage;
+                prevMessage = item.messages[item.messages.length - 1] ?? prevMessage;
+
+                return (
+                  <ToolGroupContainer
+                    key={`tool-group-${getGroupedMessageKey(item.messages[0])}`}
+                    group={item}
+                    prevMessage={groupPrevMessage}
+                    createDiff={createDiff}
+                    getMessageKey={getGroupedMessageKey}
+                    showThinking={showThinking}
+                    showRawParameters={showRawParameters}
+                    // Worker rows carry no native time, so their expanded tools draw none either.
+                    showTimestamp={false}
+                    provider={provider}
+                  />
+                );
+              }
+
+              const messagePrevMessage = prevMessage;
+              prevMessage = item;
 
               return (
-                <ToolGroupContainer
-                  key={`tool-group-${getGroupedMessageKey(item.messages[0])}`}
-                  group={item}
-                  prevMessage={groupPrevMessage}
+                <MessageComponent
+                  key={getGroupedMessageKey(item)}
+                  message={item}
+                  prevMessage={messagePrevMessage}
                   createDiff={createDiff}
-                  getMessageKey={getGroupedMessageKey}
+                  provider={provider}
+                  // A Worker transcript is read-only: no edit, fork or permission controls are possible.
                   showThinking={showThinking}
                   showRawParameters={showRawParameters}
-                  // Worker rows carry no native time, so their expanded tools draw none either.
+                  // Rows have no native time, so the shared footer draws none rather than a placeholder.
                   showTimestamp={false}
-                  provider={provider}
                 />
               );
-            }
-
-            const messagePrevMessage = prevMessage;
-            prevMessage = item;
-
-            return (
-              <MessageComponent
-                key={getGroupedMessageKey(item)}
-                message={item}
-                prevMessage={messagePrevMessage}
-                createDiff={createDiff}
-                provider={provider}
-                // A Worker transcript is read-only: no edit, fork or permission controls are possible.
-                showThinking={showThinking}
-                showRawParameters={showRawParameters}
-                // Rows have no native time, so the shared footer draws none rather than a placeholder.
-                showTimestamp={false}
-              />
-            );
-          });
-        })()}
-        {/* Sticky in the flow, so the control sits at the bottom of whichever element scrolls. */}
-        {!following && (
-          <div className="sticky bottom-2 flex justify-end">
-            <button
-              type="button"
-              onClick={returnToNewest}
-              className="rounded-md border border-border bg-background px-3 py-1 text-xs text-foreground shadow-sm hover:bg-muted"
-            >
-              回到最新
-            </button>
-          </div>
-        )}
+            });
+          })()}
+          {/* Sticky in the flow, so the control sits at the bottom of whichever element scrolls. */}
+          {!following && (
+            <div className="sticky bottom-2 flex justify-end">
+              <button
+                type="button"
+                onClick={returnToNewest}
+                className="rounded-md border border-border bg-background px-3 py-1 text-xs text-foreground shadow-sm hover:bg-muted"
+              >
+                回到最新
+              </button>
+            </div>
+          )}
+        </div>
       </div>
-    </div>
+    </TranscriptSessionContext.Provider>
   );
 });

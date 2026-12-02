@@ -18,6 +18,7 @@ import { ToolStatusBadge } from '@/modules/chat/tools/ToolStatusBadge';
 import { DiffStatsBadge } from '@/modules/chat/tools/DiffStatsBadge';
 import { parseToolPayload, summarizeDiff } from '@/modules/chat/utils/messageTransforms';
 import { PluginToolRenderer, findToolRendererPlugin, useOptionalPlugins } from '@/modules/plugins';
+import { useIsTranscriptReadOnly } from '@/modules/chat/context/TranscriptSessionContext';
 
 type ToolRendererProps = {
   toolName: string;
@@ -110,10 +111,15 @@ export const ToolRenderer: React.FC<ToolRendererProps> = memo(({
     [mode, toolResult, reportedStatus],
   );
 
+  // Embedded viewers (SessionOutput, ConversationOutput) mark their subtree read-only, so a tool
+  // plugin can never mount there and read the main chat's route session or its change actions.
+  const isReadOnlyTranscript = useIsTranscriptReadOnly();
   const plugins = useOptionalPlugins();
   const rendererPlugin = useMemo(
-    () => (disablePluginRenderer ? null : findToolRendererPlugin(plugins, toolName)),
-    [disablePluginRenderer, plugins, toolName],
+    () => (disablePluginRenderer || isReadOnlyTranscript
+      ? null
+      : findToolRendererPlugin(plugins, toolName)),
+    [disablePluginRenderer, isReadOnlyTranscript, plugins, toolName],
   );
 
   const handleAction = useCallback(() => {

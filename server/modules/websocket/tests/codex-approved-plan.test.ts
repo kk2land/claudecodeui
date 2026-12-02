@@ -114,10 +114,16 @@ function lastFrame(frames: AnyRecord[]): AnyRecord | undefined {
 
 test('a valid plan on a new Codex target runs natively and saves its route', async () => {
   await harness('codex', {}, async (h) => {
+    // A legacy handoff target was created by a POST without a mode; its send
+    // carries the mode the user chose in the source conversation.
     h.send({
       type: 'chat.send',
       content: 'run the plan',
-      options: { clientMessageId: 'client-plan-1', approvedPlan: { markdown: MARKDOWN } },
+      options: {
+        clientMessageId: 'client-plan-1',
+        permissionMode: 'acceptEdits',
+        approvedPlan: { markdown: MARKDOWN },
+      },
     });
     await settle();
 
@@ -129,6 +135,11 @@ test('a valid plan on a new Codex target runs natively and saves its route', asy
     assert.equal(settings.runtime, 'app-server', 'the target switches to the native runtime');
     assert.equal(settings.mode, 'default');
     assert.equal(settings.modelSelection, undefined);
+    assert.equal(
+      sessionsDb.getSessionById(h.sessionId)?.permission_mode,
+      'acceptEdits',
+      'the handoff mode is saved for the new session',
+    );
   });
 });
 

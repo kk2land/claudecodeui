@@ -415,6 +415,61 @@ test('permission mode is persisted per session and seeds the project selection',
   });
 });
 
+test('project selection answers for the opened directory with its recorded Codex selection', async () => {
+  const previousRuntime = process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+  // The SDK runtime never submits a native model, so stored rows answer as-is.
+  process.env.CLOUDCLI_CODEX_RUNTIME_MODE = 'sdk';
+  try {
+    await withProviderServer(async (baseUrl, workspacePath) => {
+      const otherWorkspace = path.join(workspacePath, 'other-project');
+      sessionsDb.createAppSession('alpha-session', 'codex', workspacePath);
+      sessionsDb.createAppSession('beta-session', 'codex', otherWorkspace);
+      const post = (sessionId: string, route: string, body: Record<string, string>) => fetch(
+        `${baseUrl}/api/providers/codex/sessions/${sessionId}/${route}`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) },
+      );
+      assert.equal((await post('alpha-session', 'active-model', { model: 'gpt-5.4' })).status, 200);
+      assert.equal((await post('alpha-session', 'active-effort', { effort: 'high' })).status, 200);
+      assert.equal(
+        (await post('alpha-session', 'active-permission-mode', { permissionMode: 'acceptEdits' })).status,
+        200,
+      );
+      assert.equal((await post('beta-session', 'active-model', { model: 'gpt-5.3-codex' })).status, 200);
+      assert.equal(
+        (await post('beta-session', 'active-permission-mode', { permissionMode: 'bypassPermissions' })).status,
+        200,
+      );
+
+      const selection = async (projectPath: string) => {
+        const response = await fetch(
+          `${baseUrl}/api/providers/codex/project-selection?workspacePath=${encodeURIComponent(projectPath)}`,
+        );
+        assert.equal(response.status, 200);
+        return (await response.json() as { data: Record<string, unknown> }).data;
+      };
+
+      assert.deepEqual(await selection(workspacePath), {
+        provider: 'codex',
+        model: 'gpt-5.4',
+        effort: 'high',
+        permissionMode: 'acceptEdits',
+      });
+      assert.deepEqual(await selection(otherWorkspace), {
+        provider: 'codex',
+        model: 'gpt-5.3-codex',
+        effort: null,
+        permissionMode: 'bypassPermissions',
+      });
+    });
+  } finally {
+    if (previousRuntime === undefined) {
+      delete process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+    } else {
+      process.env.CLOUDCLI_CODEX_RUNTIME_MODE = previousRuntime;
+    }
+  }
+});
+
 test('model routes expose immutable defaults and full custom model CRUD', async () => {
   await withProviderServer(async (baseUrl) => {
     const initialResponse = await fetch(`${baseUrl}/api/providers/codex/models`);

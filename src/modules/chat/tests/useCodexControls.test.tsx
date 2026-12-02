@@ -48,8 +48,12 @@ test('the first remote model selection allocates a session and survives navigati
   }), { initialProps: { sessionId: null as string | null } });
 
   await act(async () => { await hook.result.current.control({ action: 'model-provider', ...modelSelection }); });
-  expect(create).toHaveBeenCalledExactlyOnceWith({ provider: 'codex', projectPath: '/project', initialMessage: '' });
-  expect(established).toHaveBeenCalledWith('remote-model-session', expect.objectContaining({ provider: 'codex', project }));
+  expect(create).toHaveBeenCalledExactlyOnceWith({
+    provider: 'codex', projectPath: '/project', initialMessage: '', model: 'builtin-model',
+  });
+  expect(established).toHaveBeenCalledWith('remote-model-session', expect.objectContaining({
+    provider: 'codex', project, selection: { model: 'builtin-model' }, newSessionTrigger: undefined,
+  }));
   expect(send).toHaveBeenCalledWith(expect.objectContaining({
     sessionId: 'remote-model-session', control: { action: 'model-provider', ...modelSelection },
   }));
@@ -250,7 +254,69 @@ test.each(['mount', 'reconnect'])('reconciles persisted steer receipts on %s wit
   ]);
 });
 
-test.each(['provider', 'project'])('ignores a pending session allocation after switching %s', async (scope) => {
+test.each(['mode', 'model-provider'] as const)(
+  'snapshots model, effort, permissionMode and newSessionTrigger at allocation start for %s',
+  async (channel) => {
+    const listeners = new Set<(event: ServerEvent) => void>();
+    subscribe.mockImplementation((listener: (event: ServerEvent) => void) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    });
+    vi.spyOn(api.providers, 'capabilities').mockResolvedValue(Response.json({ success: true, data: { providers: [] } }));
+    vi.spyOn(api.user, 'drafts').mockImplementation(async () => Response.json({ drafts: [] }));
+    let finish!: (response: Response) => void;
+    const create = vi.spyOn(api.providers, 'createSession').mockImplementation(() => new Promise<Response>((resolve) => {
+      finish = resolve;
+    }));
+    const send = vi.fn((message) => queueMicrotask(() => {
+      for (const listener of listeners) listener({
+        kind: 'control_result', sessionId: message.sessionId, requestId: message.requestId, ok: true,
+      } as ServerEvent);
+    }));
+    const established = vi.fn();
+    const project = { projectId: 'project', fullPath: '/project' } as Project;
+    const initialOptions = {
+      model: 'gpt-5.4', effort: 'high', permissionMode: 'acceptEdits', unrelated: 'ignored',
+    };
+    const hook = renderHook(({ options }: { options: Record<string, unknown> }) => useCodexControls({
+      enabled: true, sessionId: null, project, newSessionTrigger: 3, options,
+      sendMessage: send, onSessionEstablished: established,
+    }), { initialProps: { options: initialOptions as Record<string, unknown> } });
+
+    let pendingAllocation!: Promise<unknown>;
+    act(() => {
+      pendingAllocation = channel === 'mode'
+        ? hook.result.current.control({ action: 'mode', mode: 'plan' })
+        : hook.result.current.control({
+          action: 'model-provider', modelProvider: 'gateway', model: 'gateway/new-model',
+        });
+    });
+
+    expect(create).toHaveBeenCalledExactlyOnceWith({
+      provider: 'codex', projectPath: '/project', initialMessage: '',
+      model: 'gpt-5.4', effort: 'high', permissionMode: 'acceptEdits',
+    });
+
+    // Updating options mid-flight must not change the selection reported for this allocation.
+    hook.rerender({ options: { model: 'other-model', effort: 'low', permissionMode: 'default' } });
+
+    await act(async () => {
+      finish(Response.json({ success: true, data: { sessionId: `created-${channel}`, sessionName: 'Snapshot Chat' } }));
+      await pendingAllocation;
+    });
+
+    expect(established).toHaveBeenCalledExactlyOnceWith(`created-${channel}`, {
+      provider: 'codex',
+      project,
+      summary: 'Snapshot Chat',
+      selection: { model: 'gpt-5.4', effort: 'high', permissionMode: 'acceptEdits' },
+      newSessionTrigger: 3,
+    });
+    hook.unmount();
+  },
+);
+
+test.each(['provider', 'project', 'newSessionTrigger'] as const)('ignores a pending session allocation after switching %s', async (scope) => {
   const listeners = new Set<(event: ServerEvent) => void>();
   subscribe.mockImplementation((listener: (event: ServerEvent) => void) => {
     listeners.add(listener);
@@ -265,13 +331,17 @@ test.each(['provider', 'project'])('ignores a pending session allocation after s
     for (const listener of listeners) listener({ kind: 'control_result', sessionId: message.sessionId,
       requestId: message.requestId, ok: true } as ServerEvent);
   }));
-  const hook = renderHook(({ enabled, projectId }: { enabled: boolean; projectId: string }) => useCodexControls({
-    enabled, sessionId: null, project: { projectId, fullPath: `/${projectId}` } as Project,
-    options: {}, sendMessage: send, onSessionEstablished: established,
-  }), { initialProps: { enabled: true, projectId: 'first' } });
+  const hook = renderHook(({ enabled, projectId, newSessionTrigger }: { enabled: boolean; projectId: string; newSessionTrigger: number }) => useCodexControls({
+    enabled, sessionId: null, project: { projectId, fullPath: `/${projectId}` } as Project, newSessionTrigger,
+    options: { model: 'gpt-5.4', effort: 'high', permissionMode: 'default' }, sendMessage: send, onSessionEstablished: established,
+  }), { initialProps: { enabled: true, projectId: 'first', newSessionTrigger: 0 } });
   let outcome!: Promise<unknown>;
   act(() => { outcome = hook.result.current.control({ action: 'mode', mode: 'plan' }).catch((error) => error); });
-  hook.rerender({ enabled: scope !== 'provider', projectId: scope === 'project' ? 'second' : 'first' });
+  hook.rerender({
+    enabled: scope !== 'provider',
+    projectId: scope === 'project' ? 'second' : 'first',
+    newSessionTrigger: scope === 'newSessionTrigger' ? 1 : 0,
+  });
   const pendingAfterSwitch = hook.result.current.pending;
   await act(async () => {
     finish(Response.json({ success: true, data: { sessionId: 'stale-session' } }));
@@ -283,6 +353,65 @@ test.each(['provider', 'project'])('ignores a pending session allocation after s
   expect(await outcome).toBeInstanceOf(Error);
   expect(established).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
+});
+
+test('starting a New Session allocates a fresh session and a stale response cannot clear its pending state', async () => {
+  const listeners = new Set<(event: ServerEvent) => void>();
+  subscribe.mockImplementation((listener: (event: ServerEvent) => void) => {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  });
+  vi.spyOn(api.providers, 'capabilities').mockResolvedValue(Response.json({ success: true, data: { providers: [] } }));
+  vi.spyOn(api.user, 'drafts').mockImplementation(async () => Response.json({ drafts: [] }));
+  const completions: Array<(response: Response) => void> = [];
+  const create = vi.spyOn(api.providers, 'createSession').mockImplementation(() => new Promise<Response>((resolve) => { completions.push(resolve); }));
+  const established = vi.fn();
+  const send = vi.fn((message) => queueMicrotask(() => {
+    for (const listener of listeners) listener({ kind: 'control_result', sessionId: message.sessionId,
+      requestId: message.requestId, ok: true } as ServerEvent);
+  }));
+  const project = { projectId: 'project', fullPath: '/project' } as Project;
+  const hook = renderHook(({ newSessionTrigger, options }: { newSessionTrigger: number; options: Record<string, unknown> }) => useCodexControls({
+    enabled: true, sessionId: null, project, newSessionTrigger, options, sendMessage: send, onSessionEstablished: established,
+  }), { initialProps: { newSessionTrigger: 0, options: { model: 'first-model', effort: 'low', permissionMode: 'default' } as Record<string, unknown> } });
+
+  let first!: Promise<unknown>;
+  let second!: Promise<unknown>;
+  act(() => { first = hook.result.current.control({ action: 'mode', mode: 'plan' }).catch((error) => error); });
+  hook.rerender({ newSessionTrigger: 1, options: { model: 'second-model', effort: 'high', permissionMode: 'acceptEdits' } });
+  const pendingAfterNewSession = hook.result.current.pending;
+  act(() => { second = hook.result.current.control({ action: 'mode', mode: 'plan' }).catch((error) => error); });
+  await act(async () => {
+    completions[0](Response.json({ success: true, data: { sessionId: 'stale-session' } }));
+    await first;
+  });
+  const pendingAfterStaleResponse = hook.result.current.pending;
+  await act(async () => {
+    completions[1]?.(Response.json({ success: true, data: { sessionId: 'current-session', sessionName: 'Second Chat' } }));
+    await second;
+  });
+  hook.unmount();
+
+  expect(pendingAfterNewSession).toBe(false);
+  expect(create).toHaveBeenCalledTimes(2);
+  expect(create).toHaveBeenNthCalledWith(1, {
+    provider: 'codex', projectPath: '/project', initialMessage: '',
+    model: 'first-model', effort: 'low', permissionMode: 'default',
+  });
+  expect(create).toHaveBeenNthCalledWith(2, {
+    provider: 'codex', projectPath: '/project', initialMessage: '',
+    model: 'second-model', effort: 'high', permissionMode: 'acceptEdits',
+  });
+  expect(await first).toBeInstanceOf(Error);
+  expect(pendingAfterStaleResponse).toBe(true);
+  expect(established).toHaveBeenCalledExactlyOnceWith('current-session', {
+    provider: 'codex',
+    project,
+    summary: 'Second Chat',
+    selection: { model: 'second-model', effort: 'high', permissionMode: 'acceptEdits' },
+    newSessionTrigger: 1,
+  });
+  expect(send.mock.calls.map(([message]) => message.sessionId)).toEqual(['current-session']);
 });
 
 test('returning to Codex allocates a fresh session and a stale response cannot clear its pending state', async () => {
