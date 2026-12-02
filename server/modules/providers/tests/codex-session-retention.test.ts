@@ -39,7 +39,7 @@ function thread(id: string, source: unknown, age: number, extra: Record<string, 
 test('retention covers every source and archive page, uses native recency, and removes only successful app mappings', async (t) => {
   const pages = [
     [thread('old-cli', 'cli', 31), thread('recently-opened', 'vscode', 1),
-      thread('old-exec', 'exec', 8), thread('exec-boundary', 'exec', 7),
+      thread('old-exec', 'exec', 8), thread('exec-boundary', 'exec', 3),
       thread('interactive-boundary', 'appServer', 30)],
     [thread('fallback-null', 'cli', 1, { recencyAt: null }),
       thread('fallback-missing', 'unknown', 1, { recencyAt: undefined }),
@@ -105,7 +105,7 @@ test('retention covers every source and archive page, uses native recency, and r
   }
 });
 
-test('retention exempts only the exact Magpie Worker marker from the host policy', async (t) => {
+test('retention protects an exact Magpie marker while a Worker record still references it', async (t) => {
   const workerFile = path.join(root, 'native-worker.jsonl');
   const plainFile = path.join(root, 'plain-vscode.jsonl');
   const meta = (threadSource: string) => JSON.stringify({
@@ -114,16 +114,19 @@ test('retention exempts only the exact Magpie Worker marker from the host policy
   await writeFile(workerFile, meta(CODEX_MAGPIE_WORKER_SESSION_SOURCE));
   await writeFile(plainFile, meta('vscode'));
 
-  const pages = [[
-    thread('indexed-worker', 'vscode', 31),
+  const page = [
+    // The native list can report an ordinary source while the app index already
+    // recorded the exact marker; either exact marker must win.
+    thread('indexed-worker', 'vscode', 31, { threadSource: 'vscode' }),
     thread('listed-worker', 'vscode', 31, { threadSource: CODEX_MAGPIE_WORKER_SESSION_SOURCE }),
     thread('native-worker', 'vscode', 31, { path: workerFile }),
+    thread('unindexed-normal', 'vscode', 31, { path: plainFile }),
     thread('active-native-worker', 'vscode', 31, { path: workerFile, status: { type: 'active' } }),
     thread('recent-native-worker', 'vscode', 1, { path: workerFile }),
     thread('indexed-normal', 'vscode', 31),
     thread('listed-normal', 'vscode', 31, { threadSource: 'vscode', path: plainFile }),
     thread('near-marker', 'vscode', 31, { threadSource: CODEX_MAGPIE_WORKER_SESSION_SOURCE + '-other' }),
-  ], []];
+  ];
   const indexedWorker = sessionsDb.createSession('indexed-worker', 'codex', root, 'Worker', undefined, undefined,
     path.join(root, 'indexed-worker.jsonl'), 'vscode');
   sessionsDb.setSessionSource(indexedWorker, CODEX_MAGPIE_WORKER_SESSION_SOURCE);
@@ -137,21 +140,144 @@ test('retention exempts only the exact Magpie Worker marker from the host policy
   }) as typeof fs.createReadStream);
   const deleted: string[] = [];
   t.mock.method(codexAppServerTransport, 'request', async (method: string, params: Record<string, unknown>) => {
-    if (method === 'thread/list') return { data: params.archived ? [] : pages[0], nextCursor: null };
+    if (method === 'thread/list') return { data: params.archived ? [] : page, nextCursor: null };
+    assert.equal(method, 'thread/delete');
+    deleted.push(params.threadId as string);
+    const index = page.findIndex((item) => item.id === params.threadId);
+    if (index >= 0) page.splice(index, 1);
+    return {};
+  });
+  let workerLookups = 0;
+  const retainedWorkerIds = async () => {
+    workerLookups++;
+    return new Set(['indexed-worker', 'listed-worker', 'native-worker']);
+  };
+
+  const result = await cleanupExpiredCodexSessions(NOW, new Set(), retainedWorkerIds);
+  assert.deepEqual(result, {
+    exec: { deleted: 0, skipped: 0, failed: 0 },
+    other: { deleted: 4, skipped: 5, failed: 0 },
+  });
+  assert.deepEqual(deleted.sort(), ['indexed-normal', 'listed-normal', 'near-marker', 'unindexed-normal'].sort());
+  assert.deepEqual(opened, [workerFile, plainFile],
+    'only unknown-source candidates older than 3 days read their rollout header');
+  assert.equal(workerLookups, 1, 'one Worker reference lookup covers every expired Worker candidate');
+  assert.ok(sessionsDb.getSessionById('indexed-worker'));
+  assert.equal(sessionsDb.getSessionById('indexed-normal'), null);
+
+  // Removing the references makes the exact marker expire like any other
+  // unreferenced Worker session; ordinary Codex rows keep their 30-day window.
+  const afterRemoval = await cleanupExpiredCodexSessions(NOW + DAY, new Set(), async () => {
+    workerLookups++;
+    return new Set();
+  });
+  assert.deepEqual(afterRemoval, {
+    exec: { deleted: 0, skipped: 0, failed: 0 },
+    other: { deleted: 3, skipped: 2, failed: 0 },
+  });
+  assert.deepEqual(deleted.sort(), [
+    'indexed-normal', 'listed-normal', 'near-marker', 'unindexed-normal',
+    'indexed-worker', 'listed-worker', 'native-worker',
+  ].sort());
+  assert.equal(workerLookups, 2);
+  assert.equal(sessionsDb.getSessionById('indexed-worker'), null);
+});
+
+test('retention keeps exactly 3 days for Worker sessions, 30 days for ordinary chats, and deletes an empty reference set', async (t) => {
+  const page = [
+    thread('worker-marker', 'vscode', 4, { threadSource: CODEX_MAGPIE_WORKER_SESSION_SOURCE }),
+    thread('worker-boundary', 'vscode', 3, { threadSource: CODEX_MAGPIE_WORKER_SESSION_SOURCE }),
+    thread('exec-referenced', 'exec', 10),
+    thread('exec-unreferenced', 'exec', 10),
+    thread('normal-boundary', 'vscode', 30),
+    thread('normal-expired', 'vscode', 31),
+  ];
+  t.mock.method(codexAppServerTransport, 'request', async (method: string, params: Record<string, unknown>) => {
+    if (method === 'thread/list') return { data: params.archived ? [] : page, nextCursor: null };
+    assert.equal(method, 'thread/delete');
+    const index = page.findIndex((item) => item.id === params.threadId);
+    if (index >= 0) page.splice(index, 1);
+    return {};
+  });
+  let workerLookups = 0;
+  const retainedWorkerIds = async () => {
+    workerLookups++;
+    return new Set(['worker-marker', 'exec-referenced']);
+  };
+
+  const result = await cleanupExpiredCodexSessions(NOW, new Set(), retainedWorkerIds);
+  assert.deepEqual(result, {
+    exec: { deleted: 1, skipped: 1, failed: 0 },
+    other: { deleted: 1, skipped: 3, failed: 0 },
+  });
+  assert.equal(workerLookups, 1, 'the exact 3-day boundary never triggers the Worker lookup');
+
+  // Once the Worker records are gone, an empty set is authoritative: the
+  // marker and the exec thread expire immediately, while the ordinary
+  // 30-day boundary has also just passed.
+  const emptySet = await cleanupExpiredCodexSessions(NOW + DAY, new Set(), async () => new Set());
+  assert.deepEqual(emptySet, {
+    exec: { deleted: 1, skipped: 0, failed: 0 },
+    other: { deleted: 3, skipped: 0, failed: 0 },
+  });
+  assert.deepEqual(page, []);
+});
+
+test('retention protects Magpie sessions when the Worker reference lookup fails and logs once', async (t) => {
+  const page = [
+    thread('worker-a', 'vscode', 5, { threadSource: CODEX_MAGPIE_WORKER_SESSION_SOURCE }),
+    thread('worker-b', 'vscode', 5, { threadSource: CODEX_MAGPIE_WORKER_SESSION_SOURCE }),
+    thread('exec-old', 'exec', 5),
+    thread('normal-old', 'vscode', 31),
+  ];
+  const deleted: string[] = [];
+  t.mock.method(codexAppServerTransport, 'request', async (method: string, params: Record<string, unknown>) => {
+    if (method === 'thread/list') return { data: params.archived ? [] : page, nextCursor: null };
     assert.equal(method, 'thread/delete');
     deleted.push(params.threadId as string);
     return {};
   });
-
-  const result = await cleanupExpiredCodexSessions(NOW, new Set());
-  assert.deepEqual(result, {
-    exec: { deleted: 0, skipped: 0, failed: 0 },
-    other: { deleted: 3, skipped: 5, failed: 0 },
+  const failures = t.mock.method(console, 'error', () => {});
+  let workerLookups = 0;
+  const result = await cleanupExpiredCodexSessions(NOW, new Set(), async () => {
+    workerLookups++;
+    throw new Error('Worker store unavailable');
   });
-  assert.deepEqual(deleted.sort(), ['indexed-normal', 'listed-normal', 'near-marker'].sort());
-  assert.deepEqual(opened, [workerFile], 'only the unindexed deletion candidate reads its rollout header');
-  assert.ok(sessionsDb.getSessionById('indexed-worker'));
-  assert.equal(sessionsDb.getSessionById('indexed-normal'), null);
+
+  assert.deepEqual(result, {
+    exec: { deleted: 1, skipped: 0, failed: 0 },
+    other: { deleted: 1, skipped: 2, failed: 0 },
+  });
+  assert.deepEqual(deleted.sort(), ['exec-old', 'normal-old'].sort(),
+    'only exact Magpie markers are protected without a usable Worker lookup');
+  assert.equal(workerLookups, 1, 'a failed lookup is not retried for every candidate');
+  assert.equal(failures.mock.callCount(), 1, 'a failed lookup is logged once per sweep');
+});
+
+test('retention keeps unknown rollouts on the ordinary window when the header is unreadable', async (t) => {
+  const page = [thread('unreadable', 'unknown', 5, {
+    path: path.join(root, 'missing-rollout.jsonl'),
+    threadSource: null,
+  })];
+  t.mock.method(codexAppServerTransport, 'request', async (method: string, params: Record<string, unknown>) => {
+    if (method === 'thread/list') return { data: params.archived ? [] : page, nextCursor: null };
+    assert.equal(method, 'thread/delete');
+    const index = page.findIndex((item) => item.id === params.threadId);
+    if (index >= 0) page.splice(index, 1);
+    return {};
+  });
+
+  const young = await cleanupExpiredCodexSessions(NOW, new Set());
+  assert.deepEqual(young, {
+    exec: { deleted: 0, skipped: 0, failed: 0 },
+    other: { deleted: 0, skipped: 1, failed: 0 },
+  }, 'an unreadable header must not shorten an unknown rollout to the Worker window');
+
+  const expired = await cleanupExpiredCodexSessions(NOW + 26 * DAY, new Set());
+  assert.deepEqual(expired, {
+    exec: { deleted: 0, skipped: 0, failed: 0 },
+    other: { deleted: 1, skipped: 0, failed: 0 },
+  });
 });
 
 test('a failed or malformed native list never starts a partially collected deletion sweep', async (t) => {
@@ -171,23 +297,29 @@ test('a failed or malformed native list never starts a partially collected delet
 });
 
 test('pinned app-server retains opened chats through their policy boundaries and preserves retained fork history', { timeout: 30_000 }, async (t) => {
+  const binary = process.env.CLOUDCLI_CODEX_TEST_BINARY;
   const launcher = codexAppServerTransport.status.launcherPath;
-  assert.ok(launcher, 'the pinned Codex app-server launcher must be installed');
+  assert.ok(binary || launcher, 'the pinned Codex app-server launcher must be installed');
   const home = path.join(root, 'codex-home');
   const directory = path.join(home, 'sessions', '2026', '08', '01');
   await mkdir(directory, { recursive: true });
   await writeFile(path.join(home, 'config.toml'), '');
-  const ids = { source: randomUUID(), exec: randomUUID(), archive: randomUUID(), openedCli: randomUUID(),
-    openedExec: randomUUID(), worker: randomUUID(), plainVscode: randomUUID() };
+  const ids = {
+    source: randomUUID(), exec: randomUUID(), archive: randomUUID(), openedCli: randomUUID(),
+    openedExec: randomUUID(), worker: randomUUID(), plainVscode: randomUUID(),
+    execWorker: randomUUID(), active: randomUUID(), nearMarker: randomUUID(),
+  };
   const files = new Map<string, string>();
   for (const [kind, id] of Object.entries(ids)) {
     const file = path.join(directory, 'rollout-2026-08-01T00-00-00-' + id + '.jsonl');
+    const source = kind === 'exec' || kind === 'openedExec' || kind === 'execWorker' || kind === 'active'
+      ? 'exec' : kind === 'worker' || kind === 'plainVscode' || kind === 'nearMarker' ? 'vscode' : 'cli';
     const rows = [
       { timestamp: '2026-08-01T00:00:00Z', type: 'session_meta', payload: {
         id, timestamp: '2026-08-01T00:00:00Z', cwd: root,
-        source: kind === 'exec' || kind === 'openedExec' ? 'exec' : kind === 'worker' || kind === 'plainVscode' ? 'vscode' : 'cli',
-        originator: 'retention-test', cli_version: '0.165.0', model_provider: 'openai',
+        source, originator: 'retention-test', cli_version: '0.165.0', model_provider: 'openai',
         ...(kind === 'worker' ? { thread_source: CODEX_MAGPIE_WORKER_SESSION_SOURCE } : {}),
+        ...(kind === 'nearMarker' ? { thread_source: CODEX_MAGPIE_WORKER_SESSION_SOURCE + '-other' } : {}),
       } },
       { timestamp: '2026-08-01T00:00:01Z', type: 'response_item', payload: {
         type: 'message', role: 'user', content: [{ type: 'input_text', text: 'isolated retained fork history' }],
@@ -200,7 +332,9 @@ test('pinned app-server retains opened chats through their policy boundaries and
     await utimes(file, new Date(NOW - 60 * DAY), new Date(NOW - 60 * DAY));
     files.set(id, file);
   }
-  const transport = new CodexAppServerTransport({ spawn: () => spawn(process.execPath, [launcher, 'app-server'], {
+  const command = binary || process.execPath;
+  const commandArgs = binary ? ['app-server'] : [launcher!, 'app-server'];
+  const transport = new CodexAppServerTransport({ spawn: () => spawn(command, commandArgs, {
     stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, CODEX_HOME: home },
   }), timeoutMs: 5000 });
   t.mock.method(codexAppServerTransport, 'request', transport.request.bind(transport));
@@ -225,28 +359,58 @@ test('pinned app-server retains opened chats through their policy boundaries and
     assert.equal(nativeOpened.length, 2);
     assert.ok(nativeOpened.every((item) => item.lastUsedAt < sweepAt - 30 * DAY), 'history reads leave native recency stale');
 
-    const summaries = await cleanupExpiredCodexSessions(sweepAt, new Set([fork.thread.id]));
-    assert.equal(summaries.exec.deleted, 1);
-    assert.equal(summaries.other.failed, 0);
+    // The first sweep sees Worker records for the exact Magpie marker and for
+    // an exec worker. Both stay, while ordinary expired Codex threads go.
+    let workerLookups = 0;
+    const retainedWorkerIds = async () => {
+      workerLookups++;
+      return new Set([ids.worker, ids.execWorker]);
+    };
+    const summaries = await cleanupExpiredCodexSessions(
+      sweepAt, new Set([fork.thread.id, ids.active]), retainedWorkerIds);
+    assert.deepEqual(summaries, {
+      exec: { deleted: 1, skipped: 3, failed: 0 },
+      other: { deleted: 4, skipped: 3, failed: 0 },
+    });
+    assert.equal(workerLookups, 1, 'one Worker record lookup protects every expired Worker candidate');
     const live = await codexAppServer.listThreads(false);
     const archived = await codexAppServer.listThreads(true);
     assert.ok(live.threads.some((item) => item.id === fork.thread.id));
-    assert.ok(![...live.threads, ...archived.threads].some((item) => [ids.source, ids.exec, ids.archive, ids.plainVscode].some((id) => id === item.id)));
-    assert.ok(live.threads.some((item) => item.id === ids.openedCli));
-    assert.ok(live.threads.some((item) => item.id === ids.openedExec));
-    // The exact Worker marker is exempt, while an ordinary vscode rollout from
-    // the same service still follows the host's 30-day policy.
-    assert.ok(live.threads.some((item) => item.id === ids.worker));
+    assert.ok(![...live.threads, ...archived.threads].some((item) => [ids.source, ids.exec, ids.archive, ids.plainVscode, ids.nearMarker].some((id) => id === item.id)));
+    for (const id of [ids.worker, ids.execWorker, ids.active, ids.openedCli, ids.openedExec, fork.thread.id]) {
+      assert.ok(live.threads.some((item) => item.id === id), `${id} must remain after the first sweep`);
+    }
     await stat(files.get(ids.worker)!);
+    await stat(files.get(ids.execWorker)!);
     await assert.rejects(stat(files.get(ids.exec)!), { code: 'ENOENT' });
     await assert.rejects(stat(files.get(ids.plainVscode)!), { code: 'ENOENT' });
-    const retained = await transport.request('thread/read', { threadId: fork.thread.id, includeTurns: true });
-    assert.ok(JSON.stringify(retained).includes('isolated retained fork history'));
+    await assert.rejects(stat(files.get(ids.nearMarker)!), { code: 'ENOENT' });
 
-    // Persisted app opens retain each source through its exact policy boundary.
-    await cleanupExpiredCodexSessions(sweepAt + 7 * DAY, new Set([fork.thread.id]));
+    // Removing the Worker references lets both native sessions expire; the
+    // app-opened chats still respect their later policy boundaries.
+    const removed = await cleanupExpiredCodexSessions(
+      sweepAt + DAY, new Set([fork.thread.id, ids.active]), async () => new Set());
+    assert.deepEqual(removed, {
+      exec: { deleted: 1, skipped: 2, failed: 0 },
+      other: { deleted: 1, skipped: 2, failed: 0 },
+    });
+    await assert.rejects(stat(files.get(ids.worker)!), { code: 'ENOENT' });
+    await assert.rejects(stat(files.get(ids.execWorker)!), { code: 'ENOENT' });
+
+    // A thread in the host's active set is protected until that set changes.
+    const activeRemoved = await cleanupExpiredCodexSessions(
+      sweepAt + 2 * DAY, new Set([fork.thread.id]), async () => new Set());
+    assert.deepEqual(activeRemoved, {
+      exec: { deleted: 1, skipped: 1, failed: 0 },
+      other: { deleted: 0, skipped: 2, failed: 0 },
+    });
+    await assert.rejects(stat(files.get(ids.active)!), { code: 'ENOENT' });
+
+    // Persisted app opens retain each source through its exact policy boundary:
+    // exec/Magpie use 3 days, ordinary Codex chats use 30.
+    await cleanupExpiredCodexSessions(sweepAt + 3 * DAY, new Set([fork.thread.id]));
     await stat(files.get(ids.openedExec)!);
-    await cleanupExpiredCodexSessions(sweepAt + 7 * DAY + 1, new Set([fork.thread.id]));
+    await cleanupExpiredCodexSessions(sweepAt + 3 * DAY + 1, new Set([fork.thread.id]));
     await assert.rejects(stat(files.get(ids.openedExec)!), { code: 'ENOENT' });
     assert.equal(sessionsDb.getSessionById('app-openedExec'), null);
     await cleanupExpiredCodexSessions(sweepAt + 30 * DAY, new Set([fork.thread.id]));
@@ -255,7 +419,8 @@ test('pinned app-server retains opened chats through their policy boundaries and
     await assert.rejects(stat(files.get(ids.openedCli)!), { code: 'ENOENT' });
 
     // New paginated forks borrow a prefix instead of copying it. Native delete
-    // must be allowed to refuse removing that prefix while the child is kept.
+    // must be allowed to refuse removing that prefix while the child is kept;
+    // the sweep records the failure and leaves both rollouts intact.
     const paginated = await transport.request('thread/start', { cwd: root, historyMode: 'paginated' });
     await transport.request('thread/inject_items', { threadId: paginated.thread.id, items: [
       { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'paginated retained history' }] },
@@ -263,10 +428,15 @@ test('pinned app-server retains opened chats through their policy boundaries and
     const referenceFork = await transport.request('thread/fork', { threadId: paginated.thread.id, cwd: root });
     await transport.request('thread/unsubscribe', { threadId: referenceFork.thread.id });
     await transport.request('thread/unsubscribe', { threadId: paginated.thread.id });
+    await transport.request('thread/archive', { threadId: paginated.thread.id });
     const header = JSON.parse((await readFile(referenceFork.thread.path, 'utf8')).split('\n')[0]);
     assert.equal(header.payload.history_base.thread_id, paginated.thread.id);
-    await assert.rejects(codexAppServer.deleteThread(paginated.thread.id), /forked history still references it/);
-    await stat(paginated.thread.path);
+    const refused = await cleanupExpiredCodexSessions(
+      sweepAt + 30 * DAY + 2, new Set([fork.thread.id, referenceFork.thread.id]), async () => new Set());
+    assert.equal(refused.other.failed, 1, 'a native refusal is reported as a failed deletion');
+    const archivedAfter = await codexAppServer.listThreads(true);
+    assert.ok(archivedAfter.threads.some((item) => item.id === paginated.thread.id),
+      'the refused parent rollout must survive the failed deletion');
     const readable = await transport.request('thread/read', { threadId: referenceFork.thread.id });
     assert.equal(readable.thread.id, referenceFork.thread.id);
   } finally {

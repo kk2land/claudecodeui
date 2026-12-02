@@ -373,12 +373,14 @@ on the next sweep. Shutdown clears the timer and drains any running sweep before
 closing provider runtimes.
 
 Codex retention lists every source and both archived states through the existing
-app-server connection. It retains `exec` threads for 7 days and all other sources
-for 30 days. The app records `last_opened_at` on Codex state and first-page
-history reads, including SDK chats and cached history. Retention uses the later
-of that persisted open time and native `recencyAt` (falling back to `updatedAt`);
-native history reads and resumes alone do not update recency. Opens are recorded
-from this version onward; existing rows without an open time use native timestamps.
+app-server connection. It retains `exec` threads and exact Magpie Worker sessions
+for 3 days and all other sources for 30 days; a Worker run record that still
+references a native session protects it. The app records `last_opened_at` on
+Codex state and first-page history reads, including SDK chats and cached history.
+Retention uses the later of that persisted open time and native `recencyAt`
+(falling back to `updatedAt`); native history reads and resumes alone do not
+update recency. Opens are recorded from this version onward; existing rows
+without an open time use native timestamps.
 Native `thread/delete` owns file deletion and fork bookkeeping; only successful
 deletions remove the corresponding app index and history-cache entry.
 Codex can reject deleting a parent whose history is still referenced by a kept
@@ -389,7 +391,7 @@ lifetime this server owns. The scanners preserve lock files and do not traverse
 symlink entries.
 
 The Worker plugin independently expires the native session files of the child
-engines it launches (DSH and Pi) after 3 days, once at plugin startup and then
+engines it launches (Pi and AGY) after 3 days, once at plugin startup and then
 every 24 hours, including the legacy external session roots. Its configurable
 task-history retention remains separate.
 

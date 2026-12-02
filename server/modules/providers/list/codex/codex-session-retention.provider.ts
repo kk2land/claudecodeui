@@ -1,13 +1,19 @@
 import { CODEX_MAGPIE_WORKER_SESSION_SOURCE, sessionsDb } from '@/modules/database/index.js';
 import { codexAppServer } from '@/modules/providers/list/codex/codex-app-server.client.js';
 import { sessionHistoryCache } from '@/modules/providers/services/session-history-cache.service.js';
-import { extractFirstValidJsonlData, type SessionRetentionSummary } from '@/shared/index.js';
+import {
+  WORKER_NATIVE_SESSION_RETENTION_MS,
+  extractFirstValidJsonlData,
+  type SessionRetentionSummary,
+} from '@/shared/index.js';
+
+/** Interactive Codex sessions that no Worker owns keep the original 30-day window. */
+const INTERACTIVE_SESSION_RETENTION_MS = 30 * 86_400_000;
 
 /**
- * Reads only the first session metadata row. Retention calls this only for an
- * unindexed thread that would otherwise be deleted, when `thread/list` cannot
- * expose the persisted `threadSource`; it matches the field the synchronizer
- * indexes without loading the full native thread.
+ * Reads only the first session metadata row. Retention calls this only when
+ * neither `thread/list` nor the app index exposes a source; it matches the field
+ * the synchronizer indexes without loading the full native thread.
  */
 async function rolloutHasMagpieWorkerSource(filePath: string | null): Promise<boolean> {
   if (!filePath) return false;
@@ -21,8 +27,21 @@ async function rolloutHasMagpieWorkerSource(filePath: string | null): Promise<bo
   return meta?.threadSource === CODEX_MAGPIE_WORKER_SESSION_SOURCE;
 }
 
-/** The daily maintenance service supplies known active native ids, including SDK runs. */
-export async function cleanupExpiredCodexSessions(now: number, activeSessionIds: ReadonlySet<string>) {
+/**
+ * The daily maintenance service supplies known active native ids, including SDK runs.
+ *
+ * `readRetainedCodexWorkerSessionIds` reports the native sessions still referenced
+ * by Worker run records. It is consulted at most once per sweep, and only when an
+ * expired `exec` or exact Magpie marker candidate could actually be deleted. A
+ * missing callback, a null result, or a lookup failure protects the Magpie thread
+ * (the Worker owns that rollout) while ordinary Codex scanning continues; an
+ * `exec` thread keeps the previous non-Worker deadline, now the same 3 days.
+ */
+export async function cleanupExpiredCodexSessions(
+  now: number,
+  activeSessionIds: ReadonlySet<string>,
+  readRetainedCodexWorkerSessionIds?: () => Promise<ReadonlySet<string> | null>,
+) {
   const summaries = {
     exec: { deleted: 0, skipped: 0, failed: 0 } satisfies SessionRetentionSummary,
     other: { deleted: 0, skipped: 0, failed: 0 } satisfies SessionRetentionSummary,
@@ -39,34 +58,69 @@ export async function cleanupExpiredCodexSessions(now: number, activeSessionIds:
     } while (cursor);
   }
 
+  // undefined means not read yet; null means the lookup is unavailable for this
+  // sweep; a Set is authoritative.
+  let retainedIds: ReadonlySet<string> | null | undefined;
+
   for (const thread of threads) {
     const summary = thread.isExec ? summaries.exec : summaries.other;
-    const cutoff = now - (thread.isExec ? 7 : 30) * 86_400_000;
     const indexed = sessionsDb.getSessionByProviderSessionId(thread.id, 'codex');
-    const effectiveSource = thread.threadSource ?? indexed?.session_source ?? null;
-    const isMagpieWorker = effectiveSource === CODEX_MAGPIE_WORKER_SESSION_SOURCE;
     // Native recency does not change when the app reads or resumes a thread.
     const lastUsedAt = Math.max(thread.lastUsedAt, indexed?.last_opened_at ? Date.parse(indexed.last_opened_at) : 0);
-    // A resident task keeps the native thread and its transcript: retention
-    // must not delete a thread the user still sees in the plugin. The Magpie
-    // Worker owns its rollout retention, so the host's 30-day policy must not
-    // remove that exact marker; ordinary sessions keep the original policy.
+    // Running threads, active SDK runs, resident tasks, and anything younger
+    // than the shortest window keep their transcript without extra reads. The
+    // resident lookup is short-circuited after the cheap in-memory checks.
     if (
-      isMagpieWorker
-      || thread.active
+      thread.active
       || activeSessionIds.has(thread.id)
-      || lastUsedAt >= cutoff
+      || lastUsedAt >= now - WORKER_NATIVE_SESSION_RETENTION_MS
       || sessionsDb.isProviderSessionResidentProtected('codex', thread.id)
     ) {
       summary.skipped++;
       continue;
     }
-    // Read the native header only for a thread this sweep would delete. Active,
-    // recent, resident, and already-marked threads never pay that startup I/O.
-    if (effectiveSource === null && await rolloutHasMagpieWorkerSource(thread.path)) {
+
+    // Either the native list or the app index may carry the exact marker; a
+    // known non-marker source wins over an unknown one. Only a candidate with no
+    // source at all falls back to the first session_meta row (0.169.1 cold lists).
+    const nativeSource = thread.threadSource ?? null;
+    const indexedSource = indexed?.session_source ?? null;
+    let isMagpieWorker = false;
+    if (!thread.isExec) {
+      if (nativeSource === CODEX_MAGPIE_WORKER_SESSION_SOURCE || indexedSource === CODEX_MAGPIE_WORKER_SESSION_SOURCE) {
+        isMagpieWorker = true;
+      } else if (nativeSource === null && indexedSource === null) {
+        isMagpieWorker = await rolloutHasMagpieWorkerSource(thread.path);
+      }
+    }
+    const retentionMs = thread.isExec || isMagpieWorker
+      ? WORKER_NATIVE_SESSION_RETENTION_MS
+      : INTERACTIVE_SESSION_RETENTION_MS;
+    if (lastUsedAt >= now - retentionMs) {
       summary.skipped++;
       continue;
     }
+
+    // A Worker run still references this native thread: keep it even though it
+    // is old enough to expire. Without a usable lookup, only the exact Magpie
+    // marker is protected; `exec` retains its previous non-Worker behavior.
+    if (thread.isExec || isMagpieWorker) {
+      if (retainedIds === undefined) {
+        try {
+          retainedIds = readRetainedCodexWorkerSessionIds
+            ? await readRetainedCodexWorkerSessionIds()
+            : null;
+        } catch (error) {
+          retainedIds = null;
+          console.error('[SessionRetention] Codex worker session lookup failed', { error: String(error) });
+        }
+      }
+      if (retainedIds === null ? isMagpieWorker : retainedIds.has(thread.id)) {
+        summary.skipped++;
+        continue;
+      }
+    }
+
     try {
       await codexAppServer.deleteThread(thread.id);
       if (indexed) {

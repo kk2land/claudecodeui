@@ -1,11 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { WORKER_NATIVE_SESSION_RETENTION_MS } from "../shared/contracts.js";
 import { nativeHome } from "./native.js";
 import type { WorkerStore } from "./store.js";
-
-/** Native session transcripts are independent of the one-day terminal history retention. */
-const NATIVE_SESSION_RETENTION_MS = 3 * 86_400_000;
 
 const PI_SESSION_FILE = /\.jsonl$/;
 /** AGY keeps one SQLite main database per conversation, named by its UUID. */
@@ -104,7 +102,7 @@ export function sweepNativeSessions(
     skipped: 0,
     failed: 0,
   };
-  const cutoff = options.now - NATIVE_SESSION_RETENTION_MS;
+  const cutoff = options.now - WORKER_NATIVE_SESSION_RETENTION_MS;
   const log = options.log ?? (() => {});
   for (const root of roots) {
     if (protectedRoots.has(root.directory)) continue;

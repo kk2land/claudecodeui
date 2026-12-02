@@ -56,6 +56,13 @@ export function createWorkerModule(options: {
   controlRouter: ReturnType<typeof createWorkerControlRouter>;
   initialize(): void;
   shutdown(): Promise<void>;
+  /**
+   * Retention bridge consumed by the server bootstrap before Codex native
+   * cleanup. Returns the native ids still referenced by short-retention Worker
+   * runs, or null when the plugin is disabled or cannot be started so the
+   * caller can treat that sweep as unavailable instead of deleting them.
+   */
+  readRetainedCodexWorkerSessionIds(): Promise<ReadonlySet<string> | null>;
 } {
   const hostName = options.host ?? '127.0.0.1';
   const mcpUrl = `http://${hostName}:${options.serverPort}/api/worker-mcp`;
@@ -87,6 +94,13 @@ export function createWorkerModule(options: {
     getPort: () => getPluginPort(WORKER_PLUGIN),
   });
   const controlRouter = createWorkerControlRouter(host);
+  // The retention sweep starts before plugins are ready, so this query starts
+  // the enabled plugin on demand; startup ordering must not skip the first sweep.
+  const readRetainedCodexWorkerSessionIds = async (): Promise<ReadonlySet<string> | null> => {
+    if (!isPluginEnabled(WORKER_PLUGIN)) return null;
+    if (!(await ipc.ensureReady())) return null;
+    return new Set(await ipc.request('retainedCodexWorkerSessionIds', {}));
+  };
   return {
     host,
     mcpUrl,
@@ -94,5 +108,6 @@ export function createWorkerModule(options: {
     controlRouter,
     initialize: () => host.initialize(),
     shutdown: () => host.shutdown(),
+    readRetainedCodexWorkerSessionIds,
   };
 }

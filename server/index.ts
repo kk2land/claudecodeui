@@ -461,7 +461,10 @@ async function startServer() {
 
             // Start watching the projects folder for changes
             await initializeSessionsWatcher();
-            sessionRetentionService.start();
+            // The on-demand Worker query lets the immediate sweep protect native
+            // ids referenced by short-retention Worker runs even though plugins
+            // become ready after this startup point.
+            sessionRetentionService.start(workerModule.readRetainedCodexWorkerSessionIds);
             todoRetentionService.start();
             // Resident recovery runs before the queue dispatcher releases any
             // held turn: only bindings that were running and enabled when the

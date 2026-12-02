@@ -683,6 +683,23 @@ export class WorkerStore {
       .run(home, nativeSessionId);
   }
 
+  /**
+   * Every native session id still referenced by a stored Codex or Magpie run, regardless of run
+   * status, including queued, active, unknown, and retained terminal history. Ids are trimmed,
+   * de-duplicated, and never guessed; the query reads stored run bodies only.
+   */
+  retainedCodexWorkerSessionIds(): string[] {
+    return this.db
+      .prepare(
+        `SELECT DISTINCT TRIM(json_extract(r.body, '$.nativeSessionId'))
+           FROM runs r JOIN workers w ON w.id = r.worker_id
+          WHERE json_extract(w.body, '$.type') IN ('codex', 'codex-magpie')
+            AND TRIM(json_extract(r.body, '$.nativeSessionId')) <> ''`,
+      )
+      .pluck()
+      .all() as string[];
+  }
+
   run(id: string): WorkerRun | null {
     const row = this.db
       .prepare("SELECT body FROM runs WHERE id=?")

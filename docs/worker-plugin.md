@@ -385,7 +385,9 @@ provider 会折叠进完整模型 ID，并按大小写不敏感的前缀去重�
   路径通过符号链接指向别处，则跳过该 agy 目录。
 - 旧 DSH 原生会话保留在 `CODEX_DSH_SESSIONS_ROOT`（默认 `$HOME/tmp/codex-dsh-sessions`）和插件数据目录的
   `sessions/dsh`，包括历史 generation 和 `.zstd` 文件。
-- Codex 原生会话由固定 home 下的 Codex 自行管理。
+- Codex 原生会话由宿主按 Codex 最近使用时间与 CloudCLI 最近打开时间中较晚者清理：`exec` 和精准
+  Magpie Worker 标记超过 3 天可删，普通交互会话保留 30 天，恰好到期仍保留；仍有 Worker 运行记录引用时
+  保护。原生会话清理与日志、运行记录保留默认相互独立。
 
 排队、启动、运行、停止中或状态未知的 Worker 引用的会话文件会跳过。Pi 在启动前记录文件路径。agy 从 run
 记录的 home 下定位 `conversations`，兼容把 `sessionsRoot` 存为插件占位路径的旧记录。恢复时没有会话身份的

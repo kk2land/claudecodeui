@@ -21,6 +21,12 @@ export const ACP_IDLE_TIMEOUT_DEFAULT_SECONDS = 300;
 /** Largest whole-second idle window whose milliseconds remain below Node's 2,147,483,647 ms timer limit. */
 export const ACP_IDLE_TIMEOUT_MAX_SECONDS = 2_147_483;
 
+/**
+ * How long an unreferenced native Worker session is kept before cleanup, in milliseconds. Native
+ * Pi, AGY, Codex, and Magpie sessions stay independent of the one-day terminal history retention.
+ */
+export const WORKER_NATIVE_SESSION_RETENTION_MS = 3 * 86_400_000;
+
 //----------------- WORKER IDENTITY AND STATUS ------------
 
 /**
@@ -1066,6 +1072,7 @@ export type WorkerIpcRequestPayloads = {
   claimNotifications: { ownerId: string; eventIds: string[]; batchId: string };
   settleNotifications: { batchId: string; delivery: WorkerNotificationDelivery };
   hasActiveWorkers: { ownerId: string };
+  retainedCodexWorkerSessionIds: Record<string, never>;
 };
 
 /** Fixed IPC action names. */
@@ -1081,6 +1088,7 @@ export type WorkerIpcResponseValues = {
   claimNotifications: { batchId: string; notifications: WorkerNotification[] };
   settleNotifications: { settled: true };
   hasActiveWorkers: boolean;
+  retainedCodexWorkerSessionIds: string[];
 };
 
 /**

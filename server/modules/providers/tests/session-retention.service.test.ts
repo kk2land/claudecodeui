@@ -59,26 +59,49 @@ test('the timer repeats every 24 hours from startup without duplicate initializa
   const start = new Date(2026, 9, 31, 8, 17, 43).getTime();
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: start });
   let sweeps = 0;
+  const readRetained = async () => new Set(['native-worker-short']);
+  const injected: Array<unknown> = [];
   const service = createSessionRetentionService({
     now: () => Date.now(),
-    cleanupCodex: async () => { sweeps++; return { exec: empty, other: empty }; },
+    cleanupCodex: async (_at, _active, reader) => {
+      sweeps++;
+      injected.push(reader);
+      return { exec: empty, other: empty };
+    },
   });
   try {
-    service.start();
+    service.start(readRetained);
     await settle();
     assert.equal(sweeps, 1);
+    assert.deepEqual(injected, [readRetained]);
     service.start();
     t.mock.timers.tick(86_400_000 - 1);
     assert.equal(sweeps, 1);
     t.mock.timers.tick(1);
     await settle();
     assert.equal(sweeps, 2);
+    assert.deepEqual(injected, [readRetained, readRetained]);
     t.mock.timers.tick(86_400_000);
     await settle();
     assert.equal(sweeps, 3);
+    assert.deepEqual(injected, [readRetained, readRetained, readRetained]);
     await service.close();
     t.mock.timers.tick(86_400_000);
     assert.equal(sweeps, 3);
+
+    // A later lifecycle started without a reader must not reuse the old one.
+    let restartedReader: unknown = 'sentinel';
+    const restarted = createSessionRetentionService({
+      now: () => Date.now(),
+      cleanupCodex: async (_at, _active, reader) => {
+        restartedReader = reader;
+        return { exec: empty, other: empty };
+      },
+    });
+    restarted.start();
+    await settle();
+    assert.equal(restartedReader, undefined);
+    await restarted.close();
   } finally {
     await service.close();
   }

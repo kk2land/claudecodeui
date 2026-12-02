@@ -306,6 +306,7 @@ const actions = new Set<WorkerIpcAction>([
   "claimNotifications",
   "settleNotifications",
   "hasActiveWorkers",
+  "retainedCodexWorkerSessionIds",
 ]);
 
 async function handleIpc(
@@ -355,6 +356,8 @@ async function handleIpc(
       );
     case "hasActiveWorkers":
       return service.hasActiveWorkers(payload.ownerId as string);
+    case "retainedCodexWorkerSessionIds":
+      return service.retainedCodexWorkerSessionIds();
   }
 }
 

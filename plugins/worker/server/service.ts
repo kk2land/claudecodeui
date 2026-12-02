@@ -4028,6 +4028,14 @@ export class WorkerService {
   }
 
   /**
+   * Native Codex/Magpie session ids still referenced by any stored run, read-only. The host uses
+   * them to protect those sessions from native cleanup until the last reference is pruned.
+   */
+  retainedCodexWorkerSessionIds(): string[] {
+    return this.store.retainedCodexWorkerSessionIds();
+  }
+
+  /**
    * True while ending this owner's turn can still be woken by a Worker event: a run that may
    * still notify (`unknown` is excluded because it cannot be confirmed), or an unclaimed
    * pending notification this owner would auto-wake for. Held, delivered, old-owner and

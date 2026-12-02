@@ -37,15 +37,17 @@ function seed(
   finishedAt: number | null,
   status: WorkerStatus = "completed",
   workerId = "worker-" + id,
+  type: WorkerRecord["type"] = "pi",
+  nativeSessionId: string | null = workerId,
 ) {
   const data = service.store.directory;
   const cwd = path.join(data, "worktrees", workerId);
-  const sessionsRoot = path.join(data, "sessions", "pi");
+  const sessionsRoot = path.join(data, "sessions", type === "pi" ? "pi" : type);
   const worker: WorkerRecord = {
     id: workerId,
-    type: "pi",
-    configId: "pi-default",
-    configName: "pi default",
+    type,
+    configId: type + "-default",
+    configName: type + " default",
     taskName: id,
     ownerId: "owner-1",
     parentSessionId: "parent-1",
@@ -70,8 +72,10 @@ function seed(
     timeoutSeconds: null,
     home: data,
     sessionsRoot,
-    nativeSessionId: workerId,
-    nativeSessionFile: path.join(sessionsRoot, workerId + ".jsonl"),
+    nativeSessionId,
+    nativeSessionFile: nativeSessionId?.trim()
+      ? path.join(sessionsRoot, nativeSessionId.trim() + ".jsonl")
+      : null,
     exitCode: 0,
     finalText: "result",
     error: null,
@@ -110,7 +114,7 @@ function seed(
   fs.mkdirSync(cwd, { recursive: true });
   fs.writeFileSync(path.join(cwd, "uncommitted.txt"), "work");
   fs.mkdirSync(sessionsRoot, { recursive: true });
-  fs.writeFileSync(run.nativeSessionFile!, "native session");
+  if (run.nativeSessionFile) fs.writeFileSync(run.nativeSessionFile, "native session");
   return { worker, run, logs };
 }
 
@@ -279,4 +283,48 @@ test("retention prunes only expired confirmed shared ACP guardian directories", 
   assert.equal(fs.existsSync(expiredUnconfirmed), true);
   assert.equal(fs.existsSync(missingFinal), true);
   assert.equal(fs.readFileSync(nativeSession, "utf8"), "native session");
+});
+
+test("Codex and Magpie native session references stay retained until their last stored run is pruned", (t) => {
+  const service = setup(t);
+  service.updateSettings({ concurrency: { pi: 6 }, retentionDays: 7 });
+  const seedCodex = (
+    id: string,
+    status: WorkerStatus,
+    nativeSessionId: string | null,
+    type: "codex" | "codex-magpie" | "pi" = "codex",
+    finishedAt: number | null = null,
+  ) =>
+    seed(service, id, finishedAt, status, "worker-" + id, type, nativeSessionId);
+  const ids = (): Set<string> => new Set(service.retainedCodexWorkerSessionIds());
+
+  const queued = seedCodex("codex-queued", "queued", "session-1");
+  const running = seedCodex("codex-running", "running", "session-1");
+  const unknown = seedCodex("codex-unknown", "unknown", " session-1 ");
+  const terminalCodex = seedCodex(
+    "codex-terminal", "completed", "session-2", "codex", NOW - 2 * DAY,
+  );
+  const terminalMagpie = seedCodex(
+    "magpie-terminal", "failed", "session-2", "codex-magpie", NOW - 2 * DAY,
+  );
+  seedCodex("magpie-session", "completed", "session-3", "codex-magpie", NOW - 2 * DAY);
+  seedCodex("magpie-missing", "completed", null, "codex-magpie", NOW - 2 * DAY);
+  seedCodex("codex-blank", "completed", "   ", "codex", NOW - 2 * DAY);
+  seedCodex("pi-terminal", "completed", "pi-session", "pi", NOW - 2 * DAY);
+
+  assert.deepEqual(ids(), new Set(["session-1", "session-2", "session-3"]));
+
+  // Shortening retention prunes terminal history, dropping both session-2 references at once.
+  service.updateSettings({ concurrency: { pi: 6 }, retentionDays: 1 });
+  assert.deepEqual(ids(), new Set(["session-1"]));
+  assert.equal(service.store.run(terminalCodex.run.id), null);
+  assert.equal(service.store.run(terminalMagpie.run.id), null);
+
+  // Active runs keep their shared session until the last stored reference is deleted.
+  service.store.deleteRun(running.run);
+  assert.deepEqual(ids(), new Set(["session-1"]));
+  service.store.deleteRun(unknown.run);
+  assert.deepEqual(ids(), new Set(["session-1"]));
+  service.store.deleteRun(queued.run);
+  assert.deepEqual(ids(), new Set());
 });
