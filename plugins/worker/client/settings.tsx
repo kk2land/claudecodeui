@@ -1395,7 +1395,7 @@ export function SettingsView({
         </div>
 
         <section className="worker-settings-block">
-          <div className="worker-roles worker-project-list">
+          <div className="worker-project-list">
             <span className="worker-roles-label">关闭 Worker 的项目（可多选）</span>
             <p>
               勾选并保存后，该项目的新旧会话从下一条提示词起由主会话直接处理。已派发的

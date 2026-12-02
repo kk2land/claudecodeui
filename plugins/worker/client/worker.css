@@ -1076,15 +1076,31 @@
   font-size: 12px;
   font-weight: 500;
 }
+/* The project blacklist lies flat in its settings card: the checkbox grid and title stay,
+   but no third-layer grey panel, border or padding sits inside the card. */
 .worker-project-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+  gap: 8px 10px;
+  align-content: start;
+  min-width: 0;
   max-height: 320px;
   overflow-y: auto;
+}
+.worker-project-list > .worker-roles-label {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+.worker-project-list > p,
+.worker-project-list > small {
+  grid-column: 1 / -1;
 }
 .worker-project-list > p {
   margin: 0;
   color: var(--worker-muted);
   font-size: 11.5px;
 }
+.worker-project-list small,
 .worker-roles small {
   display: block;
   color: var(--worker-muted);
