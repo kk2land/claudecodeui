@@ -390,6 +390,11 @@ test('worker entry, host IPC and MCP proxy deliver and hold real results for Cod
   assert.match(String(wakeCalls[2]!.content), /Status: completed/);
 
   // An explicit Stop pauses the live owner and cancels the active Pi run.
+  // Keep the parent busy until Stop synchronously fences the owner so a fast
+  // soft-budget reminder from the fixture run cannot legitimately wake the idle
+  // parent beforehand; clearing busy right after Stop initiates still proves
+  // the cancelled event stays held solely because the owner is paused.
+  parentBusy = true;
   const stoppedWorker = toolResult(await client.callTool({
     name: 'worker_start',
     arguments: {
@@ -407,7 +412,9 @@ test('worker entry, host IPC and MCP proxy deliver and hold real results for Cod
     })).json() as { workers: Array<{ id: string; latestRun: { status: string } | null }> };
     return current.workers.find((item) => item.id === stoppedWorker.worker.id)?.latestRun?.status;
   }, (status) => status === 'running', 10_000);
-  assert.equal(await host.bridge.stopSession('session-1', 'user-stop'), true);
+  const stopping = host.bridge.stopSession('session-1', 'user-stop');
+  parentBusy = false;
+  assert.equal(await stopping, true);
   const pausedStart = await client.callTool({
     name: 'worker_start',
     arguments: {
@@ -420,12 +427,19 @@ test('worker entry, host IPC and MCP proxy deliver and hold real results for Cod
     },
   });
   assert.equal(pausedStart.isError, true);
-  await waitFor(async () => {
+  // A stopped run may already have a held `running` progress reminder from the
+  // same run; target its exact terminal `cancelled` event through wait/retry.
+  const isStoppedTerminalNotification = (item: WorkerNotification): boolean =>
+    item.workerId === stoppedWorker.worker.id
+    && item.runId === stoppedWorker.run.id
+    && item.status === 'cancelled';
+  const heldStoppedNotification = await waitFor(async () => {
     const current = await (await fetch(`http://127.0.0.1:${ready}/state`, {
       headers: { authorization: 'Bearer plugin-ui-token' },
     })).json() as { notifications: WorkerNotification[] };
-    return current.notifications.find((item) => item.workerId === stoppedWorker.worker.id);
+    return current.notifications.find(isStoppedTerminalNotification);
   }, (notification) => notification?.delivery === 'held', 10_000);
+  assert.ok(heldStoppedNotification);
   await new Promise((resolve) => setTimeout(resolve, 800));
   assert.equal(wakeCalls.length, 3);
 
@@ -434,8 +448,9 @@ test('worker entry, host IPC and MCP proxy deliver and hold real results for Cod
   state = await (await fetch(`http://127.0.0.1:${ready}/state`, {
     headers: { authorization: 'Bearer plugin-ui-token' },
   })).json() as { notifications: WorkerNotification[] };
-  const stoppedNotification = state.notifications
-    .find((item) => item.workerId === stoppedWorker.worker.id)!;
+  const stoppedNotification = state.notifications.find(isStoppedTerminalNotification);
+  assert.ok(stoppedNotification);
+  assert.equal(stoppedNotification.id, heldStoppedNotification.id);
   assert.equal(stoppedNotification.delivery, 'held');
   const retried = await fetch(`http://127.0.0.1:${ready}/notifications/retry`, {
     method: 'POST',
@@ -446,8 +461,11 @@ test('worker entry, host IPC and MCP proxy deliver and hold real results for Cod
     body: JSON.stringify({ eventIds: [stoppedNotification.id] }),
   });
   assert.equal(retried.status, 200);
+  const retriedBody = await retried.json() as { retried: number };
+  assert.equal(retriedBody.retried, 1);
   await waitFor(() => wakeCalls.length, (count) => count === 4, 8_000);
   assert.match(String(wakeCalls[3]!.content), new RegExp(`Worker: ${stoppedWorker.worker.id}`));
+  assert.match(String(wakeCalls[3]!.content), new RegExp(`Run: ${stoppedWorker.run.id}`));
   assert.match(String(wakeCalls[3]!.content), /Status: cancelled/);
 
   await host.shutdown();

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 
 import { CodexAppServerRuntime } from '@/modules/providers/list/codex/codex-app-server.runtime.js';
 import { createCodexRuntimeRouter } from '@/modules/providers/list/codex/codex-runtime-router.provider.js';
@@ -386,11 +386,27 @@ test('a deferred Worker wake-up creates no native turn and no failed state', asy
   await h.runtime.close();
 });
 
-async function delay(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Lets the async Worker-activity query and any loaded-list RPC started by a
+ * keepalive tick settle. Microtasks drain before this setImmediate runs, so a
+ * single turn is enough even when the bridge resolves asynchronously.
+ */
+async function settleKeepalive(): Promise<void> {
+  await new Promise((resolve) => setImmediate(resolve));
 }
 
-test('thread/loaded/list keepalive runs only for this session while its Worker is active and the proxy is ready', async () => {
+/**
+ * Advances the test's mocked keepalive clock by `ms` and settles the tick. The
+ * production cadence stays untouched, but the assertions no longer race a real
+ * 20ms interval against how fast setImmediate turns resolve on a busy machine.
+ */
+async function tickKeepalive(t: TestContext, ms = 20): Promise<void> {
+  t.mock.timers.tick(ms);
+  await settleKeepalive();
+}
+
+test('thread/loaded/list keepalive runs only for this session while its Worker is active and the proxy is ready', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
   const h = harness({ keepaliveIntervalMs: 20 });
   const run = h.runtime.run('start Workers', { ...options, userTurn: true }, h.writer, h.context);
   await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
@@ -399,39 +415,42 @@ test('thread/loaded/list keepalive runs only for this session while its Worker i
   const loaded = () => h.calls.filter((call) => call.method === 'thread/loaded/list');
   const messagesAfterTurn = h.events.length;
 
-  // A loaded Worker-enabled thread alone is not activity.
-  await delay(60);
+  // A loaded Worker-enabled thread alone is not activity: the timer ticks,
+  // asks the bridge, and sends nothing while no Worker is active.
+  await tickKeepalive(t);
   assert.equal(loaded().length, 0);
   assert.equal(h.events.length, messagesAfterTurn, 'keepalive never publishes UI messages');
 
   h.setActiveWorkers((sessionId) => sessionId === 'session-1');
-  await eventually(() => loaded().length > 0);
+  await tickKeepalive(t);
+  assert.ok(loaded().length > 0);
   assert.ok(h.hasActiveWorkerChecks.every((sessionId) => sessionId === 'session-1'));
   assert.deepEqual(loaded()[0].params, {});
   assert.equal(h.events.length, messagesAfterTurn);
 
   // Worker completion stops further proxy activity.
   h.setActiveWorkers(false);
-  await delay(50);
+  await tickKeepalive(t);
   const settled = loaded().length;
-  await delay(60);
+  await tickKeepalive(t, 40);
   assert.equal(loaded().length, settled);
 
   // An exited proxy is never restarted merely by the timer.
   h.setActiveWorkers(true);
   h.setRunning(false);
   const beforeExit = loaded().length;
-  await delay(60);
+  await tickKeepalive(t, 40);
   assert.equal(loaded().length, beforeExit);
 
   await h.runtime.close();
   h.setRunning(true);
   h.setActiveWorkers(true);
-  await delay(50);
+  await tickKeepalive(t, 40);
   assert.equal(loaded().length, beforeExit, 'close releases the keepalive timer');
 });
 
-test('a persistent loaded thread resumes keepalive after Stop and a later user turn', async () => {
+test('a persistent loaded thread resumes keepalive after Stop and a later user turn', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
   const h = harness({ keepaliveIntervalMs: 20 });
   const first = h.runtime.run('start Workers', { ...options, userTurn: true }, h.writer, h.context);
   await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
@@ -444,11 +463,11 @@ test('a persistent loaded thread resumes keepalive after Stop and a later user t
   const next = h.runtime.run('after Stop', { ...options, userTurn: true }, h.writer, persistentContext);
   await eventually(() => h.calls.filter((call) => call.method === 'turn/start').length === 2);
   // No Worker is active yet: the restored timer still sends no keepalive.
-  await delay(60);
+  await tickKeepalive(t);
   assert.equal(loaded().length, 0);
 
   h.setActiveWorkers(true);
-  for (let index = 0; index < 100 && loaded().length === 0; index++) await delay(10);
+  await tickKeepalive(t);
   assert.ok(loaded().length > 0, 'a later Worker on the same loaded thread is kept alive');
   assert.equal(h.calls.filter((call) => call.method === 'thread/start').length, 1);
   assert.equal(h.calls.filter((call) => call.method === 'thread/resume').length, 0);
@@ -458,7 +477,8 @@ test('a persistent loaded thread resumes keepalive after Stop and a later user t
   await h.runtime.close();
 });
 
-test('a loaded thread resumes keepalive after Stop and an explicit Goal action', async () => {
+test('a loaded thread resumes keepalive after Stop and an explicit Goal action', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
   const previousGoalSetting = process.env.CLOUDCLI_CODEX_GOAL_ENABLED;
   process.env.CLOUDCLI_CODEX_GOAL_ENABLED = 'true';
   const h = harness({ keepaliveIntervalMs: 20 });
@@ -472,11 +492,11 @@ test('a loaded thread resumes keepalive after Stop and an explicit Goal action',
     const loaded = () => h.calls.filter((call) => call.method === 'thread/loaded/list');
     await h.runtime.control('session-1', { action: 'goal', operation: 'set', objective: 'continue the task' }, options, h.writer,
       { ...h.context, resolveProviderSessionId: () => 'native-thread' });
-    await delay(60);
+    await tickKeepalive(t);
     assert.equal(loaded().length, 0);
 
     h.setActiveWorkers(true);
-    for (let index = 0; index < 100 && loaded().length === 0; index++) await delay(10);
+    await tickKeepalive(t);
     assert.ok(loaded().length > 0, 'the Goal resume path restored the stopped keepalive timer');
     assert.equal(h.calls.filter((call) => call.method === 'thread/start').length, 1);
     assert.equal(h.calls.filter((call) => call.method === 'thread/resume').length, 0);
@@ -487,7 +507,8 @@ test('a loaded thread resumes keepalive after Stop and an explicit Goal action',
   }
 });
 
-test('explicit process Stop discards an in-flight Worker activity query and releases keepalive', async () => {
+test('explicit process Stop discards an in-flight Worker activity query and releases keepalive', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
   const h = harness({ keepaliveIntervalMs: 20 });
   let queryStarted = false;
   let releaseQuery!: (active: boolean) => void;
@@ -501,7 +522,7 @@ test('explicit process Stop discards an in-flight Worker activity query and rele
   await run;
   const messagesAfterTurn = h.events.length;
   const loaded = () => h.calls.filter((call) => call.method === 'thread/loaded/list');
-  for (let index = 0; index < 100 && !queryStarted; index++) await delay(10);
+  await tickKeepalive(t);
   assert.equal(queryStarted, true, 'the keepalive tick reached the activity query');
 
   const router = createCodexRuntimeRouter({ native: h.runtime, settings: h.settingsDb, stop: async () => {}, isStopping: () => false });
@@ -512,7 +533,8 @@ test('explicit process Stop discards an in-flight Worker activity query and rele
   // The old generation returns active=true only after Stop cleared the timer;
   // it must not send loaded/list, restart a proxy, or publish another message.
   releaseQuery(true);
-  await delay(80);
+  await settleKeepalive();
+  await tickKeepalive(t, 80);
   assert.equal(loaded().length, 0);
   assert.equal(h.calls.filter((call) => call.method === 'thread/start').length, 1);
   assert.equal(h.events.length, messagesAfterTurn);

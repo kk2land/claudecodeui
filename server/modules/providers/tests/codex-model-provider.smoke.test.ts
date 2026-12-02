@@ -18,6 +18,10 @@ import type { AnyRecord, ProviderRuntimeContext, SessionRuntimeSettings } from '
 const compatTransportIdentity = new CodexAppServerTransport().status;
 const APP_SERVER_COMPAT_CLI_VERSION = compatTransportIdentity.cliVersion ?? '';
 const APP_SERVER_COMPAT_LAUNCHER = compatTransportIdentity.launcherPath ?? '';
+// The pinned app-server catalog decides which slugs a thread may run; `gpt-5.4`
+// was removed from it, so every isolated config and expectation below uses one
+// slug both the package-pinned and a developer-supplied compat CLI still ship.
+const CODEX_TEST_MODEL = 'gpt-5.6-sol';
 
 /** Reproduces first-send admission using the installed CLI and isolated local endpoints. */
 test('a new magpie conversation sends and resumes independently of the OpenAI default', { timeout: 30_000 }, async (t) => {
@@ -26,7 +30,7 @@ test('a new magpie conversation sends and resumes independently of the OpenAI de
   const server = createServer(async (request, response) => {
     if (request.url?.endsWith('/models')) {
       response.writeHead(200, { 'Content-Type': 'application/json' });
-      response.end(JSON.stringify({ data: [{ id: 'gpt-5.4' }] }));
+      response.end(JSON.stringify({ data: [{ id: CODEX_TEST_MODEL }] }));
       return;
     }
     // A default OpenAI thread may warm up a WebSocket on creation. No OpenAI
@@ -50,7 +54,7 @@ test('a new magpie conversation sends and resumes independently of the OpenAI de
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address(); assert.ok(address && typeof address !== 'string');
-  const config = `model="gpt-5.4"\nweb_search="disabled"\nopenai_base_url="http://127.0.0.1:${address.port}/openai"\n`
+  const config = `model="${CODEX_TEST_MODEL}"\nweb_search="disabled"\nopenai_base_url="http://127.0.0.1:${address.port}/openai"\n`
     + `[model_providers.magpie]\nname="Magpie"\nbase_url="http://127.0.0.1:${address.port}/magpie"\nwire_api="responses"\nrequires_openai_auth=false\n`;
   await writeFile(path.join(root, 'config.toml'), config);
   const transports: CodexAppServerConnections[] = [];
@@ -83,7 +87,7 @@ test('a new magpie conversation sends and resumes independently of the OpenAI de
   const bindings = new Map<string, string>();
   const context: ProviderRuntimeContext = {
     resolveProviderSessionId: (id) => bindings.get(id ?? '') ?? null,
-    resolveResumeModel: async () => 'gpt-5.4', getProviderModels: async () => ({ DEFAULT: 'gpt-5.4', OPTIONS: [] }),
+    resolveResumeModel: async () => CODEX_TEST_MODEL, getProviderModels: async () => ({ DEFAULT: CODEX_TEST_MODEL, OPTIONS: [] }),
     normalizeMessage: () => [], isProviderInstalled: async () => true,
   };
   const failures: AnyRecord[] = [];
@@ -91,7 +95,7 @@ test('a new magpie conversation sends and resumes independently of the OpenAI de
     const event = message as AnyRecord;
     if (event.kind === 'error' || event.kind === 'complete' && event.exitCode !== 0) failures.push(event);
   }, setSessionId: (threadId: string) => { bindings.set(id, threadId); } });
-  const options = (id: string) => ({ sessionId: id, cwd: root, model: 'gpt-5.4', permissionMode: 'default' });
+  const options = (id: string) => ({ sessionId: id, cwd: root, model: CODEX_TEST_MODEL, permissionMode: 'default' });
   const originalGoals = process.env.CLOUDCLI_CODEX_GOAL_ENABLED;
   process.env.CLOUDCLI_CODEX_GOAL_ENABLED = 'false';
   let runtime = createRuntime(initialTransport);
@@ -104,12 +108,12 @@ test('a new magpie conversation sends and resumes independently of the OpenAI de
     await rm(root, { recursive: true, force: true });
   });
 
-  await runtime.control('magpie', { action: 'model-provider', modelProvider: 'magpie', model: 'gpt-5.4' }, options('magpie'), writer('magpie'), context);
+  await runtime.control('magpie', { action: 'model-provider', modelProvider: 'magpie', model: CODEX_TEST_MODEL }, options('magpie'), writer('magpie'), context);
   await runtime.run('first-magpie-message', options('magpie'), writer('magpie'), context);
   const magpieThread = bindings.get('magpie');
   // Load a native default-provider conversation without using paid inference.
   const defaultThread = await transports[0].request('thread/start', { modelProvider: (await modelProviders.list()).defaultProvider,
-    model: 'gpt-5.4', cwd: root, historyMode: 'legacy' });
+    model: CODEX_TEST_MODEL, cwd: root, historyMode: 'legacy' });
   await runtime.run('second-magpie-message', options('magpie'), writer('magpie'), context);
   assert.deepEqual(failures, [], 'magpie turns must succeed while the default service remains loaded');
   assert.deepEqual(requests, ['/magpie/responses', '/magpie/responses']);
@@ -127,7 +131,9 @@ test('a new magpie conversation sends and resumes independently of the OpenAI de
   assert.deepEqual(failures, []);
   assert.deepEqual(requests.slice(2), ['/magpie/responses']);
   assert.equal(await readFile(path.join(root, 'config.toml'), 'utf8'), config);
-  assert.equal((await modelProviders.list()).defaultProvider, 'openai');
+  // The directory is read through the restarted transport: closing the first
+  // router discarded the service bound to it, exactly like a backend restart.
+  assert.equal((await new CodexModelProviderService(transports.at(-1)!).list()).defaultProvider, 'openai');
 });
 
 
@@ -139,7 +145,7 @@ test('pinned Codex preserves model services across switching, forking, and indep
   const server = createServer(async (request, response) => {
     if (request.url?.endsWith('/models')) {
       response.writeHead(200, { 'Content-Type': 'application/json' });
-      response.end(JSON.stringify({ data: [{ id: 'gpt-5.4' }] }));
+      response.end(JSON.stringify({ data: [{ id: CODEX_TEST_MODEL }] }));
       return;
     }
     let raw = ''; for await (const chunk of request) raw += chunk;
@@ -161,7 +167,7 @@ test('pinned Codex preserves model services across switching, forking, and indep
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address(); assert.ok(address && typeof address !== 'string');
-  await writeFile(path.join(root, 'config.toml'), `model="gpt-5.4"\nmodel_provider="alpha"\nweb_search="disabled"\n`
+  await writeFile(path.join(root, 'config.toml'), `model="${CODEX_TEST_MODEL}"\nmodel_provider="alpha"\nweb_search="disabled"\n`
     + ['alpha', 'beta'].map((id) => `[model_providers.${id}]\nname="${id}"\nbase_url="http://127.0.0.1:${address.port}/${id}"\nwire_api="responses"\nrequires_openai_auth=false\n`).join(''));
   // CI normally uses the package-pinned CLI. An explicit test-only binary lets
   // a developer validate that same release without replacing a local launcher.
@@ -191,14 +197,14 @@ test('pinned Codex preserves model services across switching, forking, and indep
   const bindings = new Map<string, string>();
   const context: ProviderRuntimeContext = {
     resolveProviderSessionId: (id) => bindings.get(id ?? '') ?? null,
-    resolveResumeModel: async () => 'gpt-5.4', getProviderModels: async () => ({ DEFAULT: 'gpt-5.4', OPTIONS: [] }),
+    resolveResumeModel: async () => CODEX_TEST_MODEL, getProviderModels: async () => ({ DEFAULT: CODEX_TEST_MODEL, OPTIONS: [] }),
     normalizeMessage: () => [], isProviderInstalled: async () => true,
   };
   const writer = (id: string) => ({ send: () => {}, setSessionId: (threadId: string) => {
     bindings.set(id, threadId);
     sessionsDb.assignProviderSessionId(id, threadId);
   } });
-  const options = (id: string) => ({ sessionId: id, cwd: root, model: 'gpt-5.4', effort: 'high', permissionMode: 'default' });
+  const options = (id: string) => ({ sessionId: id, cwd: root, model: CODEX_TEST_MODEL, effort: 'high', permissionMode: 'default' });
   const originalGoals = process.env.CLOUDCLI_CODEX_GOAL_ENABLED;
   process.env.CLOUDCLI_CODEX_GOAL_ENABLED = 'false';
   try {
@@ -206,7 +212,7 @@ test('pinned Codex preserves model services across switching, forking, and indep
     const deadline = Date.now() + 10_000;
     while (!finishFirst) { assert.ok(Date.now() < deadline, 'first model request'); await new Promise((resolve) => setTimeout(resolve, 10)); }
     const originalThread = bindings.get('one');
-    await assert.rejects(runtime.control('one', { action: 'model-provider', modelProvider: 'beta', model: 'gpt-5.4' }, options('one'), writer('one'), context), { code: 'CODEX_MODEL_PROVIDER_BUSY' });
+    await assert.rejects(runtime.control('one', { action: 'model-provider', modelProvider: 'beta', model: CODEX_TEST_MODEL }, options('one'), writer('one'), context), { code: 'CODEX_MODEL_PROVIDER_BUSY' });
     assert.equal(runtime.getState('one').activeModelSelection?.modelProvider, 'alpha');
     await runtime.run('other-session-input', options('two'), writer('two'), context);
     const completeFirst = finishFirst;
@@ -215,7 +221,7 @@ test('pinned Codex preserves model services across switching, forking, and indep
     // Moving an existing thread to another service is a branch decision:
     // Codex cannot change a loaded thread's provider on resume, so the switch
     // is refused instead of silently re-pointing the source thread.
-    await assert.rejects(runtime.control('one', { action: 'model-provider', modelProvider: 'beta', model: 'gpt-5.4' }, options('one'), writer('one'), context), { code: 'CODEX_MODEL_PROVIDER_FORK_REQUIRED' });
+    await assert.rejects(runtime.control('one', { action: 'model-provider', modelProvider: 'beta', model: CODEX_TEST_MODEL }, options('one'), writer('one'), context), { code: 'CODEX_MODEL_PROVIDER_FORK_REQUIRED' });
     assert.equal(runtime.getState('one').modelSelection, undefined);
     // With no switch persisted, the same thread keeps taking its own service's
     // turns exactly as before.
@@ -228,7 +234,7 @@ test('pinned Codex preserves model services across switching, forking, and indep
     assert.deepEqual(requests.map((request) => request.url), ['/alpha/responses', '/alpha/responses', '/alpha/responses', '/alpha/responses']);
     assert.ok(JSON.stringify(requests[2].body.input).includes('remember-first-input'));
     assert.ok(JSON.stringify(requests[2].body.input).includes('next-input'));
-    assert.equal(requests[2].body.model, 'gpt-5.4');
+    assert.equal(requests[2].body.model, CODEX_TEST_MODEL);
     assert.deepEqual(requests.map((request) => request.body.reasoning?.effort), ['high', 'high', 'high', 'high']);
     assert.equal(JSON.stringify(requests[2].body.input).includes('other-session-input'), false);
 
@@ -236,17 +242,17 @@ test('pinned Codex preserves model services across switching, forking, and indep
     sessionsDb.repointSessionToProviderSession('one', { providerSessionId: originalThread!, jsonlPath: source.thread.path });
     // The explicit target is what the user asked for; the source's own
     // settings must not change when the branch is created.
-    const fork = await sessionsService.forkSessionById('one', { codexModelSelection: { modelProvider: 'beta', model: 'gpt-5.4' } });
+    const fork = await sessionsService.forkSessionById('one', { codexModelSelection: { modelProvider: 'beta', model: CODEX_TEST_MODEL } });
     const childThread = sessionsDb.getSessionById(fork.sessionId)!.provider_session_id!;
     assert.notEqual(childThread, originalThread);
     bindings.set(fork.sessionId, childThread);
-    assert.deepEqual(sessionRuntimeDb.get(fork.sessionId).modelSelection, { modelProvider: 'beta', model: 'gpt-5.4' });
+    assert.deepEqual(sessionRuntimeDb.get(fork.sessionId).modelSelection, { modelProvider: 'beta', model: CODEX_TEST_MODEL });
     assert.equal(sessionRuntimeDb.get('one').modelSelection, undefined);
 
     await runtime.run('fork-only-input', options(fork.sessionId), writer(fork.sessionId), context);
     assert.equal(runtime.getState(fork.sessionId).activeModelSelection?.modelProvider, 'beta');
     assert.equal(requests[4].url, '/beta/responses');
-    assert.equal(requests[4].body.model, 'gpt-5.4');
+    assert.equal(requests[4].body.model, CODEX_TEST_MODEL);
     // The branch carries every completed turn of its source (including the
     // most recent one), not the other session's turn.
     for (const prompt of ['remember-first-input', 'next-input', 'fork-only-input']) {

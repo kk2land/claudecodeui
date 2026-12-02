@@ -45,7 +45,7 @@ const project = {
 type Host = {
   models?: (provider: 'codex' | 'dsh') => Promise<unknown>;
   codexModelProviders?: () => Promise<unknown>;
-  codexModelProviderModels?: (modelProvider: string) => Promise<unknown>;
+  codexModelProviderModels?: (modelProvider: string, source?: 'gateway') => Promise<unknown>;
   mountSessionOutput?: (
     container: HTMLElement,
     options: { sessionId: string; pollIntervalMs?: number },
@@ -260,7 +260,7 @@ describe('PluginTabContent Codex provider directory capabilities', () => {
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       ),
     );
-    const providerModels = vi.fn(async (modelProvider: string) =>
+    const providerModels = vi.fn(async (modelProvider: string, _source?: 'gateway') =>
       new Response(
         JSON.stringify({
           success: true,
@@ -287,7 +287,12 @@ describe('PluginTabContent Codex provider directory capabilities', () => {
         modelProvider: 'openai',
         models: ['gpt-6-sol'],
       });
-      expect(providerModels).toHaveBeenCalledWith('openai');
+      expect(providerModels).toHaveBeenCalledWith('openai', undefined);
+      await expect(harness!.codexModelProviderModels!('openai', 'gateway')).resolves.toEqual({
+        modelProvider: 'openai',
+        models: ['gpt-6-sol'],
+      });
+      expect(providerModels).toHaveBeenLastCalledWith('openai', 'gateway');
     } finally {
       vi.restoreAllMocks();
     }
@@ -302,7 +307,7 @@ describe('PluginTabContent Codex provider directory capabilities', () => {
         headers: { 'Content-Type': 'application/json' },
       }),
     );
-    const providerModels = vi.fn(async () =>
+    const providerModels = vi.fn(async (_modelProvider: string, _source?: 'gateway') =>
       new Response(JSON.stringify({ success: true, data: null }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
@@ -326,7 +331,7 @@ describe('PluginTabContent Codex provider directory capabilities', () => {
         /Failed to load models for "openai"/,
       );
       expect(providers).toHaveBeenCalledTimes(1);
-      expect(providerModels).toHaveBeenCalledWith('openai');
+      expect(providerModels).toHaveBeenCalledWith('openai', undefined);
     } finally {
       vi.restoreAllMocks();
     }
