@@ -41,6 +41,7 @@ export const TYPE_LABELS: Record<WorkerType, string> = {
   dsh: "DSH",
   pi: "Pi",
   codex: "Codex",
+  "codex-magpie": "Codex Magpie",
   agy: "Antigravity",
 };
 
@@ -230,7 +231,8 @@ export function formatTokens(
     typeof input === "number" && Number.isFinite(input)
       ? input.toLocaleString("zh-CN")
       : "—";
-  const inputLabel = type === "codex" ? "输入（含缓存）" : "未缓存输入";
+  const inputLabel =
+    type === "codex" || type === "codex-magpie" ? "输入（含缓存）" : "未缓存输入";
   // A missing scope is a legacy record, never the same as a reported `unknown`.
   const scope =
     usage.scope === "run"

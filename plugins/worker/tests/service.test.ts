@@ -984,19 +984,36 @@ test("settings persist configured defaults, normalize legacy rows, and validate 
   } as never);
   const normalized = service.settings();
   assert.equal(normalized.defaultWorkerType, "pi");
-  assert.deepEqual(normalized.enabled, { dsh: false, pi: true, codex: true, agy: false });
-  assert.deepEqual(normalized.roles, { dsh: [], pi: [], codex: [], agy: [] });
+  assert.deepEqual(normalized.enabled, {
+    dsh: false,
+    pi: true,
+    codex: true,
+    "codex-magpie": false,
+    agy: false,
+  });
+  assert.deepEqual(normalized.roles, {
+    dsh: [],
+    pi: [],
+    codex: [],
+    "codex-magpie": [],
+    agy: [],
+  });
   assert.deepEqual(normalized.defaults, {
     dsh: { model: null, effort: null },
     pi: { model: null, effort: null },
     codex: { model: null, effort: null },
+    "codex-magpie": { model: null, effort: null },
     agy: { model: null, effort: null },
   });
-  assert.deepEqual(normalized.concurrency, { dsh: 1, pi: 5, codex: 2, agy: 1 });
-  assert.deepEqual(normalized.codex, {
-    env: { CODEX_PROXY_BYPASS: "1" },
-    extraArgs: ["-c", "model_provider=magpie"],
+  assert.deepEqual(normalized.concurrency, {
+    dsh: 1,
+    pi: 5,
+    codex: 2,
+    "codex-magpie": 1,
+    agy: 1,
   });
+  // Legacy Magpie routing/bypass is canonicalized away from the normal Codex config.
+  assert.deepEqual(normalized.codex, { env: {}, extraArgs: [] });
   assert.equal(normalized.softReminderSeconds, 42);
   assert.equal(normalized.softReminderSteps, 7);
   assert.equal(normalized.hardTimeoutSeconds, 90);
@@ -1018,17 +1035,25 @@ test("settings persist configured defaults, normalize legacy rows, and validate 
     },
   });
   assert.equal(saved.defaultWorkerType, "pi");
-  assert.deepEqual(saved.enabled, { dsh: false, pi: true, codex: false, agy: false });
+  assert.deepEqual(saved.enabled, {
+    dsh: false,
+    pi: true,
+    codex: false,
+    "codex-magpie": false,
+    agy: false,
+  });
   assert.deepEqual(saved.roles, {
     dsh: [],
     pi: ["plan_review"],
     codex: ["code_review"],
+    "codex-magpie": [],
     agy: [],
   });
   assert.deepEqual(saved.defaults, {
     dsh: { model: null, effort: null },
     pi: { model: "pi-model", effort: "low" },
     codex: { model: "codex-model", effort: "xhigh" },
+    "codex-magpie": { model: null, effort: null },
     agy: { model: null, effort: null },
   });
   assert.deepEqual(saved.codex, {

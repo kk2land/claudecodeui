@@ -1,3 +1,4 @@
+import { WorkerFailure } from "./shared/index.js";
 import type {
   LegacyWorkerType,
   WorkerCodexConfig,
@@ -25,6 +26,7 @@ import { WORKER_TASK_ROLES } from "../shared/task-roles.js";
 export const INITIAL_CONFIG_IDS: Record<SupportedWorkerType, string> = {
   pi: "pi-default",
   codex: "codex-default",
+  "codex-magpie": "codex-magpie-default",
   agy: "agy-default",
 };
 
@@ -32,18 +34,32 @@ export const INITIAL_CONFIG_IDS: Record<SupportedWorkerType, string> = {
 export const INITIAL_CONFIG_NAMES: Record<SupportedWorkerType, string> = {
   pi: "pi#1",
   codex: "codex#1",
+  "codex-magpie": "codex-magpie#1",
   agy: "agy#1",
 };
 
 /** Engines the schema-2 migration and legacy settings input still cover. */
 export const LEGACY_WORKER_TYPES: LegacyWorkerType[] = ["pi", "codex"];
 /** Every engine a stored worker/run may name, including historical DSH records. */
-export const WORKER_TYPES: WorkerType[] = ["dsh", "pi", "codex", "agy"];
+export const WORKER_TYPES: WorkerType[] = ["dsh", "pi", "codex", "codex-magpie", "agy"];
 /** Engines that may appear in a new executable config and accept starts/resumes. */
-export const SUPPORTED_WORKER_TYPES: SupportedWorkerType[] = ["pi", "codex", "agy"];
-const DEFAULT_CODEX_ENV = { CODEX_PROXY_BYPASS: "1" };
-const DEFAULT_CODEX_ARGS = ["-c", "model_provider=magpie"];
+export const SUPPORTED_WORKER_TYPES: SupportedWorkerType[] = [
+  "pi",
+  "codex",
+  "codex-magpie",
+  "agy",
+];
+const CODEX_PROXY_BYPASS_ENV = "CODEX_PROXY_BYPASS";
 const DEFAULT_CONCURRENCY = 3;
+const CODEX_MAGPIE_EXTRA_ARG_KEYS = new Set([
+  "model_context_window",
+  "model_auto_compact_token_limit",
+]);
+
+/** True when a provider id names Magpie (case-insensitive, trimmed). */
+export function isMagpieProvider(value: unknown): boolean {
+  return clean(value)?.toLowerCase() === "magpie";
+}
 
 function clean(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -83,15 +99,42 @@ export function acpIdleTimeoutSecondsFromEnvironment(
     : ACP_IDLE_TIMEOUT_DEFAULT_SECONDS;
 }
 
-function parseConfigValue(value: string): string {
-  const raw = value.slice("model_provider=".length).trim();
-  if (!raw) return "";
+function parseCodexConfigAssignment(
+  assignment: string,
+): { key: string; value: string } | null {
+  const eq = assignment.indexOf("=");
+  if (eq <= 0) return null;
+  const key = assignment.slice(0, eq).trim();
+  if (!key) return null;
+  const raw = assignment.slice(eq + 1).trim();
+  if (!raw) return { key, value: "" };
   try {
     const parsed = JSON.parse(raw) as unknown;
-    return typeof parsed === "string" ? parsed.trim() : raw;
+    return { key, value: typeof parsed === "string" ? parsed.trim() : raw };
   } catch {
-    return raw.replace(/^["']|["']$/g, "").trim();
+    return { key, value: raw.replace(/^["']|["']$/g, "").trim() };
   }
+}
+
+function codexConfigOptionAt(
+  args: string[],
+  index: number,
+): { assignment: string; consumed: 1 | 2 } | null {
+  const arg = args[index]!;
+  if (arg === "-c" || arg === "--config") {
+    const next = args[index + 1];
+    return typeof next === "string" ? { assignment: next, consumed: 2 } : null;
+  }
+  if (arg.startsWith("--config=")) {
+    return { assignment: arg.slice("--config=".length), consumed: 1 };
+  }
+  if (arg.startsWith("-c=")) {
+    return { assignment: arg.slice(3), consumed: 1 };
+  }
+  if (arg.startsWith("-c") && arg.length > 2) {
+    return { assignment: arg.slice(2), consumed: 1 };
+  }
+  return null;
 }
 
 /**
@@ -107,22 +150,60 @@ export function extractCodexLaunch(args: string[]): {
   let modelProvider: string | null = null;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!;
-    if (arg === "-c" || arg === "--config") {
-      const next = args[index + 1];
-      if (typeof next === "string" && next.startsWith("model_provider=")) {
-        const value = parseConfigValue(next);
-        modelProvider = value || null;
+    const configOption = codexConfigOptionAt(args, index);
+    if (configOption) {
+      const parsed = parseCodexConfigAssignment(configOption.assignment);
+      if (parsed?.key === "model_provider") {
+        modelProvider = parsed.value || null;
+        index += configOption.consumed - 1;
+        continue;
+      }
+      if (configOption.consumed === 2) {
+        legacyExtraArgs.push(arg, args[index + 1]!);
         index++;
         continue;
       }
-    } else if (arg.startsWith("--config=model_provider=")) {
-      const value = parseConfigValue(arg.slice("--config=".length));
-      modelProvider = value || null;
-      continue;
     }
     legacyExtraArgs.push(arg);
   }
   return { modelProvider, legacyExtraArgs };
+}
+
+/**
+ * Removes `--model`/`-m` (separate or merged) and `-c`/`--config` overrides for `model` or
+ * `model_reasoning_effort` from a normal `codex` config's legacy extra args when the config
+ * explicitly belonged to Magpie, preserving every other argument in its original order.
+ */
+function stripMagpieCodexModelAndEffortArgs(args: string[]): string[] {
+  const cleaned: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (arg === "--model" || arg === "-m") {
+      if (index + 1 < args.length) index++;
+      continue;
+    }
+    if (arg.startsWith("--model=") || (arg.startsWith("-m") && arg.length > 2)) {
+      continue;
+    }
+    const configOption = codexConfigOptionAt(args, index);
+    if (configOption) {
+      const parsed = parseCodexConfigAssignment(configOption.assignment);
+      if (
+        parsed &&
+        (parsed.key === "model" || parsed.key === "model_reasoning_effort")
+      ) {
+        index += configOption.consumed - 1;
+        continue;
+      }
+      if (configOption.consumed === 2) {
+        cleaned.push(arg, args[index + 1]!);
+        index++;
+        continue;
+      }
+    }
+    cleaned.push(arg);
+  }
+  return cleaned;
 }
 
 /**
@@ -149,6 +230,64 @@ function codexConfig(
     env,
     legacyExtraArgs: extracted.legacyExtraArgs,
   };
+}
+
+/**
+ * Cleans legacy Magpie configuration out of a normal `codex` config: removes any explicit Magpie
+ * `modelProvider` (along with its `model`/`effort` defaults and Magpie-associated `--model`/`-m`
+ * and `-c`/`--config` `model`/`model_reasoning_effort` extra args) and strips `CODEX_PROXY_BYPASS`
+ * from `env`, while preserving config identity, non-Magpie providers and defaults, unrelated env
+ * vars, and all other extra args in order.
+ */
+export function sanitizeNormalCodexConfig(
+  config: WorkerConfig,
+): { config: WorkerConfig; changed: boolean } {
+  if (config.type !== "codex" || !config.codex) {
+    return { config, changed: false };
+  }
+  const extracted = extractCodexLaunch(config.codex.legacyExtraArgs);
+  const effectiveProvider = clean(config.codex.modelProvider) ?? extracted.modelProvider;
+  const hadMagpie = isMagpieProvider(effectiveProvider);
+  const hadBypass = Object.prototype.hasOwnProperty.call(
+    config.codex.env,
+    CODEX_PROXY_BYPASS_ENV,
+  );
+  const hadProviderArg =
+    extracted.legacyExtraArgs.length !== config.codex.legacyExtraArgs.length;
+  if (!hadMagpie && !hadBypass && !hadProviderArg) {
+    return { config, changed: false };
+  }
+  const env: Record<string, string> = { ...config.codex.env };
+  delete env[CODEX_PROXY_BYPASS_ENV];
+  const legacyExtraArgs = hadMagpie
+    ? stripMagpieCodexModelAndEffortArgs(extracted.legacyExtraArgs)
+    : extracted.legacyExtraArgs;
+  return {
+    changed: true,
+    config: {
+      ...config,
+      model: hadMagpie ? null : config.model,
+      effort: hadMagpie ? null : config.effort,
+      codex: {
+        modelProvider: hadMagpie ? null : effectiveProvider,
+        env,
+        legacyExtraArgs,
+      },
+    },
+  };
+}
+
+/** Applies `sanitizeNormalCodexConfig` to every normal `codex` config in a canonical record. */
+export function sanitizeCodexMagpieSettings(
+  record: WorkerSettingsRecord,
+): { record: WorkerSettingsRecord; changed: boolean } {
+  let changed = false;
+  const configs = record.configs.map((config) => {
+    const cleaned = sanitizeNormalCodexConfig(config);
+    if (cleaned.changed) changed = true;
+    return cleaned.config;
+  });
+  return changed ? { record: { ...record, configs }, changed: true } : { record, changed: false };
 }
 
 /**
@@ -250,6 +389,56 @@ export function normalizeBlockedProjectIds(value: unknown): string[] | null {
 }
 
 /**
+ * Validates and canonicalizes `codexMagpieExtraArgs` at the server boundary. Only
+ * `model_context_window` and `model_auto_compact_token_limit` are allowed, at most once each,
+ * one `key=value` assignment per line with a positive safe integer value. Blank lines and
+ * surrounding spaces are trimmed; any unknown key, duplicate key, or malformed value/format throws
+ * `WorkerFailure("INVALID_SETTINGS", ...)`.
+ */
+export function normalizeCodexMagpieExtraArgs(value: unknown): string {
+  if (typeof value !== "string")
+    throw new WorkerFailure("INVALID_SETTINGS", "codexMagpieExtraArgs 必须是字符串");
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const rawLine of value.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0)
+      throw new WorkerFailure(
+        "INVALID_SETTINGS",
+        "codexMagpieExtraArgs 每行必须是 key=value 格式，仅支持 model_context_window 和 model_auto_compact_token_limit",
+      );
+    const key = line.slice(0, eq).trim();
+    const rawValue = line.slice(eq + 1).trim();
+    if (!CODEX_MAGPIE_EXTRA_ARG_KEYS.has(key))
+      throw new WorkerFailure(
+        "INVALID_SETTINGS",
+        `codexMagpieExtraArgs 仅支持 model_context_window 和 model_auto_compact_token_limit，不支持: ${key}`,
+      );
+    if (seen.has(key))
+      throw new WorkerFailure(
+        "INVALID_SETTINGS",
+        `codexMagpieExtraArgs 的键不能重复: ${key}`,
+      );
+    if (!/^[1-9]\d*$/.test(rawValue))
+      throw new WorkerFailure(
+        "INVALID_SETTINGS",
+        `codexMagpieExtraArgs 中 ${key} 必须是正整数`,
+      );
+    const parsed = Number(rawValue);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0)
+      throw new WorkerFailure(
+        "INVALID_SETTINGS",
+        `codexMagpieExtraArgs 中 ${key} 超出安全整数范围`,
+      );
+    seen.add(key);
+    normalized.push(`${key}=${parsed}`);
+  }
+  return normalized.join("\n");
+}
+
+/**
  * One-time mapping of the pre-schema-2 settings row. Missing maps and individual entries keep
  * their historical defaults; explicit empty Codex env/args stay empty. The result is canonical
  * and never re-creates a config that a later canonical update deletes.
@@ -262,9 +451,12 @@ export function migrateLegacySettings(
   const roles = isRecord(stored.roles) ? stored.roles : {};
   const defaults = isRecord(stored.defaults) ? stored.defaults : {};
   const legacyCodex = isRecord(stored.codex) ? stored.codex : {};
-  const codexEnv = stringMap(legacyCodex.env) ?? { ...DEFAULT_CODEX_ENV };
-  const codexArgs =
-    stringList(legacyCodex.extraArgs) ?? [...DEFAULT_CODEX_ARGS];
+  const rawCodexArgs = stringList(legacyCodex.extraArgs);
+  // Pre-upgrade schema-1 defaulted missing or invalid `codex.extraArgs` to Magpie; an explicit
+  // empty `[]` meant no provider override and therefore keeps its configured model/effort.
+  const implicitLegacyMagpie = rawCodexArgs === null;
+  const codexEnv = stringMap(legacyCodex.env) ?? {};
+  const codexArgs = rawCodexArgs ?? [];
 
   const configs = LEGACY_WORKER_TYPES.map((type): WorkerConfig => {
     const config: WorkerConfig = {
@@ -279,7 +471,14 @@ export function migrateLegacySettings(
       model: defaultEntry(defaults[type]).model,
       effort: defaultEntry(defaults[type]).effort,
     };
-    if (type === "codex") config.codex = codexConfig({ ...codexEnv }, [...codexArgs]);
+    if (type === "codex") {
+      config.codex = codexConfig({ ...codexEnv }, [...codexArgs]);
+      if (implicitLegacyMagpie) {
+        config.model = null;
+        config.effort = null;
+      }
+      return sanitizeNormalCodexConfig(config).config;
+    }
     return config;
   });
 
@@ -423,6 +622,10 @@ export function projectSettings(
     retentionDays: record.retentionDays,
     acpIdleTimeoutSeconds:
       record.acpIdleTimeoutSeconds ?? acpIdleFallbackSeconds,
+    codexMagpieExtraArgs:
+      typeof record.codexMagpieExtraArgs === "string"
+        ? record.codexMagpieExtraArgs
+        : "",
     softReminderSeconds: record.softReminderSeconds,
     softReminderSteps: record.softReminderSteps,
     hardTimeoutSeconds: defaultConfig.hardTimeoutSeconds,

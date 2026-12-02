@@ -862,10 +862,7 @@ test("DOM: configs can be added, cloned with hidden Codex values, deleted before
       (byLabel(mounted.container, "配置 5 名称") as HTMLInputElement).value,
       "codex#1",
     );
-    assert.equal(
-      (byLabel(mounted.container, "配置 5 Codex 环境变量") as HTMLTextAreaElement).value,
-      "CODEX_PROXY_BYPASS=1",
-    );
+    assert.equal(byLabel(mounted.container, "配置 5 Codex 环境变量"), null);
     assert.equal(
       (byLabel(mounted.container, "配置 5 模型") as HTMLSelectElement).value,
       "",
@@ -874,9 +871,15 @@ test("DOM: configs can be added, cloned with hidden Codex values, deleted before
     // ACP idle time uses the same form; its validated numeric edit rides the whole save.
     const acpIdleInput = byLabel(
       mounted.container,
-      "ACP 空闲关闭时间（秒）",
+      "空闲关闭时间（秒）",
     ) as HTMLInputElement;
     assert.equal(acpIdleInput.value, "300");
+    assert.ok(
+      textOf(mounted.container).includes(
+        "AGY ACP 与 Codex Magpie 各自在最后一个任务释放后独立计时",
+      ),
+      "空闲关闭时间提示应说明两个引擎独立计时",
+    );
     await typeInto(acpIdleInput, "42");
 
     // The copy becomes the explicit default and the whole document is saved atomically.
@@ -902,7 +905,7 @@ test("DOM: configs can be added, cloned with hidden Codex values, deleted before
     };
     assert.equal(body.retentionDays, 1);
     assert.equal(body.acpIdleTimeoutSeconds, 42);
-    await waitFor(() => acpIdleInput.value === "42", "ACP 空闲时间回填");
+    await waitFor(() => acpIdleInput.value === "42", "空闲关闭时间回填");
     assert.deepEqual(
       body.configs.map((config) => config.name),
       ["Agy default", "Pi default", "Codex default", "后备 Pi", "codex#1"],
@@ -1054,6 +1057,11 @@ test("DOM: default Codex service resolves defaultProvider while explicit service
     ) as HTMLSelectElement;
     assert.equal(codexProvider.value, "");
     assert.equal(codexProvider.options[0]!.textContent, "使用默认模型服务");
+    // Explicit Magpie is gone from normal Codex; it has its own engine now.
+    assert.equal(
+      optionValues(codexProvider).filter((value) => value === "magpie").length,
+      0,
+    );
     // "Use the default service" means the directory's magpie id, not the host metadata list.
     await waitFor(
       () => optionValues(codexModel).includes("magpie-fast"),
@@ -1150,6 +1158,643 @@ test("DOM: default Codex service resolves defaultProvider while explicit service
     assert.equal(byName["Pi default"].effort, null);
   } finally {
     mounted.unmount();
+  }
+});
+
+test("DOM: a stored legacy Magpie service stays hidden but is preserved on save", async () => {
+  const settings = snapshot().settings as Record<string, unknown> & {
+    configs: Array<Record<string, any>>;
+  };
+  settings.configs = configDefaults();
+  settings.configs[2] = {
+    ...settings.configs[2],
+    model: "magpie-1",
+    effort: "high",
+    codex: { ...settings.configs[2].codex, modelProvider: "magpie" },
+  };
+  const mounted = await mountPlugin({ state: () => snapshot({ settings }) });
+  try {
+    await openSettings(mounted);
+    const provider = byLabel(
+      mounted.container,
+      "配置 3 Codex 模型服务",
+    ) as HTMLSelectElement;
+    // The retired explicit service is not offered, but the draft keeps the stored value so the
+    // backend can still recognize and migrate it instead of receiving a null selection.
+    assert.equal(provider.value, "");
+    assert.equal(
+      optionValues(provider).filter((value) => value === "magpie").length,
+      0,
+    );
+    const model = byLabel(mounted.container, "配置 3 模型") as HTMLSelectElement;
+    await waitFor(() => optionValues(model).includes("magpie-1"), "默认服务模型");
+    assert.equal(model.value, "magpie-1");
+    assert.equal(
+      (byLabel(mounted.container, "配置 3 reasoning") as HTMLSelectElement).value,
+      "high",
+    );
+    await waitFor(() => !button(mounted.container, "保存设置").disabled, "可保存");
+    button(mounted.container, "保存设置").click();
+    await waitFor(() => callsTo(mounted, "/settings").length === 1, "保存旧 Magpie");
+    const body = callsTo(mounted, "/settings")[0]!.body as {
+      configs: Array<Record<string, any>>;
+    };
+    assert.equal(body.configs[2]!.codex.modelProvider, "magpie");
+    assert.equal(body.configs[2]!.model, "magpie-1");
+    assert.equal(body.configs[2]!.effort, "high");
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: Codex Magpie is manually selectable, uses the fixed gateway catalog and saves model/effort", async () => {
+  let failing = true;
+  let calls = 0;
+  const magpie = {
+    id: "magpie-default",
+    name: "Magpie default",
+    type: "codex-magpie",
+    enabled: true,
+    roles: [],
+    concurrency: 3,
+    hardTimeoutSeconds: 600,
+    model: null,
+    effort: null,
+  };
+  const mounted = await mountPlugin({
+    state: () =>
+      snapshot({
+        settings: {
+          ...snapshot().settings,
+          configs: [magpie],
+          defaultConfigId: magpie.id,
+        },
+      }),
+    codexProviderModels: async (id, source) => {
+      calls += 1;
+      assert.equal(id, "magpie");
+      assert.equal(source, "gateway");
+      if (failing) throw new Error("magpie gateway down");
+      return {
+        modelProvider: id,
+        models: ["magpie-1"],
+        items: [
+          {
+            value: "magpie-1",
+            label: "Magpie 1",
+            effort: {
+              values: [
+                { value: "low", label: "Low" },
+                { value: "high", label: "High" },
+              ],
+            },
+          },
+        ],
+      };
+    },
+  });
+  try {
+    await openSettings(mounted);
+    assert.equal(
+      (byLabel(mounted.container, "配置 1 执行引擎") as HTMLSelectElement).value,
+      "codex-magpie",
+    );
+    assert.ok(textOf(mounted.container).includes("Codex Magpie"));
+    assert.equal(byLabel(mounted.container, "配置 1 Codex 模型服务"), null);
+    assert.equal(byLabel(mounted.container, "配置 1 Codex 环境变量"), null);
+
+    (byLabel(mounted.container, "新增 Codex Magpie 配置") as HTMLButtonElement).click();
+    await waitFor(
+      () => Boolean(byLabel(mounted.container, "配置 2 执行引擎")),
+      "手动新增 Magpie 配置",
+    );
+    assert.equal(
+      (byLabel(mounted.container, "配置 2 执行引擎") as HTMLSelectElement).value,
+      "codex-magpie",
+    );
+    assert.equal(byLabel(mounted.container, "配置 2 Codex 模型服务"), null);
+    assert.equal(byLabel(mounted.container, "配置 2 Codex 环境变量"), null);
+    (byLabel(mounted.container, "配置 2 删除") as HTMLButtonElement).click();
+    await waitFor(
+      () => !byLabel(mounted.container, "配置 2 执行引擎"),
+      "删除临时 Magpie 配置",
+    );
+
+    await waitFor(
+      () => textOf(mounted.container).includes("magpie gateway down"),
+      "网关失败",
+    );
+    assert.equal(calls, 1);
+    const failedModel = byLabel(
+      mounted.container,
+      "配置 1 模型",
+    ) as HTMLSelectElement;
+    failedModel.focus();
+    failedModel.click();
+    await delay(20);
+    assert.equal(calls, 1, "失败后聚焦 Magpie 模型不应自动重试");
+    failing = false;
+    const alert = [...mounted.container.querySelectorAll('[role="alert"]')].find(
+      (node) => textOf(node).includes("magpie gateway down"),
+    )!;
+    (alert.querySelector("button") as HTMLButtonElement).click();
+    await waitFor(() => calls === 2, "失败可立即重试");
+
+    const model = byLabel(mounted.container, "配置 1 模型") as HTMLSelectElement;
+    await waitFor(() => optionValues(model).includes("magpie-1"), "magpie 模型");
+    assert.deepEqual(optionValues(model), ["", "magpie-1"]);
+    await typeInto(model, "magpie-1");
+    const reasoning = byLabel(
+      mounted.container,
+      "配置 1 reasoning",
+    ) as HTMLSelectElement;
+    await waitFor(
+      () => optionValues(reasoning).includes("high"),
+      "magpie effort",
+    );
+    assert.deepEqual(optionValues(reasoning), ["", "low", "high"]);
+    await typeInto(reasoning, "high");
+
+    await waitFor(() => !button(mounted.container, "保存设置").disabled, "可保存");
+    button(mounted.container, "保存设置").click();
+    await waitFor(() => callsTo(mounted, "/settings").length === 1, "保存 Magpie");
+    const body = callsTo(mounted, "/settings")[0]!.body as {
+      configs: Array<Record<string, any>>;
+    };
+    assert.equal(body.configs[0]!.type, "codex-magpie");
+    assert.equal(body.configs[0]!.model, "magpie-1");
+    assert.equal(body.configs[0]!.effort, "high");
+    assert.equal("codex" in body.configs[0]!, false);
+    assert.equal(calls, 2);
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: Magpie catalogs are reused across settings reopen and reread only by the Magpie control", async () => {
+  const magpieRequests: number[] = [];
+  const configs = [
+    {
+      id: "magpie-default",
+      name: "Magpie default",
+      type: "codex-magpie",
+      enabled: true,
+      roles: [],
+      concurrency: 3,
+      hardTimeoutSeconds: 600,
+      model: null,
+      effort: null,
+    },
+    {
+      id: "codex-openai",
+      name: "OpenAI Codex",
+      type: "codex",
+      enabled: true,
+      roles: [],
+      concurrency: 3,
+      hardTimeoutSeconds: 600,
+      model: null,
+      effort: null,
+      codex: { modelProvider: "openai", env: {}, legacyExtraArgs: [] },
+    },
+  ];
+  const mounted = await mountPlugin({
+    state: () =>
+      snapshot({
+        settings: {
+          ...snapshot().settings,
+          configs,
+          defaultConfigId: "magpie-default",
+        },
+      }),
+    codexProviderModels: async (id) => {
+      if (id === "magpie") magpieRequests.push(Date.now());
+      return {
+        modelProvider: id,
+        models: id === "magpie" ? ["magpie-1"] : ["gpt-6-sol", "gpt-6-mini"],
+      };
+    },
+  });
+  const realNow = Date.now;
+  let offset = 0;
+  try {
+    Date.now = () => realNow() + offset;
+    await openSettings(mounted);
+    await waitFor(() => magpieRequests.length === 1, "首次目录");
+
+    // Closing and reopening settings within the TTL reuses the completed value.
+    button(mounted.container, "返回列表").click();
+    await openSettings(mounted);
+    await waitFor(
+      () =>
+        optionValues(
+          byLabel(mounted.container, "配置 1 模型") as HTMLSelectElement,
+        ).includes("magpie-1"),
+      "重开后复用模型",
+    );
+    await delay(20);
+    assert.equal(magpieRequests.length, 1, "重开设置应复用仍新鲜的目录");
+
+    const reused = byLabel(
+      mounted.container,
+      "配置 1 模型",
+    ) as HTMLSelectElement;
+    offset = 55_000;
+    reused.focus();
+    reused.click();
+    await delay(20);
+    assert.equal(magpieRequests.length, 1, "TTL 内聚焦或点击不应重读");
+
+    // Another service's model control at the same time must not refresh Magpie.
+    offset = 65_000;
+    const openaiModel = byLabel(
+      mounted.container,
+      "配置 2 模型",
+    ) as HTMLSelectElement;
+    openaiModel.focus();
+    openaiModel.click();
+    await delay(20);
+    assert.equal(magpieRequests.length, 1, "其他服务模型交互不应触发 Magpie 重读");
+
+    // An already-focused Magpie select rereads on a repeated click after expiry.
+    reused.click();
+    await waitFor(() => magpieRequests.length === 2, "Magpie 过期后按需重读");
+    assert.deepEqual(
+      optionValues(reused),
+      ["", "magpie-1"],
+      "重读期间保留旧模型行",
+    );
+
+    // The refreshed value is cached again, so an immediate reopen does not refetch.
+    button(mounted.container, "返回列表").click();
+    offset = 70_000;
+    await openSettings(mounted);
+    await delay(20);
+    assert.equal(magpieRequests.length, 2, "重读后的新结果应被重开复用");
+  } finally {
+    Date.now = realNow;
+    mounted.unmount();
+  }
+});
+
+test("DOM: Magpie catalog freshness starts at the host fetch instant", async () => {
+  const realNow = Date.now;
+  const requests: number[] = [];
+  let offset = 0;
+  // The host reused a cached listing fetched just over a minute ago: it is already stale even
+  // though this client is about to receive it, so reopening must read the gateway again.
+  let hostFetchedAt: number | undefined = realNow() - 65_000;
+  const magpie = {
+    id: "magpie-default",
+    name: "Magpie default",
+    type: "codex-magpie",
+    enabled: true,
+    roles: [],
+    concurrency: 3,
+    hardTimeoutSeconds: 600,
+    model: null,
+    effort: null,
+  };
+  const mounted = await mountPlugin({
+    state: () =>
+      snapshot({
+        settings: {
+          ...snapshot().settings,
+          configs: [magpie],
+          defaultConfigId: magpie.id,
+        },
+      }),
+    codexProviderModels: async (id, source) => {
+      assert.equal(id, "magpie");
+      assert.equal(source, "gateway");
+      requests.push(Date.now());
+      return {
+        modelProvider: id,
+        models: ["magpie-1"],
+        ...(hostFetchedAt === undefined ? {} : { fetchedAt: hostFetchedAt }),
+      };
+    },
+  });
+  try {
+    Date.now = () => realNow() + offset;
+    await openSettings(mounted);
+    await waitFor(() => requests.length === 1, "首次目录");
+    await waitFor(
+      () =>
+        optionValues(
+          byLabel(mounted.container, "配置 1 模型") as HTMLSelectElement,
+        ).includes("magpie-1"),
+      "首次模型",
+    );
+
+    hostFetchedAt = realNow();
+    button(mounted.container, "返回列表").click();
+    await openSettings(mounted);
+    await waitFor(
+      () => requests.length === 2,
+      "宿主已过期的 fetchedAt 不应被接收时间顺延",
+    );
+
+    // The new response carries a fresh host instant; its full 60s window starts there.
+    const select = byLabel(mounted.container, "配置 1 模型") as HTMLSelectElement;
+    await waitFor(() => optionValues(select).includes("magpie-1"), "重读模型");
+    offset = 55_000;
+    select.focus();
+    select.click();
+    await delay(20);
+    assert.equal(requests.length, 2, "宿主 fetchedAt 后 55 秒仍应复用");
+    offset = 65_000;
+    select.click();
+    await waitFor(() => requests.length === 3, "宿主 fetchedAt 过期后重读");
+  } finally {
+    Date.now = realNow;
+    mounted.unmount();
+  }
+});
+
+test("DOM: shared Magpie launch args backfill, save atomically and clear", async () => {
+  const magpie = {
+    id: "magpie-default",
+    name: "Magpie default",
+    type: "codex-magpie",
+    enabled: true,
+    roles: [],
+    concurrency: 3,
+    hardTimeoutSeconds: 600,
+    model: "magpie-1",
+    effort: "high",
+  };
+  const normal = {
+    id: "codex-openai",
+    name: "OpenAI Codex",
+    type: "codex",
+    enabled: true,
+    roles: [],
+    concurrency: 3,
+    hardTimeoutSeconds: 600,
+    model: "gpt-6-sol",
+    effort: "high",
+    codex: {
+      modelProvider: "openai",
+      env: { KEEP: "1" },
+      legacyExtraArgs: ["--search"],
+    },
+  };
+  const stored = "model_context_window=200000\nmodel_auto_compact_token_limit=160000";
+  let failSave = false;
+  const mounted = await mountPlugin({
+    state: () =>
+      snapshot({
+        settings: {
+          ...snapshot().settings,
+          configs: [magpie, normal],
+          defaultConfigId: magpie.id,
+          codexMagpieExtraArgs: stored,
+        },
+      }),
+    settings: (body) => {
+      if (failSave) throw new Error("settings save failed");
+      const input = body as Record<string, unknown>;
+      return {
+        acpIdleTimeoutSeconds: 300,
+        ...input,
+        schemaVersion: 2,
+        softReminderSeconds: 600,
+        softReminderSteps: 20,
+        hardTimeoutSeconds: null,
+      };
+    },
+    codexProviderModels: async (id, source) => {
+      assert.equal(id, "magpie");
+      assert.equal(source, "gateway");
+      return { modelProvider: id, models: ["magpie-1"] };
+    },
+  });
+  try {
+    await openSettings(mounted);
+    const label = "Codex Magpie 共用启动参数（每行一项）";
+    const field = byLabel(mounted.container, label) as HTMLTextAreaElement;
+    assert.ok(field, "共用启动参数输入框");
+    assert.equal(field.value, stored, "现有读取值回填");
+    assert.match(field.placeholder, /model_context_window=200000/);
+    assert.match(field.placeholder, /model_auto_compact_token_limit=160000/);
+
+    const edited =
+      "model_context_window=300000\nmodel_auto_compact_token_limit=250000";
+    await typeInto(field, edited);
+    await waitFor(
+      () => !button(mounted.container, "保存设置").disabled,
+      "可保存共享参数",
+    );
+    button(mounted.container, "保存设置").click();
+    await waitFor(
+      () => callsTo(mounted, "/settings").length === 1,
+      "保存共享参数",
+    );
+    const first = callsTo(mounted, "/settings")[0]!.body as {
+      codexMagpieExtraArgs?: string;
+      retentionDays?: number;
+      configs: Array<Record<string, any>>;
+    };
+    assert.equal(first.codexMagpieExtraArgs, edited);
+    assert.equal(first.retentionDays, 1, "常规设置仍在同一次请求中保存");
+    assert.equal(first.configs.length, 2);
+    assert.equal(first.configs[0]!.model, "magpie-1");
+    assert.equal(first.configs[0]!.effort, "high", "保留已存 effort");
+    assert.deepEqual(first.configs[1]!.codex, {
+      modelProvider: "openai",
+      env: { KEEP: "1" },
+      legacyExtraArgs: ["--search"],
+    });
+    assert.equal(first.configs[1]!.model, "gpt-6-sol");
+
+    const clearedField = byLabel(mounted.container, label) as HTMLTextAreaElement;
+    await typeInto(clearedField, "   ");
+    button(mounted.container, "保存设置").click();
+    await waitFor(
+      () => callsTo(mounted, "/settings").length === 2,
+      "清除共享参数",
+    );
+    const second = callsTo(mounted, "/settings")[1]!.body as {
+      codexMagpieExtraArgs?: string;
+      configs: Array<Record<string, any>>;
+    };
+    assert.equal(second.codexMagpieExtraArgs, "", "空值清除");
+    assert.equal(second.configs[0]!.effort, "high");
+    assert.equal(second.configs[1]!.model, "gpt-6-sol");
+    await waitFor(
+      () =>
+        (byLabel(mounted.container, label) as HTMLTextAreaElement).value === "",
+      "清除后回填服务端值",
+    );
+
+    // A rejected save keeps the whole draft, including the launch overrides.
+    failSave = true;
+    const retryField = byLabel(mounted.container, label) as HTMLTextAreaElement;
+    await typeInto(retryField, "model_context_window=350000");
+    button(mounted.container, "保存设置").click();
+    await waitFor(
+      () => callsTo(mounted, "/settings").length === 3,
+      "失败保存请求",
+    );
+    await waitFor(() => {
+      const saveButton = findButton(mounted.container, "保存设置");
+      return Boolean(saveButton) && !saveButton!.disabled;
+    }, "失败后可重试");
+    assert.equal(
+      (byLabel(mounted.container, label) as HTMLTextAreaElement).value,
+      "model_context_window=350000",
+      "保存失败保留草稿",
+    );
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: fixed Codex Magpie effort ignores host metadata and hides unrelated catalog errors", async () => {
+  const magpie = {
+    id: "magpie-default",
+    name: "Magpie default",
+    type: "codex-magpie",
+    enabled: true,
+    roles: [],
+    concurrency: 3,
+    hardTimeoutSeconds: 600,
+    model: "magpie-1",
+    effort: "max",
+  };
+  const bare = {
+    ...magpie,
+    id: "magpie-bare",
+    name: "Magpie bare",
+    effort: null,
+  };
+  const mounted = await mountPlugin({
+    state: () =>
+      snapshot({
+        settings: {
+          ...snapshot().settings,
+          configs: [magpie, bare],
+          defaultConfigId: magpie.id,
+        },
+      }),
+    models: async () => {
+      throw new Error("host codex metadata down");
+    },
+    codexProviders: async () => {
+      throw new Error("host codex directory down");
+    },
+    codexProviderModels: async (id) => ({
+      modelProvider: id,
+      models: ["magpie-1"],
+      // Same id as a host codex model, but with no effort metadata of its own.
+      items: [{ value: "magpie-1", label: "Gateway Magpie" }],
+    }),
+  });
+  try {
+    await openSettings(mounted);
+    const model = byLabel(mounted.container, "配置 1 模型") as HTMLSelectElement;
+    await waitFor(() => optionValues(model).includes("magpie-1"), "网关模型");
+    assert.equal(optionLabels(model)[1], "Gateway Magpie");
+
+    const reasoning = byLabel(
+      mounted.container,
+      "配置 1 reasoning",
+    ) as HTMLSelectElement;
+    assert.deepEqual(
+      optionValues(reasoning),
+      ["", "max"],
+      "已保存的目录外 effort 仍显示并可原样保存",
+    );
+    const bareReasoning = byLabel(
+      mounted.container,
+      "配置 2 reasoning",
+    ) as HTMLSelectElement;
+    assert.deepEqual(
+      optionValues(bareReasoning),
+      [""],
+      "缺少网关 effort 时不从宿主元数据新增选项",
+    );
+    const text = textOf(mounted.container);
+    assert.equal(text.includes("host codex metadata down"), false);
+    assert.equal(text.includes("host codex directory down"), false);
+
+    await waitFor(() => !button(mounted.container, "保存设置").disabled, "可保存");
+    button(mounted.container, "保存设置").click();
+    await waitFor(() => callsTo(mounted, "/settings").length === 1, "保存 Magpie");
+    const body = callsTo(mounted, "/settings")[0]!.body as {
+      configs: Array<Record<string, any>>;
+    };
+    assert.equal(body.configs[0]!.effort, "max");
+    assert.equal(body.configs[0]!.model, "magpie-1");
+    assert.equal(body.configs[1]!.effort, null);
+    assert.equal("codex" in body.configs[0]!, false);
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: saving a Codex Magpie card preserves stored model and effort while its catalog is unavailable", async () => {
+  for (const mode of ["pending", "error"] as const) {
+    const config = {
+      id: "magpie-default",
+      name: "Magpie default",
+      type: "codex-magpie" as const,
+      enabled: true,
+      roles: [],
+      concurrency: 3,
+      hardTimeoutSeconds: 600,
+      model: "magpie-1",
+      effort: "high",
+    };
+    const mounted = await mountPlugin({
+      state: () =>
+        snapshot({
+          settings: {
+            ...snapshot().settings,
+            configs: [config],
+            defaultConfigId: config.id,
+          },
+        }),
+      codexProviderModels:
+        mode === "pending"
+          ? () => new Promise<never>(() => {})
+          : async () => {
+              throw new Error("magpie catalog down");
+            },
+    });
+    try {
+      await openSettings(mounted);
+      const model = byLabel(mounted.container, "配置 1 模型") as HTMLSelectElement;
+      await waitFor(
+        () => optionValues(model).includes("magpie-1"),
+        `${mode} 已保存模型`,
+      );
+      assert.equal(model.value, "magpie-1");
+      const reasoning = byLabel(
+        mounted.container,
+        "配置 1 reasoning",
+      ) as HTMLSelectElement;
+      assert.equal(reasoning.value, "high");
+      assert.deepEqual(optionValues(reasoning), ["", "high"]);
+
+      await waitFor(
+        () => !button(mounted.container, "保存设置").disabled,
+        `${mode} 可保存`,
+      );
+      button(mounted.container, "保存设置").click();
+      await waitFor(
+        () => callsTo(mounted, "/settings").length === 1,
+        `${mode} 保存`,
+      );
+      const body = callsTo(mounted, "/settings")[0]!.body as {
+        configs: Array<Record<string, any>>;
+      };
+      assert.equal(body.configs[0]!.model, "magpie-1");
+      assert.equal(body.configs[0]!.effort, "high");
+    } finally {
+      mounted.unmount();
+    }
   }
 });
 
@@ -1430,7 +2075,7 @@ test("DOM: catalog failures stay local, keep stored values and retry in place", 
     model: "legacy-codex",
     effort: "ultra",
     codex: {
-      modelProvider: "magpie",
+      modelProvider: "custom-svc",
       env: { CODEX_PROXY_BYPASS: "1" },
       legacyExtraArgs: ["-c", "model_provider=magpie"],
     },
@@ -1514,7 +2159,7 @@ test("DOM: catalog failures stay local, keep stored values and retry in place", 
     assert.equal(body.configs[0]!.effort, null);
     assert.equal(body.configs[2]!.model, "legacy-codex");
     assert.equal(body.configs[2]!.effort, "ultra");
-    assert.equal(body.configs[2]!.codex.modelProvider, "magpie");
+    assert.equal(body.configs[2]!.codex.modelProvider, "custom-svc");
     assert.equal(body.configs[1]!.model, "anthropic/legacy-model");
 
     // Retrying recovers the catalogs without clearing any stored selection.
@@ -2332,78 +2977,57 @@ test("DOM: config ids fall back to UUID v4 without randomUUID and stay stable on
   }
 });
 
-test("DOM: duplicating copies the raw Codex env draft, including emptied and invalid text", async () => {
+test("DOM: Codex keeps stored env on save without exposing an env editor", async () => {
   const mounted = await mountPlugin();
   try {
     await openSettings(mounted);
-    const originalEnv = byLabel(
-      mounted.container,
-      "配置 3 Codex 环境变量",
-    ) as HTMLTextAreaElement;
-    await typeInto(originalEnv, "BROKEN");
+    assert.equal(byLabel(mounted.container, "配置 3 Codex 环境变量"), null);
+
     (byLabel(mounted.container, "配置 3 复制") as HTMLButtonElement).click();
     await waitFor(
-      () => Boolean(byLabel(mounted.container, "配置 4 Codex 环境变量")),
+      () => Boolean(byLabel(mounted.container, "配置 4 名称")),
       "复制 Codex 配置",
     );
-    assert.equal(
-      (byLabel(mounted.container, "配置 4 Codex 环境变量") as HTMLTextAreaElement).value,
-      "BROKEN",
-    );
-    await waitFor(
-      () => textOf(mounted.container).includes("需要 KEY=VALUE"),
-      "非法草稿沿用校验",
-    );
-    assert.equal(button(mounted.container, "保存设置").disabled, true);
-    assert.equal(callsTo(mounted, "/settings").length, 0);
-
-    // Fix the copy, clear the source, then duplicate the now-empty draft.
+    assert.equal(byLabel(mounted.container, "配置 4 Codex 环境变量"), null);
     await typeInto(
-      byLabel(mounted.container, "配置 4 Codex 环境变量") as HTMLTextAreaElement,
-      "A=1",
+      byLabel(mounted.container, "配置 3 名称") as HTMLInputElement,
+      "Codex 原名",
     );
-    await typeInto(originalEnv, "");
-    (byLabel(mounted.container, "配置 3 复制") as HTMLButtonElement).click();
-    await waitFor(
-      () => Boolean(byLabel(mounted.container, "配置 5 Codex 环境变量")),
-      "复制空环境变量",
+    await typeInto(
+      byLabel(mounted.container, "配置 4 名称") as HTMLInputElement,
+      "Codex 副本",
     );
-    assert.equal(
-      (byLabel(mounted.container, "配置 5 Codex 环境变量") as HTMLTextAreaElement).value,
-      "",
-    );
-    await waitFor(() => {
-      const saveButton = findButton(mounted.container, "保存设置");
-      return saveButton !== undefined && !saveButton.disabled;
-    }, "修正后可保存");
+    await waitFor(() => !button(mounted.container, "保存设置").disabled, "可保存");
     button(mounted.container, "保存设置").click();
-    await waitFor(() => callsTo(mounted, "/settings").length === 1, "保存复制结果");
+    await waitFor(() => callsTo(mounted, "/settings").length === 1, "保存环境变量");
     const body = callsTo(mounted, "/settings")[0]!.body as {
       configs: Array<Record<string, any>>;
     };
-    assert.deepEqual(body.configs[2]!.codex.env, {});
-    assert.deepEqual(body.configs[3]!.codex.env, { A: "1" });
-    assert.deepEqual(body.configs[4]!.codex.env, {});
-    assert.deepEqual(
-      body.configs[3]!.codex.legacyExtraArgs,
-      body.configs[2]!.codex.legacyExtraArgs,
+    const byName = Object.fromEntries(
+      body.configs.map((config) => [config.name, config]),
     );
+    assert.deepEqual(byName["Codex 原名"].codex.env, { CODEX_PROXY_BYPASS: "1" });
+    assert.deepEqual(byName["Codex 副本"].codex.env, { CODEX_PROXY_BYPASS: "1" });
+    assert.deepEqual(byName["Codex 副本"].codex.legacyExtraArgs, [
+      "-c",
+      "model_provider=magpie",
+    ]);
   } finally {
     mounted.unmount();
   }
 });
 
-test("DOM: Pi's default model accepts thinking effort and only Codex exposes service/env blocks", async () => {
+test("DOM: Pi's default model accepts thinking effort and only normal Codex exposes a service selector", async () => {
   const mounted = await mountPlugin();
   try {
     await openSettings(mounted);
-    // Only Codex exposes a service/env block; agy and Pi have neither.
+    // Only normal Codex exposes a service selector; no engine exposes an env editor.
     assert.equal(byLabel(mounted.container, "配置 1 Codex 模型服务"), null);
     assert.equal(byLabel(mounted.container, "配置 2 Codex 模型服务"), null);
     assert.equal(byLabel(mounted.container, "配置 1 Codex 环境变量"), null);
     assert.equal(byLabel(mounted.container, "配置 2 Codex 环境变量"), null);
     assert.ok(byLabel(mounted.container, "配置 3 Codex 模型服务"));
-    assert.ok(byLabel(mounted.container, "配置 3 Codex 环境变量"));
+    assert.equal(byLabel(mounted.container, "配置 3 Codex 环境变量"), null);
 
     const piModel = byLabel(mounted.container, "配置 2 模型") as HTMLSelectElement;
     const piReasoning = byLabel(
@@ -2635,7 +3259,7 @@ test("DOM: Codex directory loading/failure is shown on an explicit-service card 
     ...settings.configs[2],
     model: "magpie-1",
     effort: "high",
-    codex: { ...settings.configs[2].codex, modelProvider: "magpie" },
+    codex: { ...settings.configs[2].codex, modelProvider: "custom-svc" },
   };
   let directoryCalls = 0;
   let resolveDirectory: (value: unknown) => void = () => {};
@@ -2673,20 +3297,20 @@ test("DOM: Codex directory loading/failure is shown on an explicit-service card 
       mounted.container,
       "配置 3 reasoning",
     ) as HTMLSelectElement;
-    assert.equal(provider.value, "magpie");
+    assert.equal(provider.value, "custom-svc");
     assert.equal(model.value, "magpie-1");
     assert.equal(reasoning.value, "high");
 
     rejectDirectory(new Error("directory down"));
     await waitFor(() => textOf(card).includes("directory down"), "显式服务卡片显示目录错误");
-    assert.equal(provider.value, "magpie");
+    assert.equal(provider.value, "custom-svc");
     assert.equal(model.value, "magpie-1");
     assert.equal(reasoning.value, "high");
 
     findButton(card, "重试")!.click();
     await waitFor(() => !textOf(card).includes("directory down"), "目录重试恢复");
     assert.equal(directoryCalls, 2);
-    assert.equal(provider.value, "magpie");
+    assert.equal(provider.value, "custom-svc");
     assert.equal(model.value, "magpie-1");
     assert.equal(reasoning.value, "high");
     resolveDirectory(CODEX_DIRECTORY);
@@ -2786,19 +3410,19 @@ test("DOM: reorder buttons keep id-keyed drafts and save the new config order", 
       "Agy 首选",
     );
     await typeInto(
-      byLabel(mounted.container, "配置 3 Codex 环境变量") as HTMLTextAreaElement,
-      "SORT_KEEP=1",
+      byLabel(mounted.container, "配置 3 名称") as HTMLInputElement,
+      "Codex 改名",
     );
 
     assert.equal(
       (byLabel(mounted.container, "配置 1 上移 Agy 首选") as HTMLButtonElement).disabled,
       true,
     );
-    (byLabel(mounted.container, "配置 3 上移 Codex default") as HTMLButtonElement).click();
+    (byLabel(mounted.container, "配置 3 上移 Codex 改名") as HTMLButtonElement).click();
     await waitFor(
       () =>
         configCardNames(mounted.container).join("|") ===
-        "Agy 首选|Codex default|Pi default",
+        "Agy 首选|Codex 改名|Pi default",
       "按钮上移",
     );
     assert.equal(
@@ -2806,14 +3430,10 @@ test("DOM: reorder buttons keep id-keyed drafts and save the new config order", 
       true,
     );
 
-    // The moved card keeps its name input, env text, default id and open state.
+    // The moved card keeps its name input, default id and open state.
     assert.equal(
       (byLabel(mounted.container, "配置 2 名称") as HTMLInputElement).value,
-      "Codex default",
-    );
-    assert.equal(
-      (byLabel(mounted.container, "配置 2 Codex 环境变量") as HTMLTextAreaElement).value,
-      "SORT_KEEP=1",
+      "Codex 改名",
     );
     assert.equal(
       (byLabel(mounted.container, "默认 Worker 配置") as HTMLSelectElement).value,
@@ -2837,16 +3457,16 @@ test("DOM: reorder buttons keep id-keyed drafts and save the new config order", 
     );
     assert.deepEqual(
       body.configs.map((config) => config.name),
-      ["Agy 首选", "Codex default", "Pi default"],
+      ["Agy 首选", "Codex 改名", "Pi default"],
     );
-    assert.equal(body.configs[1]!.codex!.env.SORT_KEEP, "1");
+    assert.equal(body.configs[1]!.codex!.env.CODEX_PROXY_BYPASS, "1");
     assert.equal(body.defaultConfigId, "agy-default");
 
     // The saved order is what the reloaded editor shows.
     await waitFor(
       () =>
         configCardNames(mounted.container).join("|") ===
-        "Agy 首选|Codex default|Pi default",
+        "Agy 首选|Codex 改名|Pi default",
       "保存后顺序一致",
     );
   } finally {
@@ -5484,12 +6104,12 @@ test("DOM: older schema-2 backend without acpIdleTimeoutSeconds keeps other sett
     await openSettings(mounted);
     const acpIdleInput = byLabel(
       mounted.container,
-      "ACP 空闲关闭时间（秒）",
+      "空闲关闭时间（秒）",
     ) as HTMLInputElement;
     assert.equal(acpIdleInput.disabled, true);
     assert.equal(acpIdleInput.value, "");
     assert.ok(
-      textOf(mounted.container).includes("暂不支持配置 ACP 空闲关闭时间"),
+      textOf(mounted.container).includes("暂不支持配置空闲关闭时间"),
     );
 
     const retentionInput = byLabel(
@@ -5600,12 +6220,12 @@ test("DOM: AGY quota sits next to ACP idle timeout, refreshes independently of s
     await openSettings(mounted);
     const acpIdleInput = byLabel(
       mounted.container,
-      "ACP 空闲关闭时间（秒）",
+      "空闲关闭时间（秒）",
     ) as HTMLInputElement;
     const splitRow = acpIdleInput.closest(".worker-settings-split");
-    assert.ok(splitRow, "ACP 空闲关闭时间与 AGY 额度应位于同一行分栏容器内");
+    assert.ok(splitRow, "空闲关闭时间与 AGY 额度应位于同一行分栏容器内");
     const quotaBox = splitRow.querySelector(".worker-agy-quota");
-    assert.ok(quotaBox, "AGY 额度卡片应渲染在 ACP 空闲关闭时间右侧");
+    assert.ok(quotaBox, "AGY 额度卡片应渲染在空闲关闭时间右侧");
 
     await waitFor(
       () => textOf(quotaBox).includes("获取失败：agy 额度查询失败"),

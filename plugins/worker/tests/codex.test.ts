@@ -51,7 +51,7 @@ test("Codex starts with default settings, confirmed thread, usage, and counts", 
   const run = worker.latestRun!;
   assert.equal(worker.type, "codex");
   assert.equal(run.model, null);
-  assert.equal(run.provider, "magpie");
+  assert.equal(run.provider, null);
   assert.equal(run.effort, null);
   assert.equal(run.nativeSessionId, "session-fixture-1");
   assert.equal(run.finalText, "codex answer session-fixture-1");
@@ -70,18 +70,12 @@ test("Codex starts with default settings, confirmed thread, usage, and counts", 
   assert.equal(service.state().counts.total.completed, 1);
 
   const spec = specFor(data, worker.id, run);
-  assert.deepEqual(spec.argv, [
-    codexFixture,
-    "exec",
-    "--json",
-    "-c",
-    'model_provider="magpie"',
-    "-",
-  ]);
+  assert.deepEqual(spec.argv, [codexFixture, "exec", "--json", "-"]);
   assert.equal(spec.cwd, project);
   assert.equal(spec.prompt, "do the fixture work");
   const observed = capture(captureFile);
-  assert.equal(observed.env.CODEX_PROXY_BYPASS, "1");
+  // Normal Codex keeps its configured environment; only the dedicated Magpie runner sets bypass.
+  assert.equal(observed.env.CODEX_PROXY_BYPASS, undefined);
   assert.equal(observed.env.CODEX_HOME, path.join(root, "codex-home"));
   assert.equal(observed.env.CLOUDCLI_PLUGIN_TOKEN, undefined);
 });
@@ -152,7 +146,7 @@ test("Codex settings replace env/args, explicit selection wins, and secrets stay
 
   const observed = capture(captureFile);
   assert.equal(observed.cwd, project);
-  assert.equal(observed.env.CODEX_PROXY_BYPASS, "0");
+  assert.equal(observed.env.CODEX_PROXY_BYPASS, undefined);
   assert.equal(observed.env.TEST_CODEX_CUSTOM, "custom-value");
   assert.equal(observed.env.SECRET_TOKEN, secret);
 

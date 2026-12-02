@@ -789,6 +789,12 @@
 .worker-settings-block input[type="number"] {
   max-width: 140px;
 }
+/* Shared multiline launch overrides reuse the form textarea look and span the row. */
+.worker-settings-block textarea {
+  width: 100%;
+  min-height: 76px;
+  resize: vertical;
+}
 .worker-settings-split {
   display: flex;
   flex-wrap: wrap;

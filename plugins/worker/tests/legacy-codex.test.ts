@@ -92,8 +92,8 @@ test("legacy Codex resume keeps its old provider fallback without fabricating hi
     concurrency: { pi: 3 },
     defaultWorkerType: "dsh",
     codex: {
-      env: { CODEX_PROXY_BYPASS: "1" },
-      extraArgs: ["-c", "model_provider=magpie"],
+      env: { CUSTOM_ENV: "1" },
+      extraArgs: ["-c", "model_provider=custom-gateway"],
     },
   });
   const legacy = legacyWorker(project);
@@ -181,7 +181,7 @@ test("legacy Codex resume keeps its old provider fallback without fabricating hi
   assert.equal(firstResume.latestRun?.legacyCodexProvider, true);
   assert.equal(
     specProvider(data, legacy.id, firstResume.latestRun!.id),
-    'model_provider="magpie"',
+    'model_provider="custom-gateway"',
   );
 
   // A changed config service is read at launch, not written into run history.
@@ -261,4 +261,207 @@ test("legacy Codex resume keeps its old provider fallback without fabricating hi
   assert.equal(freshRun.latestRun?.provider, null);
   assert.equal(freshRun.latestRun?.legacyCodexProvider, undefined);
   assert.equal(specProvider(data, fresh.worker.id, fresh.run.id), null);
+});
+
+test("historical normal Codex runs with recorded or spec-argv Magpie keep exec resume after upgrade clears config", async (t) => {
+  const root = temporaryRoot("worker-legacy-codex-magpie-");
+  const data = path.join(root, "data");
+  const project = path.join(root, "project");
+  fs.mkdirSync(project, { recursive: true });
+  const env = environment(root);
+  fs.mkdirSync(path.join(env.CODEX_HOME!, "sessions"), { recursive: true });
+  for (const threadId of ["magpie-recorded-thread", "magpie-spec-thread", "global-default-thread"]) {
+    fs.writeFileSync(
+      path.join(env.CODEX_HOME!, "sessions", `${threadId}.jsonl`),
+      JSON.stringify({ thread_id: threadId, cwd: project }) + "\n",
+    );
+  }
+
+  const store = new WorkerStore(data);
+  store.saveSettings({
+    schemaVersion: 2,
+    configs: [
+      {
+        id: "pi-default",
+        name: "pi#1",
+        type: "pi",
+        enabled: true,
+        roles: [],
+        concurrency: 3,
+        hardTimeoutSeconds: 600,
+        model: null,
+        effort: null,
+      },
+      {
+        id: "codex-default",
+        name: "codex#1",
+        type: "codex",
+        enabled: true,
+        roles: [],
+        concurrency: 3,
+        hardTimeoutSeconds: 600,
+        model: "gpt-5.4",
+        effort: "high",
+        codex: {
+          modelProvider: "magpie",
+          env: { CODEX_PROXY_BYPASS: "1", KEEP_ME: "yes" },
+          legacyExtraArgs: [],
+        },
+      },
+    ],
+    defaultConfigId: "codex-default",
+    retentionDays: 1,
+    blockedProjectIds: [],
+    softReminderSeconds: 600,
+    softReminderSteps: 20,
+  });
+
+  // 1. Historical normal Codex run with explicit run.provider === "magpie".
+  const recordedWorker: WorkerRecord = {
+    ...legacyWorker(project),
+    id: "worker-magpie-recorded",
+    configId: "codex-default",
+    configName: "codex#1",
+  };
+  store.createWorker(
+    recordedWorker,
+    {
+      ...legacyRun(recordedWorker.id, env.CODEX_HOME!),
+      id: "run-magpie-recorded",
+      provider: "magpie",
+      nativeSessionId: "magpie-recorded-thread",
+    },
+    "parent-1",
+    "req-recorded",
+    "start",
+    "fp-recorded",
+  );
+
+  // 2. Historical normal Codex run with provider: null + spec.json Magpie argv evidence.
+  const specWorker: WorkerRecord = {
+    ...legacyWorker(project),
+    id: "worker-magpie-spec",
+    configId: "codex-default",
+    configName: "codex#1",
+  };
+  store.createWorker(
+    specWorker,
+    {
+      ...legacyRun(specWorker.id, env.CODEX_HOME!),
+      id: "run-magpie-spec",
+      provider: null,
+      legacyCodexProvider: true,
+      nativeSessionId: "magpie-spec-thread",
+    },
+    "parent-1",
+    "req-spec",
+    "start",
+    "fp-spec",
+  );
+  const specDir = path.join(data, "logs", specWorker.id, "run-magpie-spec");
+  fs.mkdirSync(specDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(specDir, "spec.json"),
+    JSON.stringify({ argv: ["codex", "exec", "--json", "-c", 'model_provider="magpie"', "-"] }),
+  );
+
+  // 3. Historical normal Codex run that ran with implicit global default (no provider in run or spec).
+  const globalWorker: WorkerRecord = {
+    ...legacyWorker(project),
+    id: "worker-global-default",
+    configId: "codex-default",
+    configName: "codex#1",
+  };
+  store.createWorker(
+    globalWorker,
+    {
+      ...legacyRun(globalWorker.id, env.CODEX_HOME!),
+      id: "run-global-default",
+      provider: null,
+      nativeSessionId: "global-default-thread",
+    },
+    "parent-1",
+    "req-global",
+    "start",
+    "fp-global",
+  );
+  const globalSpecDir = path.join(data, "logs", globalWorker.id, "run-global-default");
+  fs.mkdirSync(globalSpecDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(globalSpecDir, "spec.json"),
+    JSON.stringify({ argv: ["codex", "exec", "--json", "-"] }),
+  );
+  store.close();
+
+  const service = new WorkerService({
+    dataDirectory: data,
+    environment: env,
+    executablePaths: { codex: codexFixture },
+    guardianCommand: [process.execPath, "--import", tsxLoader, guardianSource],
+  });
+  t.after(async () => {
+    await service.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  service.registerOwner(owner(project), "owner-token");
+
+  // Upgrade cleared Magpie + model/effort + CODEX_PROXY_BYPASS from codex-default.
+  const upgradedCodex = service.settings().configs.find((c) => c.id === "codex-default")!;
+  assert.equal(upgradedCodex.model, null);
+  assert.equal(upgradedCodex.effort, null);
+  assert.deepEqual(upgradedCodex.codex, {
+    modelProvider: null,
+    env: { KEEP_ME: "yes" },
+    legacyExtraArgs: [],
+  });
+
+  // Even after changing codex-default to another provider, historical Magpie runs keep "magpie" on exec resume.
+  const current = service.settings();
+  service.updateSettings({
+    configs: current.configs.map((config) =>
+      config.id === "codex-default"
+        ? { ...config, codex: { ...config.codex!, modelProvider: "other-provider" } }
+        : config,
+    ),
+    defaultConfigId: current.defaultConfigId,
+  });
+
+  await service.resume("owner-1", {
+    workerId: recordedWorker.id,
+    prompt: "resume recorded magpie",
+    requestId: "resume-recorded-magpie",
+  });
+  const resumedRecorded = await waitStatus(service, recordedWorker.id, ["completed"]);
+  assert.equal(resumedRecorded.latestRun?.provider, "magpie");
+  assert.equal(
+    specProvider(data, recordedWorker.id, resumedRecorded.latestRun!.id),
+    'model_provider="magpie"',
+  );
+
+  await service.resume("owner-1", {
+    workerId: specWorker.id,
+    prompt: "resume spec magpie",
+    requestId: "resume-spec-magpie",
+  });
+  const resumedSpec = await waitStatus(service, specWorker.id, ["completed"]);
+  assert.equal(resumedSpec.latestRun?.provider, "magpie");
+  assert.equal(resumedSpec.latestRun?.legacyCodexProvider, undefined);
+  assert.equal(
+    specProvider(data, specWorker.id, resumedSpec.latestRun!.id),
+    'model_provider="magpie"',
+  );
+
+  // Implicit global-default historical run stays null (never picks up Magpie or other-provider).
+  await service.resume("owner-1", {
+    workerId: globalWorker.id,
+    prompt: "resume global default",
+    requestId: "resume-global-default",
+  });
+  const resumedGlobal = await waitStatus(service, globalWorker.id, ["completed"]);
+  assert.equal(resumedGlobal.latestRun?.provider, null);
+  assert.equal(resumedGlobal.latestRun?.legacyCodexProvider, undefined);
+  assert.equal(
+    specProvider(data, globalWorker.id, resumedGlobal.latestRun!.id),
+    null,
+  );
 });

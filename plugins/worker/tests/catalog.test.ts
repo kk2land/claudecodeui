@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   AGY_NO_FALLBACK_LABEL,
+  CODEX_PROVIDER_MODELS_TTL_MS,
   agyFallbackModelOptions,
   agyModelOptions,
   codexModelOptions,
   effortOptionsFor,
   piModelOptions,
+  providerCatalogFresh,
 } from "../client/catalog.js";
 import {
   agyEffortConflict,
@@ -248,4 +250,54 @@ test("agy model rows split into the Gemini select and the Claude-only fallback s
   assert.deepEqual(agyFallbackModelOptions(null, null), [
     { value: "", label: AGY_NO_FALLBACK_LABEL, effort: [] },
   ]);
+});
+
+test("Codex gateway catalogs stay fresh for exactly 60 seconds", () => {
+  const now = 1_000_000;
+  assert.equal(CODEX_PROVIDER_MODELS_TTL_MS, 60_000);
+  assert.equal(providerCatalogFresh(now - 59_999, now), true);
+  assert.equal(providerCatalogFresh(now - 60_000, now), false);
+  assert.equal(providerCatalogFresh(undefined, now), false);
+  assert.equal(providerCatalogFresh(now, now), true);
+});
+
+test("Codex Magpie trusts only its gateway item effort, never host metadata", () => {
+  const metadata = {
+    DEFAULT: "magpie-1",
+    OPTIONS: [
+      {
+        value: "magpie-1",
+        label: "Host Magpie",
+        effort: { default: "high", values: [{ value: "high" }, { value: "max" }] },
+      },
+    ],
+  };
+  const service = {
+    modelProvider: "magpie",
+    models: ["magpie-1"],
+    items: [{ value: "magpie-1", label: "Gateway Magpie" }],
+  };
+  const fixed = codexModelOptions(metadata, service, null, null, true);
+  assert.deepEqual(fixed, [
+    { value: "", label: "使用默认值", effort: [] },
+    { value: "magpie-1", label: "Gateway Magpie", effort: [] },
+  ]);
+  assert.deepEqual(
+    effortOptionsFor(fixed, "magpie-1", null).map((option) => option.value),
+    [""],
+  );
+  // A saved effort stays visible and selectable, but colliding host metadata adds no new options.
+  assert.deepEqual(
+    effortOptionsFor(
+      codexModelOptions(metadata, service, "magpie-1", "max", true),
+      "magpie-1",
+      "max",
+    ).map((option) => option.value),
+    ["", "max"],
+  );
+  // Normal Codex still supplements the same ids from host metadata.
+  assert.deepEqual(
+    codexModelOptions(metadata, service, null, null).at(-1),
+    { value: "magpie-1", label: "Gateway Magpie", effort: ["high", "max"] },
+  );
 });

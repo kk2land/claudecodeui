@@ -147,7 +147,7 @@ test("non-Codex provider is rejected for new work while an old request replays",
         ...replayInput,
         requestId: "new-provider",
       }),
-    /provider 仅 Codex 支持/,
+    /provider 仅普通 codex 支持/,
   );
   await assert.rejects(
     () =>
@@ -155,7 +155,7 @@ test("non-Codex provider is rejected for new work while an old request replays",
         "owner-1",
         startInput({ type: "pi", provider: "legacy-provider", requestId: "new-pi-provider" }),
       ),
-    /provider 仅 Codex 支持/,
+    /provider 仅普通 codex 支持/,
   );
   await assert.rejects(
     () =>
@@ -165,7 +165,7 @@ test("non-Codex provider is rejected for new work while an old request replays",
         provider: "legacy-provider",
         requestId: "resume-provider",
       }),
-    /provider 仅 Codex 支持/,
+    /provider 仅普通 codex 支持/,
   );
   assert.equal(service.get(worker.id).runs.length, 1);
 });

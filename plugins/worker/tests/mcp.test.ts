@@ -111,13 +111,14 @@ test("real MCP handshake exposes 12 tools and executes worker tools", async (t) 
   const startSchema = tools.tools.find((tool) => tool.name === "worker_start")
     ?.inputSchema as { properties?: { type?: { enum?: string[] } } } | undefined;
   assert.ok(startSchema?.properties?.type?.enum?.includes("agy"));
+  assert.ok(startSchema?.properties?.type?.enum?.includes("codex-magpie"));
   const toolsJson = JSON.stringify(tools);
   t.diagnostic(`tools/list json: ${Buffer.byteLength(toolsJson, "utf8")}B`);
   const codexEnvSecret = "{{SECRET_xk2p9vqa}}";
   const codexArgSecret = "{{SECRET_hs8m4trc}}";
   const codex = {
-    env: { SECRET_TOKEN: codexEnvSecret, CODEX_PROXY_BYPASS: "1" },
-    extraArgs: ["-c", "model_provider=magpie", "--token", codexArgSecret],
+    env: { SECRET_TOKEN: codexEnvSecret, CUSTOM_ENV: "1" },
+    extraArgs: ["-c", "model_provider=custom-gateway", "--token", codexArgSecret],
   };
   service.updateSettings({
     concurrency: { pi: 3 },
@@ -157,18 +158,32 @@ test("real MCP handshake exposes 12 tools and executes worker tools", async (t) 
       codex?: unknown;
     };
   }).settings;
-  assert.deepEqual(contextSettings.concurrency, { dsh: 1, pi: 3, codex: 3, agy: 1 });
+  assert.deepEqual(contextSettings.concurrency, {
+    dsh: 1,
+    pi: 3,
+    codex: 3,
+    "codex-magpie": 1,
+    agy: 1,
+  });
   assert.deepEqual(contextSettings.defaults, {
     dsh: { model: null, effort: null },
     pi: { model: "mcp-default-model", effort: "medium" },
     codex: { model: null, effort: null },
+    "codex-magpie": { model: null, effort: null },
     agy: { model: null, effort: null },
   });
-  assert.deepEqual(contextSettings.enabled, { dsh: false, pi: true, codex: true, agy: false });
+  assert.deepEqual(contextSettings.enabled, {
+    dsh: false,
+    pi: true,
+    codex: true,
+    "codex-magpie": false,
+    agy: false,
+  });
   assert.deepEqual(contextSettings.roles, {
     dsh: [],
     pi: ["code_review"],
     codex: [],
+    "codex-magpie": [],
     agy: [],
   });
   assert.equal("codex" in contextSettings, false);
@@ -177,7 +192,7 @@ test("real MCP handshake exposes 12 tools and executes worker tools", async (t) 
   }).settings.configs;
   assert.deepEqual(
     mcpConfigs.find((config) => config.type === "codex")?.codex,
-    { modelProvider: "magpie" },
+    { modelProvider: "custom-gateway" },
   );
   const serializedContext = JSON.stringify(context);
   assert.equal(serializedContext.includes(codexEnvSecret), false);
@@ -187,7 +202,7 @@ test("real MCP handshake exposes 12 tools and executes worker tools", async (t) 
   // longer stores it inside the extra args.
   const projectedCodex = {
     env: codex.env,
-    extraArgs: ["--token", codexArgSecret, "-c", "model_provider=magpie"],
+    extraArgs: ["--token", codexArgSecret, "-c", "model_provider=custom-gateway"],
   };
   assert.deepEqual(service.state().settings.codex, projectedCodex);
   assert.deepEqual(service.settings().codex, projectedCodex);
@@ -1229,4 +1244,53 @@ test("worker_yield reports an actual refusal and only succeeds when the host can
   assert.equal(handoff.isError, undefined);
   assert.deepEqual(text(handoff), { handoffRequested: true });
   assert.equal(yields, 1);
+});
+
+test("MCP exposes codex-magpie without codex settings and rejects provider overrides", async (t) => {
+  const { service } = createService(t, temporaryRoot("worker-mcp-magpie-"));
+  const current = service.settings();
+  service.updateSettings({
+    configs: [
+      ...current.configs,
+      {
+        id: "magpie-mcp",
+        name: "Magpie MCP",
+        type: "codex-magpie",
+        enabled: true,
+        roles: [],
+        concurrency: 1,
+        hardTimeoutSeconds: 300,
+        model: "gpt-5.4",
+        effort: "high",
+      },
+    ],
+    defaultConfigId: current.defaultConfigId,
+  });
+  const host = await mcpServer(service, "owner-token");
+  t.after(host.close);
+  const client = new Client({ name: "worker-mcp-magpie-client", version: "1.0.0" });
+  t.after(() => client.close());
+  await client.connect(
+    new StreamableHTTPClientTransport(host.url, {
+      requestInit: { headers: { authorization: "Bearer owner-token" } },
+    }),
+  );
+
+  const ctx = text(await client.callTool({ name: "worker_context", arguments: {} })) as {
+    settings: { configs: Array<{ id: string; type: string; codex?: unknown }> };
+  };
+  const magpieView = ctx.settings.configs.find((config) => config.id === "magpie-mcp")!;
+  assert.equal(magpieView.type, "codex-magpie");
+  assert.equal("codex" in magpieView, false);
+
+  const rejected = await client.callTool({
+    name: "worker_start",
+    arguments: startInput({
+      type: "codex-magpie",
+      provider: "openai",
+      requestId: "mcp-magpie-override",
+    }),
+  });
+  assert.equal(rejected.isError, true);
+  assert.match(raw(rejected), /codex-magpie 固定使用 magpie 服务/);
 });

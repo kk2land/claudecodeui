@@ -15,6 +15,12 @@ import type { WorkerTaskRole } from "../shared/task-roles.js";
 const timeoutSeconds = z.number().int().positive().nullable().optional().describe(
   "start/resume 默认省略，使用所选配置的硬超时。仅当用户明确指定本轮硬超时时传秒数。用户明确要求本轮取消硬超时时传 null",
 );
+const providerField = z
+  .string()
+  .optional()
+  .describe(
+    "普通 codex 的可选独立模型服务；codex-magpie 固定为 magpie 不可覆盖，Pi/agy 请使用完整 model",
+  );
 const viewField = z
   .enum(["compact"])
   .optional()
@@ -33,7 +39,7 @@ const startShape = {
     .string()
     .optional()
     .describe("指定配置 id，须存在且启用。故障后为同一任务回退默认配置时，传完整 worker_context 的 settings.defaultConfigId、原 taskRole 和新 requestId。省略 configId 时按已启用配置路由：角色匹配项按配置顺序取第一个尚有并发空位的匹配配置（可跨引擎），都满时在第一个匹配配置排队，不会为了容量改用不含该角色的配置；无角色匹配时默认配置优先。AGY 配置在 Gemini 额度耗尽时按其 Claude 备用模型派发，两个额度组都耗尽时跳过该配置，无可选配置时返回 AGY_QUOTA_REACHED"),
-  type: z.enum(["pi", "codex", "agy"]).optional(),
+  type: z.enum(["pi", "codex", "codex-magpie", "agy"]).optional(),
   taskRole: z
     .enum(taskRoleValues)
     .optional()
@@ -47,7 +53,7 @@ const startShape = {
   }),
   writePaths: z.array(z.string()),
   model: z.string().optional(),
-  provider: z.string().optional().describe("独立模型服务，仅 Codex 支持；Pi/agy 请使用完整 model"),
+  provider: providerField,
   effort: z.string().optional(),
   timeoutSeconds,
   requestId: z.string(),
@@ -288,7 +294,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_start",
     {
-      description: "异步启动一个 Pi、Codex 或 Antigravity (agy) 子任务，必须显式选择 worktree 或 existing 工作区。接受后立即返回（可能仍在排队），运行提醒与终态通过 Worker outbox 自动通知父会话，不要轮询保活",
+      description: "异步启动一个 Pi、Codex、Codex Magpie (codex-magpie) 或 Antigravity (agy) 子任务，必须显式选择 worktree 或 existing 工作区。接受后立即返回（可能仍在排队），运行提醒与终态通过 Worker outbox 自动通知父会话，不要轮询保活",
       inputSchema: startShape,
     },
     async ({ view, ...input }) => {
@@ -315,7 +321,7 @@ export function createWorkerMcpServer(
           .optional()
           .describe("本轮需求的简短标题；省略时取 prompt 首个非空行。不会重命名历史运行"),
         model: z.string().optional(),
-        provider: z.string().optional().describe("独立模型服务，仅 Codex 支持；Pi/agy 请使用完整 model"),
+        provider: providerField,
         effort: z.string().optional(),
         timeoutSeconds,
         requestId: z.string(),

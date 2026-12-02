@@ -20,6 +20,23 @@ export type SelectOption = { value: string; label: string };
 /** One model row plus the effort levels the catalog reports for that model. */
 export type ModelSelectOption = SelectOption & { effort: string[] };
 
+/** The fixed Codex inference service behind the Codex Magpie engine. */
+export const CODEX_MAGPIE_PROVIDER = "magpie";
+
+/**
+ * A Codex service model catalog stays valid for one minute. Expiry is checked lazily when the
+ * model select is opened or reused; nothing polls in the background.
+ */
+export const CODEX_PROVIDER_MODELS_TTL_MS = 60_000;
+
+/** True while a fetched catalog may still be shown without another gateway request. */
+export function providerCatalogFresh(
+  fetchedAt: number | undefined,
+  now: number,
+): boolean {
+  return fetchedAt !== undefined && now - fetchedAt < CODEX_PROVIDER_MODELS_TTL_MS;
+}
+
 export const DEFAULT_MODEL_LABEL = "使用默认值";
 export const DEFAULT_EFFORT_LABEL = "默认（沿用执行器）";
 /** AGY's own model directory is optional, so its empty row states the runner fallback explicitly. */
@@ -46,15 +63,37 @@ export async function readCodexProviders(
   return host.codexModelProviders();
 }
 
+/**
+ * One successful service catalog read plus the instant the host actually fetched it. A host
+ * that reuses its own cached gateway listing reports the original success time so the editor's
+ * TTL does not restart on every settings reopen; older hosts omit it and the caller counts
+ * from now.
+ */
+export type CodexProviderCatalogRead = {
+  catalog: CodexServiceModelCatalog;
+  fetchedAt?: number;
+};
+
 /** Reads the models of one Codex inference service. */
 export async function readCodexProviderModels(
   host: WorkerHost,
   modelProvider: string,
   source?: "gateway",
-): Promise<CodexServiceModelCatalog> {
+): Promise<CodexProviderCatalogRead> {
   if (!host.codexModelProviderModels)
     throw new Error("宿主未提供 Codex 模型服务模型目录");
-  return host.codexModelProviderModels(modelProvider, source);
+  const response = await host.codexModelProviderModels(modelProvider, source);
+  // `fetchedAt` is an optional host addition; keep it out of the catalog value itself.
+  const { fetchedAt, ...catalog } = response as CodexServiceModelCatalog & {
+    fetchedAt?: unknown;
+  };
+  return {
+    catalog,
+    fetchedAt:
+      typeof fetchedAt === "number" && Number.isFinite(fetchedAt)
+        ? fetchedAt
+        : undefined,
+  };
 }
 
 function effortValues(option: WorkerModelOption | undefined): string[] {
@@ -88,6 +127,7 @@ export function codexModelOptions(
   providerModels: string[] | CodexServiceModelCatalog | null,
   model: string | null,
   effort: string | null,
+  fixedProvider = false,
 ): ModelSelectOption[] {
   const ids = Array.isArray(providerModels)
     ? providerModels
@@ -98,17 +138,22 @@ export function codexModelOptions(
     // namespace ids (for example `openai/gpt-6-astra`) while the host catalog keys the same
     // model without that prefix; only labels/effort are borrowed, never the value.
     const item = items.find((candidate) => candidate.value === id);
-    const known =
-      metadata?.OPTIONS.find((option) => option.value === id) ??
-      metadata?.OPTIONS.find(
-        (option) => option.value === id.slice(id.lastIndexOf("/") + 1),
-      );
+    // A fixed service (Codex Magpie) trusts only its own gateway items: host codex metadata
+    // must not lend a label or effort to a same-named model from another service.
+    const known = fixedProvider
+      ? undefined
+      : (metadata?.OPTIONS.find((option) => option.value === id) ??
+        metadata?.OPTIONS.find(
+          (option) => option.value === id.slice(id.lastIndexOf("/") + 1),
+        ));
     return {
       value: id,
       label: item?.label ?? known?.label ?? id,
       effort: item?.effort?.values.length
         ? effortValues(item)
-        : effortValues(known),
+        : fixedProvider
+          ? []
+          : effortValues(known),
     };
   });
   return withSavedModel(
@@ -219,6 +264,7 @@ export function modelOptionsFor(
     catalogs.codexProviderModels,
     config.model,
     config.effort,
+    config.type === "codex-magpie",
   );
 }
 

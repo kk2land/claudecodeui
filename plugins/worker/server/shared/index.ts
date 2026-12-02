@@ -29,6 +29,11 @@ export type WorkerSettingsRecord = Pick<
    * blocked, preserving rows written before this setting existed.
    */
   blockedProjectIds?: string[];
+  /**
+   * Optional canonical newline-delimited `key=value` extra `-c` overrides for `codex-magpie`.
+   * Absence means no overrides are configured; `projectSettings` exposes `""`.
+   */
+  codexMagpieExtraArgs?: string;
 };
 
 /** Validated internal error raised by service boundaries; `code` is stable for API responses. */

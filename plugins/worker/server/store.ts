@@ -19,9 +19,11 @@ import {
   INITIAL_CONFIG_NAMES,
   defaultSettingsRecord,
   isCanonicalSettings,
+  isMagpieProvider,
   migrateLegacySettings,
   normalizeSettingsRecord,
   projectSettings,
+  sanitizeCodexMagpieSettings,
 } from "./settings.js";
 
 /** Read-only schema-2 defaults plus their compatibility projections. */
@@ -47,6 +49,7 @@ export type WorkerHistoryPageResult<T> = { items: T[]; hasMore: boolean };
 export class WorkerStore {
   private readonly db: Database.Database;
   private readonly acpIdleFallbackSeconds: number | undefined;
+  private codexMagpieChecked = false;
   constructor(
     readonly directory: string,
     options: { acpIdleTimeoutSeconds?: number } = {},
@@ -111,6 +114,10 @@ export class WorkerStore {
         engine TEXT PRIMARY KEY,
         until INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS migrations (
+        name TEXT PRIMARY KEY,
+        applied_at TEXT NOT NULL
+      );
     `);
     const requestColumns = new Set(
       (
@@ -166,28 +173,54 @@ export class WorkerStore {
       this.transaction(() => {
         this.saveSettings(record);
         this.backfillLegacyRecords(record);
+        this.recordMigration("codex_magpie_run_backfill");
       });
+      this.codexMagpieChecked = true;
       return record;
     }
     const stored = JSON.parse(row.body) as Record<string, unknown>;
     if (isCanonicalSettings(stored)) {
-      const { hardTimeoutSeconds, ...record } = stored as unknown as WorkerSettingsRecord & {
+      const { hardTimeoutSeconds, ...base } = stored as unknown as WorkerSettingsRecord & {
         hardTimeoutSeconds?: number | null;
       };
+      let record: WorkerSettingsRecord = base;
       let changed = false;
       if (
         hardTimeoutSeconds !== undefined ||
         record.configs.some((config) => config.hardTimeoutSeconds === undefined)
       ) {
-        record.configs = record.configs.map((config) => ({
-          ...config,
-          hardTimeoutSeconds: config.hardTimeoutSeconds === undefined
-            ? hardTimeoutSeconds ?? 600
-            : config.hardTimeoutSeconds,
-        }));
+        record = {
+          ...record,
+          configs: record.configs.map((config) => ({
+            ...config,
+            hardTimeoutSeconds: config.hardTimeoutSeconds === undefined
+              ? hardTimeoutSeconds ?? 600
+              : config.hardTimeoutSeconds,
+          })),
+        };
         changed = true;
       }
-      // Persist only independent schema/timeout repairs. DSH removal is a read-only projection.
+      if (!this.codexMagpieChecked) {
+        const cleaned = sanitizeCodexMagpieSettings(record);
+        if (cleaned.changed) {
+          record = cleaned.record;
+          changed = true;
+        }
+        const needsRunBackfill =
+          cleaned.changed || !this.hasMigration("codex_magpie_run_backfill");
+        // Persist only independent schema/timeout/Magpie cleanup repairs. DSH removal is a read-only projection.
+        if (changed || needsRunBackfill) {
+          this.transaction(() => {
+            if (changed) this.saveSettings(record);
+            if (needsRunBackfill) {
+              this.backfillHistoricalCodexMagpieRuns();
+              this.recordMigration("codex_magpie_run_backfill");
+            }
+          });
+          changed = false;
+        }
+        this.codexMagpieChecked = true;
+      }
       if (changed) this.saveSettings(record);
       return normalizeSettingsRecord(record);
     }
@@ -195,7 +228,9 @@ export class WorkerStore {
     this.transaction(() => {
       this.saveSettings(record);
       this.backfillLegacyRecords(record);
+      this.recordMigration("codex_magpie_run_backfill");
     });
+    this.codexMagpieChecked = true;
     return record;
   }
 
@@ -279,25 +314,74 @@ export class WorkerStore {
     }
   }
 
+  private hasMigration(name: string): boolean {
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM migrations WHERE name=?").get(name),
+    );
+  }
+
+  private recordMigration(name: string): void {
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO migrations(name, applied_at) VALUES(?, ?)",
+      )
+      .run(name, new Date().toISOString());
+  }
+
+  private readSpecSelection(
+    run: WorkerRun,
+    type: WorkerRecord["type"],
+  ): SpecSelection | null {
+    const spec = path.join(
+      this.directory,
+      "logs",
+      run.workerId,
+      run.id,
+      "spec.json",
+    );
+    let argv: unknown;
+    try {
+      argv = (JSON.parse(fs.readFileSync(spec, "utf8")) as { argv?: unknown })
+        .argv;
+    } catch {
+      argv = null;
+    }
+    if (!Array.isArray(argv) || !argv.every((item) => typeof item === "string")) {
+      return null;
+    }
+    return parseSpecSelection(argv as string[], type);
+  }
+
+  /**
+   * Preserves historical Codex runs that actually ran with Magpie via `spec.json` argv when the
+   * upgrade clears Magpie from normal Codex configs. Runs with no Magpie spec evidence stay null
+   * so implicit global-default runs are never conflated with historical Magpie threads.
+   */
+  private backfillHistoricalCodexMagpieRuns(): void {
+    const rows = this.db
+      .prepare(
+        `SELECT r.body
+           FROM runs r
+           JOIN workers w ON w.id = r.worker_id
+          WHERE json_extract(w.body, '$.type') = 'codex'
+            AND json_extract(r.body, '$.provider') IS NULL`,
+      )
+      .all() as RunRow[];
+    for (const row of rows) {
+      const run = JSON.parse(row.body) as WorkerRun;
+      const selection = this.readSpecSelection(run, "codex");
+      if (!isMagpieProvider(selection?.provider)) continue;
+      run.provider = "magpie";
+      delete run.legacyCodexProvider;
+      this.saveRun(run);
+    }
+  }
+
   private backfillRunSelection(run: WorkerRun, type: WorkerRecord["type"]): boolean {
     let changed = false;
     if (run.model === null || run.provider === null || run.effort === null) {
-      const spec = path.join(
-        this.directory,
-        "logs",
-        run.workerId,
-        run.id,
-        "spec.json",
-      );
-      let argv: unknown;
-      try {
-        argv = (JSON.parse(fs.readFileSync(spec, "utf8")) as { argv?: unknown })
-          .argv;
-      } catch {
-        argv = null;
-      }
-      if (Array.isArray(argv) && argv.every((item) => typeof item === "string")) {
-        const selection = parseSpecSelection(argv as string[], type);
+      const selection = this.readSpecSelection(run, type);
+      if (selection) {
         for (const key of ["model", "provider", "effort"] as const) {
           if (run[key] === null && selection[key] !== null) {
             run[key] = selection[key];

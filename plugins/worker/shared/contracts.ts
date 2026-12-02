@@ -27,13 +27,14 @@ export const ACP_IDLE_TIMEOUT_MAX_SECONDS = 2_147_483;
  * Historical worker runner stored on records and runs. `dsh` is retained only so old worker
  * records, logs, and notifications remain readable; it is no longer executable or configurable.
  */
-export type WorkerType = "dsh" | "pi" | "codex" | "agy";
+export type WorkerType = "dsh" | "pi" | "codex" | "codex-magpie" | "agy";
 
 /**
  * Native runner that may appear in an executable `WorkerConfig` and accept new starts/resumes.
- * Pi print/JSON, `codex exec`, and the Google Antigravity CLI in print/stream-json mode.
+ * Pi print/JSON, `codex exec`, dedicated Magpie (`codex-magpie`), and the Google Antigravity CLI
+ * in print/stream-json mode.
  */
-export type SupportedWorkerType = "pi" | "codex" | "agy";
+export type SupportedWorkerType = "pi" | "codex" | "codex-magpie" | "agy";
 
 /**
  * Engine names the legacy full-map settings input still edits. DSH was removed from executable
@@ -191,7 +192,7 @@ export type WorkerStartInput = {
    * from `agy models`. None of these engines has an independent service.
    */
   model?: string;
-  /** Independent model service, supported only for Codex; non-Codex requests reject it. */
+  /** Optional independent model service for normal `codex` only; fixed engines (including `codex-magpie`) and Pi/agy reject overrides. */
   provider?: string;
   /**
    * Native reasoning effort. DSH requires an explicit model before effort can be applied; Pi
@@ -227,7 +228,7 @@ export type WorkerResumeInput = {
    */
   taskName?: string;
   model?: string;
-  /** Independent model service, supported only for Codex; non-Codex requests reject it. */
+  /** Optional independent model service for normal `codex` only; fixed engines (including `codex-magpie`) and Pi/agy reject overrides. */
   provider?: string;
   effort?: string;
   /**
@@ -632,6 +633,12 @@ export type WorkerSettings = {
    * `ACP_IDLE_TIMEOUT_ENV` or the 300-second default.
    */
   acpIdleTimeoutSeconds: number;
+  /**
+   * Optional newline-delimited `key=value` extra `-c` overrides for dedicated `codex-magpie`
+   * app-server launches (`model_context_window` and `model_auto_compact_token_limit` only).
+   * New backends always project a string defaulting to `""`; older backends omit it.
+   */
+  codexMagpieExtraArgs?: string;
   softReminderSeconds: number;
   softReminderSteps: number;
   /** Read-only compatibility projection of the default config's hard timeout. */
@@ -655,6 +662,11 @@ export type WorkerSettingsUpdate = {
   retentionDays?: number;
   acpIdleTimeoutSeconds?: number;
   blockedProjectIds?: string[];
+  /**
+   * Optional newline-delimited `key=value` overrides for `codex-magpie` app-server launches.
+   * Omitted keeps the stored value; an empty or blank string explicitly clears it.
+   */
+  codexMagpieExtraArgs?: string;
 };
 
 /**
@@ -859,6 +871,7 @@ export type WorkerCounts = {
   dsh: WorkerCountsByStatus;
   pi: WorkerCountsByStatus;
   codex: WorkerCountsByStatus;
+  "codex-magpie": WorkerCountsByStatus;
   agy: WorkerCountsByStatus;
   total: WorkerCountsByStatus;
 };

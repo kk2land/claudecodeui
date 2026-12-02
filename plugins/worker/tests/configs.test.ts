@@ -56,8 +56,8 @@ function codex(overrides: Partial<WorkerConfig> = {}): WorkerConfig {
     model: null,
     effort: null,
     codex: {
-      modelProvider: "magpie",
-      env: { CODEX_PROXY_BYPASS: "1" },
+      modelProvider: "custom-gateway",
+      env: { CUSTOM_ENV: "1" },
       legacyExtraArgs: [],
     },
     ...overrides,
@@ -81,19 +81,38 @@ test("canonical settings persist only canonical fields and project per-engine de
   assert.equal(saved.schemaVersion, 2);
   assert.equal(saved.defaultWorkerType, "pi");
   assert.equal(saved.defaultConfigId, "dsh-default");
-  assert.deepEqual(saved.concurrency, { dsh: 1, pi: 2, codex: 3, agy: 1 });
-  assert.deepEqual(saved.enabled, { dsh: false, pi: true, codex: true, agy: false });
-  assert.deepEqual(saved.roles, { dsh: [], pi: ["development"], codex: [], agy: [] });
+  assert.deepEqual(saved.concurrency, {
+    dsh: 1,
+    pi: 2,
+    codex: 3,
+    "codex-magpie": 1,
+    agy: 1,
+  });
+  assert.deepEqual(saved.enabled, {
+    dsh: false,
+    pi: true,
+    codex: true,
+    "codex-magpie": false,
+    agy: false,
+  });
+  assert.deepEqual(saved.roles, {
+    dsh: [],
+    pi: ["development"],
+    codex: [],
+    "codex-magpie": [],
+    agy: [],
+  });
   assert.deepEqual(saved.defaults, {
     dsh: { model: null, effort: null },
     // The default config is Pi, so it supplies the Pi projection.
     pi: { model: "dsh-m", effort: "high" },
     codex: { model: null, effort: null },
+    "codex-magpie": { model: null, effort: null },
     agy: { model: null, effort: null },
   });
   assert.deepEqual(saved.codex, {
-    env: { CODEX_PROXY_BYPASS: "1" },
-    extraArgs: ["-c", "model_provider=magpie"],
+    env: { CUSTOM_ENV: "1" },
+    extraArgs: ["-c", "model_provider=custom-gateway"],
   });
   assert.equal(saved.retentionDays, 4);
 
@@ -1188,4 +1207,332 @@ test("role capacity is scoped to the parent session and project", async (t) => {
   assert.equal(sameKey.configId, "codex-b");
 
   for (const workerId of started) await waitStatus(service, workerId, ["completed"]);
+});
+
+test("codex-magpie configs are manually created without a codex object, route by type/configId, and reject provider overrides", async (t) => {
+  const root = temporaryRoot("worker-configs-codex-magpie-");
+  const { service, project, data } = createService(t, root);
+
+  // Fresh/migrated defaults never auto-add a codex-magpie config.
+  assert.equal(
+    service.settings().configs.some((config) => config.type === "codex-magpie"),
+    false,
+  );
+  assert.equal(service.settings().enabled["codex-magpie"], false);
+
+  // Reject a codex-magpie config that carries a normal codex launch block.
+  assert.throws(
+    () =>
+      service.updateSettings({
+        configs: [
+          pi(),
+          {
+            id: "magpie-invalid",
+            name: "Invalid Magpie",
+            type: "codex-magpie",
+            enabled: true,
+            roles: [],
+            concurrency: 2,
+            hardTimeoutSeconds: 300,
+            model: "gpt-5.4",
+            effort: "high",
+            codex: { modelProvider: "magpie", env: {}, legacyExtraArgs: [] },
+          },
+        ],
+        defaultConfigId: "pi-default",
+      }),
+    (error: Error & { code?: string }) => {
+      assert.equal(error.code, "INVALID_SETTINGS");
+      assert.match(error.message, /codex-magpie 配置不能包含/);
+      return true;
+    },
+  );
+
+  // Canonical and legacy settings writes strip Magpie + CODEX_PROXY_BYPASS from normal codex configs.
+  const magpieConfig: WorkerConfig = {
+    id: "magpie-1",
+    name: "Codex Magpie",
+    type: "codex-magpie",
+    enabled: true,
+    roles: ["code_review"],
+    concurrency: 2,
+    hardTimeoutSeconds: 300,
+    model: "gpt-5.4",
+    effort: "high",
+  };
+  const saved = service.updateSettings({
+    configs: [
+      pi(),
+      codex({
+        model: "gpt-5.4",
+        effort: "high",
+        codex: {
+          modelProvider: "magpie",
+          env: { CODEX_PROXY_BYPASS: "1", KEEP_ENV: "ok" },
+          legacyExtraArgs: ["--search"],
+        },
+      }),
+      magpieConfig,
+    ],
+    defaultConfigId: "pi-default",
+  });
+  const cleanedCodex = saved.configs.find((config) => config.id === "codex-default")!;
+  assert.equal(cleanedCodex.model, null);
+  assert.equal(cleanedCodex.effort, null);
+  assert.deepEqual(cleanedCodex.codex, {
+    modelProvider: null,
+    env: { KEEP_ENV: "ok" },
+    legacyExtraArgs: ["--search"],
+  });
+  const storedMagpie = saved.configs.find((config) => config.id === "magpie-1")!;
+  assert.deepEqual(storedMagpie, magpieConfig);
+  assert.equal("codex" in storedMagpie, false);
+  assert.equal(saved.enabled["codex-magpie"], true);
+  assert.equal(saved.concurrency["codex-magpie"], 2);
+  assert.deepEqual(saved.roles["codex-magpie"], ["code_review"]);
+  assert.deepEqual(saved.defaults["codex-magpie"], { model: "gpt-5.4", effort: "high" });
+
+  // Legacy settings API also cannot write back Magpie / CODEX_PROXY_BYPASS onto codex-default.
+  const afterLegacy = service.updateSettings({
+    concurrency: { pi: 3, codex: 2 },
+    defaults: {
+      pi: { model: null, effort: null },
+      codex: { model: "gpt-5.4", effort: "xhigh" },
+    },
+    codex: {
+      env: { CODEX_PROXY_BYPASS: "1", KEEP_LEGACY: "yes" },
+      extraArgs: ["-c", "model_provider=magpie", "--search"],
+    },
+  });
+  const legacyCodex = afterLegacy.configs.find((config) => config.id === "codex-default")!;
+  assert.equal(legacyCodex.model, null);
+  assert.equal(legacyCodex.effort, null);
+  assert.deepEqual(legacyCodex.codex, {
+    modelProvider: null,
+    env: { KEEP_LEGACY: "yes" },
+    legacyExtraArgs: ["--search"],
+  });
+
+  // Routing by type or configId selects codex-magpie, snapshots provider="magpie", and rejects overrides.
+  await assert.rejects(
+    () =>
+      service.start(
+        "owner-1",
+        startInput({
+          type: "codex-magpie",
+          provider: "openai",
+          requestId: "magpie-provider-override",
+        }),
+      ),
+    (error: Error & { code?: string }) => {
+      assert.equal(error.code, "PROVIDER_UNSUPPORTED");
+      return true;
+    },
+  );
+  await assert.rejects(
+    () =>
+      service.start(
+        "owner-1",
+        startInput({
+          configId: "magpie-1",
+          type: "codex",
+          requestId: "magpie-type-mismatch",
+        }),
+      ),
+    (error: Error & { code?: string }) => {
+      assert.equal(error.code, "INVALID_INPUT");
+      assert.match(error.message, /configId 与 type 不一致/);
+      return true;
+    },
+  );
+
+  // Pause dispatch briefly only for clean admission inspection? No—normal start admission snapshots
+  // selection synchronously and records provider="magpie" on the run even before W2 wires the runner.
+  const byType = await service.start(
+    "owner-1",
+    startInput({ type: "codex-magpie", requestId: "magpie-by-type" }),
+  );
+  assert.equal(byType.worker.type, "codex-magpie");
+  assert.equal(byType.worker.configId, "magpie-1");
+  assert.equal(byType.run.model, "gpt-5.4");
+  assert.equal(byType.run.effort, "high");
+  assert.equal(byType.run.provider, "magpie");
+
+  const byConfigId = await service.start(
+    "owner-1",
+    startInput({
+      type: undefined,
+      configId: "magpie-1",
+      model: "gpt-5-mini",
+      effort: "low",
+      requestId: "magpie-by-config-id",
+    }),
+  );
+  assert.equal(byConfigId.worker.type, "codex-magpie");
+  assert.equal(byConfigId.worker.configId, "magpie-1");
+  assert.equal(byConfigId.run.model, "gpt-5-mini");
+  assert.equal(byConfigId.run.effort, "low");
+  assert.equal(byConfigId.run.provider, "magpie");
+
+  // Wait for W1's unimplemented launch path to settle so no background timers linger.
+  await waitStatus(service, byType.worker.id, ["failed", "completed"]);
+  await waitStatus(service, byConfigId.worker.id, ["failed", "completed"]);
+
+  // Resume on a completed codex-magpie worker keeps provider="magpie" and rejects provider overrides.
+  const resumedWorkerId = "worker-magpie-resume-check";
+  const reopenedStore = new WorkerStore(data);
+  t.after(() => reopenedStore.close());
+  reopenedStore.createWorker(
+    {
+      id: resumedWorkerId,
+      type: "codex-magpie",
+      configId: "magpie-1",
+      configName: "Codex Magpie",
+      taskName: "magpie resume check",
+      ownerId: "owner-1",
+      parentSessionId: "parent-1",
+      projectId: "project-1",
+      projectPath: project,
+      writePaths: [],
+      workspace: { mode: "existing", path: project },
+      cwd: project,
+      createdAt: new Date().toISOString(),
+      latestRun: null,
+    },
+    {
+      id: "run-magpie-initial",
+      workerId: resumedWorkerId,
+      requestId: "req-magpie-initial",
+      status: "completed",
+      startedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+      model: "gpt-5.4",
+      provider: "magpie",
+      effort: "high",
+      timeoutSeconds: 300,
+      home: path.join(root, "codex-home"),
+      sessionsRoot: path.join(root, "codex-home", "sessions"),
+      nativeSessionId: "magpie-thread-1",
+      nativeSessionFile: null,
+      exitCode: 0,
+      finalText: "done",
+      error: null,
+      usage: null,
+      progress: {
+        steps: null,
+        phase: "completed",
+        currentTool: null,
+        lastEventAt: null,
+        softReminderSentAt: null,
+        hardTimeoutAt: null,
+      },
+    },
+    "parent-1\u0000project-1",
+    "req-magpie-initial",
+    "start",
+    "fp-magpie-initial",
+  );
+  await assert.rejects(
+    () =>
+      service.resume("owner-1", {
+        workerId: resumedWorkerId,
+        prompt: "override provider",
+        provider: "openai",
+        requestId: "magpie-resume-override",
+      }),
+    (error: Error & { code?: string }) => {
+      assert.equal(error.code, "PROVIDER_UNSUPPORTED");
+      return true;
+    },
+  );
+  const resumed = await service.resume("owner-1", {
+    workerId: resumedWorkerId,
+    prompt: "continue magpie",
+    effort: "medium",
+    requestId: "magpie-resume-ok",
+  });
+  assert.equal(resumed.run.model, "gpt-5.4");
+  assert.equal(resumed.run.effort, "medium");
+  assert.equal(resumed.run.provider, "magpie");
+  assert.equal(resumed.run.legacyCodexProvider, undefined);
+  await waitStatus(service, resumedWorkerId, ["completed"]);
+  assert.ok(service.state().counts["codex-magpie"].completed >= 1);
+});
+
+test("codexMagpieExtraArgs normalizes at the server boundary, persists, keeps omissions, and clears explicitly", async (t) => {
+  const root = temporaryRoot("worker-configs-magpie-extra-args-");
+  const { service, data } = createService(t, root);
+  const current = service.settings();
+  assert.equal(current.codexMagpieExtraArgs, "", "new backends project an empty default");
+  const base = {
+    configs: current.configs,
+    defaultConfigId: current.defaultConfigId,
+  };
+  const persisted = (): Record<string, unknown> => {
+    const database = new Database(path.join(data, "worker.db"), { readonly: true });
+    try {
+      const row = database
+        .prepare("SELECT body FROM settings WHERE id=1")
+        .get() as { body: string };
+      return JSON.parse(row.body) as Record<string, unknown>;
+    } finally {
+      database.close();
+    }
+  };
+
+  const normalized =
+    "model_auto_compact_token_limit=160000\nmodel_context_window=200000";
+  const saved = service.updateSettings({
+    ...base,
+    codexMagpieExtraArgs:
+      "\n  model_auto_compact_token_limit=160000  \n\n model_context_window=200000 \n",
+  });
+  assert.equal(saved.codexMagpieExtraArgs, normalized);
+  assert.equal(persisted().codexMagpieExtraArgs, normalized);
+
+  // Unrelated canonical and legacy saves keep the stored value.
+  const kept = service.updateSettings({ ...base, retentionDays: 2 });
+  assert.equal(kept.codexMagpieExtraArgs, normalized);
+  const legacyKept = service.updateSettings({ concurrency: { pi: 3, codex: 2 } });
+  assert.equal(legacyKept.codexMagpieExtraArgs, normalized);
+  const reopened = new WorkerStore(data);
+  t.after(() => reopened.close());
+  assert.equal(reopened.settings().codexMagpieExtraArgs, normalized);
+
+  // Every malformed shape is rejected atomically and never persisted.
+  const rejected: unknown[] = [
+    42,
+    "unknown_key=5",
+    "model_context_window=5\nmodel_context_window=6",
+    "model_context_window=0",
+    "model_context_window=-1",
+    "model_context_window=1.5",
+    "model_context_window=abc",
+    "model_context_window",
+    "model_context_window=9007199254740992",
+    "=5",
+    "model_context_window=5=6",
+  ];
+  for (const value of rejected) {
+    assert.throws(
+      () =>
+        service.updateSettings({
+          ...base,
+          codexMagpieExtraArgs: value as string,
+        }),
+      (error: Error & { code?: string }) => {
+        assert.equal(error.code, "INVALID_SETTINGS");
+        return true;
+      },
+      `rejects ${JSON.stringify(value)}`,
+    );
+    assert.equal(service.settings().codexMagpieExtraArgs, normalized);
+    assert.equal(persisted().codexMagpieExtraArgs, normalized);
+  }
+
+  // An empty or blank string explicitly clears the stored value.
+  const cleared = service.updateSettings({ ...base, codexMagpieExtraArgs: "  \n\t " });
+  assert.equal(cleared.codexMagpieExtraArgs, "");
+  assert.equal("codexMagpieExtraArgs" in persisted(), false);
+  assert.equal(reopened.settings().codexMagpieExtraArgs, "");
 });

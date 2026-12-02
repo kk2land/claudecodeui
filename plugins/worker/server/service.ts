@@ -31,8 +31,10 @@ import {
   AcpRpcError,
   AcpTransportError,
   LazyAcpProcess,
+  LazyProcess,
 } from "./acp.js";
 import type { AcpEvent, AcpSessionHandle } from "./acp.js";
+import { CodexMagpieProcess } from "./codex-magpie.js";
 import { appendLog, readEventLines, readLogPage } from "./logs.js";
 import { parseHistoricalPiAcp } from "./pi-history.js";
 import { readAgyCatalog } from "./agy-catalog.js";
@@ -73,8 +75,10 @@ import {
   configById,
   extractCodexLaunch,
   normalizeBlockedProjectIds,
+  normalizeCodexMagpieExtraArgs,
   acpIdleTimeoutSecondsFromEnvironment,
   projectSettings,
+  sanitizeNormalCodexConfig,
   validAcpIdleTimeoutSeconds,
   validateConfigEffort,
 } from "./settings.js";
@@ -199,6 +203,9 @@ type AcpGeneration = {
   directory: string;
 };
 
+/** Identity of the shared Magpie app-server: one CODEX_HOME plus the validated argv overrides. */
+type CodexMagpieProfile = { home: string; extraArgs: string };
+
 type NativeSelection = {
   model: string | null;
   provider: string | null;
@@ -248,10 +255,19 @@ export class WorkerService {
   private readonly prompts = new Map<string, string>();
   private readonly pendingAdmissions = new Set<string>();
   private agyAcpProcess: LazyAcpProcess | null = null;
+  /** One dedicated Codex app-server shared by every `codex-magpie` run in this service. */
+  private codexMagpieProcess: LazyProcess<CodexMagpieProcess> | null = null;
+  private codexMagpieBlocked: AcpTransportError | null = null;
+  /** Profile of the live or starting shared app-server; null before the first launch. */
+  private codexMagpieProfile: CodexMagpieProfile | null = null;
   private readonly acpGenerations = new WeakMap<AcpConnection, AcpGeneration>();
+  private readonly codexMagpieGenerations = new WeakMap<
+    CodexMagpieProcess,
+    AcpGeneration
+  >();
   private agyAcpBlocked: AcpTransportError | null = null;
   /**
-   * Effective idle window for the AGY ACP process. A saved settings value wins;
+   * Effective idle window for every shared native process (agy ACP, Codex Magpie). A saved value wins;
    * absent it, this starts at the environment/default fallback and is never persisted implicitly.
    */
   private acpIdleTimeoutSeconds: number;
@@ -293,7 +309,7 @@ export class WorkerService {
       this.store.settings().acpIdleTimeoutSeconds;
     this.workspace = new WorkspaceManager(options.dataDirectory);
     this.now = options.now ?? Date.now;
-    // Pi and AGY each own one lazy ACP process; this constructor never spawns either.
+    // Pi and AGY own lazy ACP processes; Codex Magpie owns a lazy app-server. None spawn here.
     this.reminderTimer = setInterval(() => this.checkReminders(), 1000);
     this.reminderTimer.unref?.();
     this.retentionTimer = setInterval(() => this.pruneHistory(), 60_000);
@@ -496,6 +512,10 @@ export class WorkerService {
         "INVALID_SETTINGS",
         "blockedProjectIds 必须是项目 ID 字符串数组",
       );
+    const codexMagpieExtraArgs =
+      input.codexMagpieExtraArgs === undefined
+        ? current.codexMagpieExtraArgs
+        : normalizeCodexMagpieExtraArgs(input.codexMagpieExtraArgs) || undefined;
     const record: WorkerSettingsRecord = {
       schemaVersion: 2,
       configs,
@@ -506,6 +526,7 @@ export class WorkerService {
       softReminderSteps: current.softReminderSteps,
       acpIdleTimeoutSeconds:
         input.acpIdleTimeoutSeconds ?? current.acpIdleTimeoutSeconds,
+      codexMagpieExtraArgs,
     };
     this.store.saveSettings(record);
     if (input.acpIdleTimeoutSeconds !== undefined)
@@ -592,6 +613,8 @@ export class WorkerService {
           env: { ...config.codex.env },
           legacyExtraArgs: [...config.codex.legacyExtraArgs],
         };
+      if (config.agy)
+        copy.agy = { fallbackModel: config.agy.fallbackModel };
       return copy;
     });
     const byId = new Map(configs.map((config) => [config.id, config]));
@@ -651,13 +674,19 @@ export class WorkerService {
           "工作目录由任务工作区控制，额外参数不支持 -C/--cd",
         );
       // The legacy Codex block replaces the whole launch view: the service is re-extracted from
-      // the new args and cleared when they no longer name one, so stale providers never win.
+      // the new args and cleared when they no longer name one, and legacy Magpie / proxy-bypass
+      // injections are stripped so the old settings API cannot write them back.
       const extracted = extractCodexLaunch([...extraArgs]);
-      initial("codex").codex = {
+      const codexTarget = initial("codex");
+      codexTarget.codex = {
         modelProvider: extracted.modelProvider,
         env: normalizedEnv,
         legacyExtraArgs: extracted.legacyExtraArgs,
       };
+      const sanitized = sanitizeNormalCodexConfig(codexTarget).config;
+      codexTarget.model = sanitized.model;
+      codexTarget.effort = sanitized.effort;
+      codexTarget.codex = sanitized.codex;
     }
     const defaultConfigId =
       input.defaultWorkerType === undefined
@@ -678,6 +707,7 @@ export class WorkerService {
       softReminderSteps: current.softReminderSteps,
       acpIdleTimeoutSeconds:
         input.acpIdleTimeoutSeconds ?? current.acpIdleTimeoutSeconds,
+      codexMagpieExtraArgs: current.codexMagpieExtraArgs,
     };
     this.store.saveSettings(record);
     if (input.acpIdleTimeoutSeconds !== undefined)
@@ -687,10 +717,11 @@ export class WorkerService {
     return projectSettings(record, this.acpIdleTimeoutSeconds);
   }
 
-  /** Updates the AGY idle window without resetting the current idle start. */
+  /** Updates both shared-process idle windows without resetting either current idle start. */
   private applyAcpIdleTimeoutSeconds(seconds: number): void {
     this.acpIdleTimeoutSeconds = seconds;
     this.agyAcpProcess?.setIdleTimeoutMs(seconds * 1000);
+    this.codexMagpieProcess?.setIdleTimeoutMs(seconds * 1000);
   }
 
   /** Validates one canonical config and normalizes its Codex launch view. */
@@ -709,7 +740,7 @@ export class WorkerService {
     if (!SUPPORTED_WORKER_TYPES.includes(type))
       throw new WorkerFailure(
         "INVALID_SETTINGS",
-        "配置 type 必须是 pi、codex 或 agy；DSH 已停止支持",
+        "配置 type 必须是 pi、codex、codex-magpie 或 agy；DSH 已停止支持",
       );
     if (typeof entry.enabled !== "boolean")
       throw new WorkerFailure("INVALID_SETTINGS", "配置 enabled 必须是布尔值");
@@ -766,6 +797,14 @@ export class WorkerService {
       if (!entry.codex || typeof entry.codex !== "object" || Array.isArray(entry.codex))
         throw new WorkerFailure("INVALID_SETTINGS", "Codex 配置必须包含 codex 对象");
       config.codex = this.normalizeCodexConfig(entry.codex as Record<string, unknown>);
+      return sanitizeNormalCodexConfig(config).config;
+    }
+    if (type === "codex-magpie") {
+      if (entry.codex !== undefined && entry.codex !== null)
+        throw new WorkerFailure(
+          "INVALID_SETTINGS",
+          "codex-magpie 配置不能包含普通 codex 配置对象",
+        );
     }
     if (type === "agy") {
       const agy = this.normalizeAgyConfig(entry.agy);
@@ -1219,7 +1258,7 @@ export class WorkerService {
     )
       throw new WorkerFailure(
         "INVALID_INPUT",
-        "type 必须是 pi、codex 或 agy；DSH 已停止支持",
+        "type 必须是 pi、codex、codex-magpie 或 agy；DSH 已停止支持",
       );
     if (typeof input.prompt !== "string" || !input.prompt.trim())
       throw new WorkerFailure("INVALID_INPUT", "prompt 不能为空");
@@ -1511,9 +1550,14 @@ export class WorkerService {
   ): NativeSelection {
     return {
       model: clean(input.model) ?? plannedModel ?? clean(config.model),
-      // Only Codex has an independent service; Pi receives its full model id and DSH routes from
-      // the model patch.
-      provider: type === "codex" ? clean(input.provider) ?? config.codex?.modelProvider ?? null : null,
+      // Only normal `codex` accepts an optional service; `codex-magpie` is fixed to `magpie`.
+      // Pi receives its full model id and DSH routes from the model patch.
+      provider:
+        type === "codex"
+          ? clean(input.provider) ?? config.codex?.modelProvider ?? null
+          : type === "codex-magpie"
+            ? "magpie"
+            : null,
       effort: clean(input.effort) ?? clean(config.effort),
     };
   }
@@ -1533,6 +1577,13 @@ export class WorkerService {
       return {
         model: explicitModel ?? previous.model,
         provider: clean(input.provider) ?? previous.provider,
+        effort,
+      };
+    }
+    if (type === "codex-magpie") {
+      return {
+        model: explicitModel ?? previous.model,
+        provider: "magpie",
         effort,
       };
     }
@@ -1560,7 +1611,9 @@ export class WorkerService {
     if (type !== "codex" && clean(provider))
       throw new WorkerFailure(
         "PROVIDER_UNSUPPORTED",
-        "provider 仅 Codex 支持；Pi/agy 请使用完整 model",
+        type === "codex-magpie"
+          ? "codex-magpie 固定使用 magpie 服务，不支持覆盖 provider"
+          : "provider 仅普通 codex 支持；codex-magpie 固定为 magpie 不可覆盖，Pi/agy 请使用完整 model",
       );
   }
 
@@ -1638,6 +1691,24 @@ export class WorkerService {
             skipped.add(run.id);
             continue;
           }
+          if (worker.type === "codex-magpie") {
+            // One shared app-server can only serve the profile it was spawned with. While it is
+            // busy, leave runs admitted under another profile queued so a matching run or another
+            // engine can start; the late lease release wakes this loop again.
+            const profile: CodexMagpieProfile = {
+              home: run.home,
+              extraArgs: settings.codexMagpieExtraArgs ?? "",
+            };
+            const active = this.codexMagpieProfile;
+            if (
+              active !== null &&
+              !this.sameCodexMagpieProfile(active, profile) &&
+              this.codexMagpieProcess?.hasTasks
+            ) {
+              skipped.add(run.id);
+              continue;
+            }
+          }
           // A cool-down pool blocks only runs that can draw from it; the other pool and every
           // other engine keep their own queues. Re-planning here lets a queued automatic run be
           // taken by this config's other pool instead of waiting for the closed one.
@@ -1702,18 +1773,21 @@ export class WorkerService {
       this.launchAgyAcp(worker, run, runDirectory, prompt, previous, safeEnvironment);
       return;
     }
+    if (worker.type === "codex-magpie") {
+      this.launchCodexMagpie(
+        worker,
+        run,
+        runDirectory,
+        prompt,
+        previous,
+        safeEnvironment,
+        settings.codexMagpieExtraArgs ?? "",
+      );
+      return;
+    }
     const executable = this.executable(worker.type, safeEnvironment);
     if (worker.type === "codex") {
-      // Baseline is captured at actual launch, never while queued: a resumed thread reads the
-      // last cumulative snapshot and the rollout EOF, while a new thread uses known zero.
-      const file =
-        run.nativeSessionFile && fs.existsSync(run.nativeSessionFile)
-          ? run.nativeSessionFile
-          : findCodexSessionFile(run.sessionsRoot, run.nativeSessionId);
-      if (file) run.nativeSessionFile = file;
-      run.codexUsageBaseline = run.nativeSessionId
-        ? codexBaseline(file)
-        : { counters: zeroCodexCounters(), offset: 0 };
+      this.captureCodexBaseline(run);
       this.store.saveRun(run);
     }
     const launch = prepareLaunch({
@@ -1803,6 +1877,21 @@ export class WorkerService {
     });
   }
 
+  /**
+   * Captures the rollout baseline at actual launch, never while queued: a resumed thread reads
+   * the last cumulative snapshot and the rollout EOF, while a new thread uses known zero.
+   */
+  private captureCodexBaseline(run: WorkerRun): void {
+    const file =
+      run.nativeSessionFile && fs.existsSync(run.nativeSessionFile)
+        ? run.nativeSessionFile
+        : findCodexSessionFile(run.sessionsRoot, run.nativeSessionId);
+    if (file) run.nativeSessionFile = file;
+    run.codexUsageBaseline = run.nativeSessionId
+      ? codexBaseline(file)
+      : { counters: zeroCodexCounters(), offset: 0 };
+  }
+
   private agyAcpCommand(environment: NodeJS.ProcessEnv): { executable: string; args: string[] } {
     const injected = this.options.executablePaths?.["agy-acp"];
     return {
@@ -1811,48 +1900,51 @@ export class WorkerService {
     };
   }
 
-  /** Spawns the shared AGY agent under its own process-group guardian. */
-  private spawnAgyAcpProcess(): Promise<AcpConnection> {
-    const safeEnvironment = this.guardianEnvironment(this.environment);
-    const command = this.agyAcpCommand(safeEnvironment);
-    const guardianDirectory = path.join(
-      this.options.dataDirectory,
-      "agy-acp-guardian",
-      `process-${randomUUID()}`,
-    );
+  /**
+   * Starts one shared process (agy ACP or Codex Magpie app-server) under its own detached
+   * guardian. The caller speaks directly to the native process over the guardian's pipes; the
+   * returned `stop` ends the whole process group through guardian IPC and only resolves true
+   * after its final evidence confirms group exit.
+   */
+  private startGuardedSharedProcess(options: {
+    label: string;
+    guardianDirectory: string;
+    argv: string[];
+    cwd: string;
+    environment: NodeJS.ProcessEnv;
+    cleanupAllowed?: () => boolean;
+  }): { child: ReturnType<typeof spawn>; stop: () => Promise<boolean> } {
+    const guardianDirectory = options.guardianDirectory;
     fs.mkdirSync(guardianDirectory, { recursive: true, mode: 0o700 });
     const finalPath = path.join(guardianDirectory, "final.json");
-    const generation: AcpGeneration = {
-      id: path.basename(guardianDirectory),
-      directory: guardianDirectory,
-    };
     const specPath = path.join(guardianDirectory, `spec-${randomUUID()}.json`);
     fs.writeFileSync(
       specPath,
       JSON.stringify({
+        // Guardian "acp" mode inherits this process's stdio, keeping the native protocol on the
+        // pipes below without the guardian parsing or rewriting it. It never applies a hard
+        // timeout; the run service owns per-turn timeouts.
         mode: "acp",
-        argv: [command.executable, ...command.args],
-        cwd: this.options.dataDirectory,
+        argv: options.argv,
+        cwd: options.cwd,
         timeoutSeconds: null,
         runDirectory: guardianDirectory,
-        executable: command.executable,
+        executable: options.argv[0],
       }),
       { mode: 0o600 },
     );
     const [guardian, ...prefix] = this.guardianCommand();
     const child = spawn(guardian!, [...prefix, specPath], {
       cwd: guardianDirectory,
-      env: safeEnvironment,
+      env: options.environment,
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe", "ipc"],
     });
-    // The guardian owns the agent's process group, so a fork-bomb of tools cannot outlive it.
+    // The guardian owns the native process group, so a fork-bomb of tools cannot outlive it.
     // Its stderr stays service-level; it is never mixed into a run's logs.
     child.stderr?.on("data", (chunk: Buffer) => process.stderr.write(chunk));
     let stopPromise: Promise<boolean> | null = null;
-    // Stop through the guardian's IPC channel and wait for its final group evidence. This stays
-    // separate from AcpConnection's direct-child reaper: the agent is in the guardian's group.
-    const stopGuardian = (): Promise<boolean> =>
+    const stop = (): Promise<boolean> =>
       (stopPromise ??= (async () => {
         try {
           child.stdin?.end();
@@ -1907,17 +1999,43 @@ export class WorkerService {
         } catch {
           return false;
         }
-        if (confirmed && !this.acpGenerationInUse(generation.id)) {
+        if (confirmed && (options.cleanupAllowed?.() ?? true)) {
           try {
             fs.rmSync(guardianDirectory, { recursive: true, force: true });
           } catch (error) {
             process.stderr.write(
-              "worker acp guardian directory cleanup failed: " + String(error) + "\n",
+              `worker ${options.label} guardian directory cleanup failed: ` +
+                String(error) +
+                "\n",
             );
           }
         }
         return confirmed;
       })());
+    return { child, stop };
+  }
+
+  /** Spawns the shared AGY agent under its own process-group guardian. */
+  private spawnAgyAcpProcess(): Promise<AcpConnection> {
+    const safeEnvironment = this.guardianEnvironment(this.environment);
+    const command = this.agyAcpCommand(safeEnvironment);
+    const guardianDirectory = path.join(
+      this.options.dataDirectory,
+      "agy-acp-guardian",
+      `process-${randomUUID()}`,
+    );
+    const generation: AcpGeneration = {
+      id: path.basename(guardianDirectory),
+      directory: guardianDirectory,
+    };
+    const { child, stop: stopGuardian } = this.startGuardedSharedProcess({
+      label: "acp",
+      guardianDirectory,
+      argv: [command.executable, ...command.args],
+      cwd: this.options.dataDirectory,
+      environment: safeEnvironment,
+      cleanupAllowed: () => !this.acpGenerationInUse(generation.id),
+    });
     return AcpConnection.connect(child, {
       clientInfo: { name: "cloudcli-worker", version: "1.0.0" },
       initializeTimeoutMs: 15_000,
@@ -1948,6 +2066,367 @@ export class WorkerService {
       idleTimeoutMs: this.acpIdleTimeoutSeconds * 1000,
     });
     return this.agyAcpProcess;
+  }
+
+  private codexMagpieCommand(
+    environment: NodeJS.ProcessEnv,
+    extraArgs: string,
+  ): {
+    executable: string;
+    args: string[];
+  } {
+    // A dedicated app-server always routes through the Magpie provider. The provider is fixed
+    // in argv at spawn time so no per-turn override can change it.
+    const injected = this.options.executablePaths?.["codex-magpie"];
+    const args = [
+      "app-server",
+      "-c",
+      'model_provider="magpie"',
+      // The host reads thread/closed to finish a released thread; the official default keeps
+      // the thread loaded for a delay, so ask for immediate unload explicitly.
+      "-c",
+      "thread_unload_delay_secs=0",
+    ];
+    // Validated startup overrides are already normalized; fixed in argv next to the provider so a
+    // later settings save only affects a replacement app-server, never a running one.
+    for (const override of extraArgs.split("\n")) {
+      if (override) args.push("-c", override);
+    }
+    return {
+      executable: injected
+        ? path.resolve(injected)
+        : resolveExecutable("codex", environment),
+      args,
+    };
+  }
+
+  /**
+   * The one lazy app-server shared by this service's Magpie runs. It spawns with the recorded
+   * profile (CODEX_HOME + validated startup overrides); the profile only changes while idle.
+   */
+  private codexMagpieSlot(): LazyProcess<CodexMagpieProcess> {
+    if (this.codexMagpieBlocked) throw this.codexMagpieBlocked;
+    if (this.codexMagpieProcess) return this.codexMagpieProcess;
+    const slot = new LazyProcess<CodexMagpieProcess>(
+      () => this.spawnCodexMagpieProcess(),
+      {
+        alive: (connection) => connection.alive,
+        onFailure: (connection, listener) => connection.onFailure(listener),
+        reap: (connection) => connection.reap(),
+        shutdown: (connection) => connection.shutdown(),
+      },
+      {
+        idleTimeoutMs: this.acpIdleTimeoutSeconds * 1000,
+        messages: {
+          closed: "Codex Magpie app-server 槽位已关闭",
+          draining: "上一个 Codex Magpie app-server 未能确认退出，拒绝启动新进程",
+          startingClosed: "Codex Magpie app-server 在初始化期间已关闭",
+        },
+      },
+    );
+    this.codexMagpieProcess = slot;
+    return slot;
+  }
+
+  private sameCodexMagpieProfile(
+    left: CodexMagpieProfile,
+    right: CodexMagpieProfile,
+  ): boolean {
+    return left.home === right.home && left.extraArgs === right.extraArgs;
+  }
+
+  /** Spawns the dedicated app-server under the guardian with the fixed Magpie environment. */
+  private async spawnCodexMagpieProcess(): Promise<CodexMagpieProcess> {
+    // The profile is captured before the lazy slot acquires, so a resume after a restart spawns
+    // under the run's recorded home and a settings save only affects the next replacement.
+    const profile: CodexMagpieProfile = this.codexMagpieProfile ?? {
+      home: nativeHome("codex", this.options.dataDirectory, this.environment).home,
+      extraArgs: this.store.settings().codexMagpieExtraArgs ?? "",
+    };
+    const home = profile.home;
+    const environment = this.guardianEnvironment({
+      ...this.environment,
+      CODEX_HOME: home,
+      CODEX_PROXY_BYPASS: "1",
+    });
+    const command = this.codexMagpieCommand(environment, profile.extraArgs);
+    const guardianDirectory = path.join(
+      this.options.dataDirectory,
+      "codex-magpie-guardian",
+      `process-${randomUUID()}`,
+    );
+    const generation: AcpGeneration = {
+      id: path.basename(guardianDirectory),
+      directory: guardianDirectory,
+    };
+    const { child, stop } = this.startGuardedSharedProcess({
+      label: "codex-magpie",
+      guardianDirectory,
+      argv: [command.executable, ...command.args],
+      cwd: this.options.dataDirectory,
+      environment,
+      cleanupAllowed: () => !this.acpGenerationInUse(generation.id),
+    });
+    try {
+      const connection = await CodexMagpieProcess.connect(child, stop);
+      this.codexMagpieGenerations.set(connection, generation);
+      return connection;
+    } catch (error) {
+      // A failed initialize must reclaim the whole guarded group, not leave an orphan. If the
+      // guardian cannot confirm exit, keep refusing new app-servers just like AGY ACP does.
+      const reaped = await stop();
+      if (!reaped) {
+        this.codexMagpieBlocked = new AcpTransportError({
+          kind: "shutdown",
+          message: "上一个 Codex Magpie app-server 未能确认退出，拒绝启动新进程",
+          exitCode: null,
+          signal: null,
+        });
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Executes one `codex-magpie` turn on the shared app-server. Cancellation and the hard timeout
+   * abort only this run: the adapter interrupts its own threadId+turnId and unsubscribes, while
+   * sibling threads on the same process keep running.
+   */
+  private launchCodexMagpie(
+    worker: WorkerRecord,
+    run: WorkerRun,
+    runDirectory: string,
+    prompt: string,
+    previous: WorkerRun | null,
+    safeEnvironment: NodeJS.ProcessEnv,
+    extraArgs: string,
+  ): void {
+    const profile: CodexMagpieProfile = { home: run.home, extraArgs };
+    const command = this.codexMagpieCommand(
+      {
+        ...safeEnvironment,
+        CODEX_HOME: profile.home,
+        CODEX_PROXY_BYPASS: "1",
+      },
+      profile.extraArgs,
+    );
+    this.captureCodexBaseline(run);
+    this.store.saveRun(run);
+    const specPath = path.join(runDirectory, "spec.json");
+    fs.writeFileSync(
+      specPath,
+      JSON.stringify({
+        argv: [command.executable, ...command.args],
+        cwd: worker.cwd,
+        prompt,
+        timeoutSeconds: run.timeoutSeconds,
+        runDirectory,
+        executable: command.executable,
+        codexAppServer: {
+          threadSource: "cloudcli_worker_codex_magpie",
+          threadId: run.nativeSessionId,
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    let slot: LazyProcess<CodexMagpieProcess>;
+    try {
+      slot = this.codexMagpieSlot();
+    } catch (error) {
+      // A blocked or draining slot is a transport condition; the admission failure must keep that
+      // code instead of collapsing into the generic WORKSPACE_FAILED bucket.
+      throw error instanceof AcpTransportError
+        ? new WorkerFailure("ACP_TRANSPORT_CLOSED", error.message)
+        : error;
+    }
+    // One shared app-server serves exactly one profile (CODEX_HOME + fixed overrides). A busy
+    // process keeps a differently-profiled run queued; an idle process is recycled through the
+    // slot's existing drain so the next acquire spawns the new profile only after group exit.
+    const current = this.codexMagpieProfile;
+    if (current === null) {
+      this.codexMagpieProfile = profile;
+    } else if (!this.sameCodexMagpieProfile(current, profile)) {
+      // Detaches a live connection into the existing draining promise; acquire() waits for it.
+      if (slot.isActive) slot.recycleIdle();
+      this.codexMagpieProfile = profile;
+    }
+    const controller = new AbortController();
+    let stopReason: AcpSessionEvidence["reason"] | null = null;
+    let stopError: string | null = null;
+    let turnStarted = false;
+    let settled = false;
+    const triggerStop = (reason: "cancelled" | "timeout", error?: string): void => {
+      // A confirmed terminal outcome already ended this turn; a later hard timer or stop request
+      // must not relabel it as an unconfirmed cancellation.
+      if (settled) return;
+      if (stopReason === null) {
+        stopReason = reason;
+        if (error) stopError = error;
+      }
+      if (!controller.signal.aborted) controller.abort();
+    };
+
+    let resolveEnded!: () => void;
+    const ended = new Promise<void>((resolve) => (resolveEnded = resolve));
+    const handle: RunHandle = {
+      runId: run.id,
+      workerId: worker.id,
+      ownerId: worker.ownerId,
+      requestStop: (reason = "cancelled") => triggerStop(reason),
+      ended,
+      resolveEnded,
+      finalized: false,
+      holdNotification: false,
+      stopRequested: false,
+      progress: newProgress(),
+      expectedSessionId: run.nativeSessionId,
+      expectedAction: previous ? "resume" : "new",
+      lastProgressSave: 0,
+    };
+    this.handles.set(run.id, handle);
+
+    let hardTimer: NodeJS.Timeout | undefined;
+    if (run.timeoutSeconds && run.timeoutSeconds > 0) {
+      hardTimer = setTimeout(
+        () => triggerStop("timeout", "超过硬超时 " + run.timeoutSeconds + " 秒"),
+        run.timeoutSeconds * 1000,
+      );
+      hardTimer.unref?.();
+    }
+
+    void (async () => {
+      let finished = false;
+      let error: string | null = null;
+      let connection: CodexMagpieProcess | null = null;
+      let leaseHeld = false;
+      let leasePending: Promise<CodexMagpieProcess> | null = null;
+      let leased = false;
+      let enteredRun = false;
+      try {
+        if (!controller.signal.aborted) {
+          // beginTask() increments the slot's active count before it waits for a spawn, so the
+          // release must be armed first: a failed handshake still ends the task and starts idle.
+          leaseHeld = true;
+          const acquisition = slot.beginTask();
+          leasePending = acquisition;
+          // A cancellation during spawn/initialize must stop this run immediately; the late
+          // acquire only releases its lease and never starts a turn on an abandoned connection.
+          connection = await new Promise<CodexMagpieProcess>((resolve, reject) => {
+            if (controller.signal.aborted) {
+              reject(new Error("已取消"));
+              return;
+            }
+            const onAbort = () => reject(new Error("已取消"));
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+            acquisition.then(
+              (value) => {
+                controller.signal.removeEventListener("abort", onAbort);
+                leased = true;
+                resolve(value);
+              },
+              (failure) => {
+                controller.signal.removeEventListener("abort", onAbort);
+                reject(failure);
+              },
+            );
+          });
+          const generation = this.codexMagpieGenerations.get(connection);
+          if (generation) this.recordAcpGeneration(runDirectory, generation);
+          if (!controller.signal.aborted) {
+            enteredRun = true;
+            const result = await connection.run({
+              cwd: worker.cwd,
+              sessionId: run.nativeSessionId,
+              prompt,
+              model: run.model,
+              effort: run.effort,
+              signal: controller.signal,
+              // The adapter confirms the outcome before its bounded unsubscribe wait; disarming
+              // the hard timeout here keeps a slow thread close from turning a completed turn
+              // into a TIMEOUT. Errors forwarded by run() are still applied below.
+              onTurnSettled: () => {
+                settled = true;
+                clearTimeout(hardTimer);
+              },
+              onEvent: (event) => {
+                if (event.type === "turn.started") turnStarted = true;
+                try {
+                  appendLog(
+                    runDirectory,
+                    "events",
+                    Buffer.from(JSON.stringify(event) + "\n", "utf8"),
+                  );
+                } catch (writeError) {
+                  if (stopReason === null) {
+                    stopReason = "error";
+                    stopError = "日志写入失败: " + String(writeError);
+                  }
+                  triggerStop("cancelled", stopError ?? undefined);
+                  return;
+                }
+                this.onEventObject(handle, event);
+              },
+            });
+            finished = result.finished;
+            error = result.error;
+          }
+        }
+      } catch (runError) {
+        error = runError instanceof Error ? runError.message : String(runError);
+      } finally {
+        clearTimeout(hardTimer);
+        if (leaseHeld) {
+          if (leased) slot.endTask();
+          else if (leasePending)
+            void leasePending.then(
+              () => {
+                slot.endTask();
+                // A queued run with another profile may have been skipped while this aborted
+                // lease was still counted; releasing it is the point where it can start.
+                if (!this.storeClosed) void this.dispatch();
+              },
+              () => {
+                slot.endTask();
+                if (!this.storeClosed) void this.dispatch();
+              },
+            );
+          else slot.endTask();
+        }
+      }
+      if (this.storeClosed) return;
+      let sessionClosed = finished || !enteredRun;
+      if (!sessionClosed && connection !== null && !connection.alive) {
+        // The connection died or the slot was force-closed after this run entered. The shared
+        // reaper is the only evidence that its process group actually exited, so wait for it
+        // instead of persisting an unknown stop for a group that is already gone.
+        sessionClosed = await connection.reap();
+      }
+      const evidence: AcpSessionEvidence = {
+        kind: "acp_session",
+        reason: stopReason ?? "exit",
+        // A finished run that still reports an error failed natively; treating it as exit 0 would
+        // relabel thread/setup failures as PROTOCOL_INVALID in finalizeRun.
+        exitCode: finished ? (error ? 1 : 0) : null,
+        signal: null,
+        startedAt: run.startedAt,
+        finishedAt: new Date(this.now()).toISOString(),
+        // A confirmed terminal turn or a released thread proves this run no longer owns a turn.
+        // A spawn/handshake failure before `run()` never started one; only an entered run whose
+        // interrupt/exit is unconfirmed must stay unknown.
+        sessionClosed,
+        promptStarted: turnStarted,
+        error: stopError ?? error,
+      };
+      try {
+        this.writeRunEvidence(runDirectory, evidence);
+      } catch (writeError) {
+        process.stderr.write(
+          "worker codex-magpie final evidence write failed: " + String(writeError) + "\n",
+        );
+      }
+      this.finalizeRun(run.id, evidence, null);
+    })();
   }
 
   /** Executes an AGY turn on the shared ACP process, with session-scoped cancellation. */
@@ -2294,15 +2773,20 @@ export class WorkerService {
   }
 
   private onEventLine(handle: RunHandle, line: string): void {
-    if (this.storeClosed) return;
-    const run = this.store.run(handle.runId);
-    if (!run || TERMINAL.includes(run.status)) return;
     let event: unknown;
     try {
       event = JSON.parse(line);
     } catch {
       return;
     }
+    this.onEventObject(handle, event);
+  }
+
+  /** Applies one already-parsed native event; shared by guardian lines and in-process turns. */
+  private onEventObject(handle: RunHandle, event: unknown): void {
+    if (this.storeClosed) return;
+    const run = this.store.run(handle.runId);
+    if (!run || TERMINAL.includes(run.status)) return;
     const worker = this.store.worker(handle.workerId);
     trackProgress(worker?.type ?? "dsh", event, handle.progress);
     let identityChanged = false;
@@ -2325,13 +2809,19 @@ export class WorkerService {
           identityChanged = true;
         }
       } else if (
-        worker.type === "codex" &&
+        (worker.type === "codex" || worker.type === "codex-magpie") &&
         value?.type === "thread.started" &&
         typeof value.thread_id === "string" &&
         value.thread_id.trim()
       ) {
         run.nativeSessionId = value.thread_id.trim();
         identityChanged = true;
+        if (
+          worker.type === "codex-magpie" &&
+          typeof value.thread_path === "string" &&
+          path.isAbsolute(value.thread_path)
+        )
+          run.nativeSessionFile = value.thread_path;
       } else if (worker.type === "agy" && value?.event === "init") {
         const init =
           value.init && typeof value.init === "object" && !Array.isArray(value.init)
@@ -2402,12 +2892,15 @@ export class WorkerService {
   /** Reads a run's persisted generation link; malformed or historical specs have none. */
   private acpGenerationForRun(run: WorkerRun): AcpGeneration | null {
     const worker = this.store.worker(run.workerId);
-    if (
-      !worker ||
-      run.nativeProtocol !== "acp" ||
-      (worker.type !== "pi" && worker.type !== "agy")
+    if (!worker) return null;
+    let root: string | null = null;
+    if (worker.type === "codex-magpie") root = "codex-magpie-guardian";
+    else if (
+      run.nativeProtocol === "acp" &&
+      (worker.type === "pi" || worker.type === "agy")
     )
-      return null;
+      root = `${worker.type}-acp-guardian`;
+    if (!root) return null;
     try {
       const spec = JSON.parse(
         fs.readFileSync(path.join(this.runDirectory(run.workerId, run.id), "spec.json"), "utf8"),
@@ -2425,7 +2918,7 @@ export class WorkerService {
         return null;
       return {
         id,
-        directory: path.join(this.options.dataDirectory, `${worker.type}-acp-guardian`, id),
+        directory: path.join(this.options.dataDirectory, root, id),
       };
     } catch {
       return null;
@@ -2483,10 +2976,15 @@ export class WorkerService {
     }
     if (perRun?.kind === "acp_session") {
       if (perRun.sessionClosed) return perRun;
+      // A confirmed generation group exit proves the turn is closed, but it must not overwrite
+      // the per-run outcome (timeout, cancellation, or its error).
       const generation = this.readAcpGenerationEvidence(run);
-      return generation
-        ? { ...perRun, sessionClosed: true, groupExited: true }
-        : perRun;
+      if (!generation) return perRun;
+      return {
+        ...perRun,
+        sessionClosed: true,
+        groupExited: true,
+      };
     }
     if (perRun) return perRun;
     // A service killed during an active turn has no per-run final; its exact generation's
@@ -2676,7 +3174,7 @@ export class WorkerService {
       }
       if (worker.type === "dsh")
         return parseDsh(events, expectedSessionId, worker.cwd, run.sessionsRoot);
-      if (worker.type === "codex")
+      if (worker.type === "codex" || worker.type === "codex-magpie")
         return parseCodex(events, expectedSessionId, {
           baseline: run.codexUsageBaseline ?? null,
           sessionFile: run.nativeSessionFile,
@@ -2770,6 +3268,7 @@ export class WorkerService {
       dsh: Object.fromEntries(STATUSES.map((status) => [status, 0])),
       pi: Object.fromEntries(STATUSES.map((status) => [status, 0])),
       codex: Object.fromEntries(STATUSES.map((status) => [status, 0])),
+      "codex-magpie": Object.fromEntries(STATUSES.map((status) => [status, 0])),
       agy: Object.fromEntries(STATUSES.map((status) => [status, 0])),
       total: Object.fromEntries(STATUSES.map((status) => [status, 0])),
     } as WorkerStateSnapshot["counts"];
@@ -3770,8 +4269,12 @@ export class WorkerService {
    * `groupExited === true` and `finishedAt <= cutoff`. Live or unconfirmed directories stay intact.
    */
   private pruneAcpGuardianDirectories(cutoff: number): void {
-    for (const engine of ["pi", "agy"] as const) {
-      const root = path.join(this.options.dataDirectory, `${engine}-acp-guardian`);
+    for (const name of [
+      "pi-acp-guardian",
+      "agy-acp-guardian",
+      "codex-magpie-guardian",
+    ]) {
+      const root = path.join(this.options.dataDirectory, name);
       let entries: fs.Dirent[];
       try {
         if (fs.lstatSync(root).isSymbolicLink()) continue;
@@ -3826,10 +4329,20 @@ export class WorkerService {
     try {
       await this.nativeRetentionSweep;
       const stopPromise = this.closeAll("插件进程退出");
-      const acp = this.agyAcpProcess;
-      if (acp?.isActive) {
-        // Let cooperative ACP sessions finish targeted cancel briefly; then reap each shared
-        // process group so even a cancel-resistant turn/grandchild cannot hang shutdown.
+      const shared: Array<{
+        slot: LazyProcess<unknown> | null;
+        unconfirmed: string;
+      }> = [
+        { slot: this.agyAcpProcess as LazyProcess<unknown> | null, unconfirmed: "ACP 进程组尚未确认退出" },
+        {
+          slot: this.codexMagpieProcess as LazyProcess<unknown> | null,
+          unconfirmed: "Codex Magpie app-server 进程组尚未确认退出",
+        },
+      ];
+      const active = shared.filter((entry) => entry.slot?.isActive);
+      if (active.length) {
+        // Let cooperative sessions finish targeted cancel briefly; then reap each shared process
+        // group so even a cancel-resistant turn/grandchild cannot hang shutdown.
         await Promise.race([
           stopPromise.then(
             () => undefined,
@@ -3837,17 +4350,20 @@ export class WorkerService {
           ),
           new Promise<void>((resolve) => setTimeout(resolve, 1000)),
         ]);
-        if (!(await acp.close())) {
-          failure = new WorkerFailure("STOP_UNCONFIRMED", "ACP 进程组尚未确认退出");
+        for (const entry of active) {
+          if (!(await entry.slot!.close()) && !failure)
+            failure = new WorkerFailure("STOP_UNCONFIRMED", entry.unconfirmed);
         }
       }
       await stopPromise;
-      if (acp && !(await acp.close()) && !failure) {
-        failure = new WorkerFailure("STOP_UNCONFIRMED", "ACP 进程组尚未确认退出");
+      for (const entry of shared) {
+        if (entry.slot && !(await entry.slot.close()) && !failure)
+          failure = new WorkerFailure("STOP_UNCONFIRMED", entry.unconfirmed);
       }
     } catch (error) {
       failure = error;
       await this.agyAcpProcess?.close().catch(() => false);
+      await this.codexMagpieProcess?.close().catch(() => false);
     } finally {
       this.storeClosed = true;
       this.store.close();

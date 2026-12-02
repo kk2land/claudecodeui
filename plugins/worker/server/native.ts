@@ -114,7 +114,7 @@ export function nativeHome(
       home: home(environment, "DSH_HOME", ".dsh"),
       sessionsRoot: path.join(dataDirectory, "sessions", "dsh"),
     };
-  if (type === "codex") {
+  if (type === "codex" || type === "codex-magpie") {
     const resolvedHome = home(environment, "CODEX_HOME", ".codex");
     return { home: resolvedHome, sessionsRoot: path.join(resolvedHome, "sessions") };
   }
@@ -1421,7 +1421,7 @@ export function trackProgress(
       progress.active.clear();
       progress.currentTool = null;
     }
-  } else if (type === "codex") {
+  } else if (type === "codex" || type === "codex-magpie") {
     progress.phase = kind;
     const item =
       value.item && typeof value.item === "object" && !Array.isArray(value.item)

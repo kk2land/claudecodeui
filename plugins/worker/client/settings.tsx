@@ -34,10 +34,12 @@ import { WORKER_TASK_ROLES } from "../shared/task-roles.js";
 import type { WorkerHost } from "./api.js";
 import type { workerApi } from "./api.js";
 import {
+  CODEX_MAGPIE_PROVIDER,
   DEFAULT_EFFORT_LABEL,
   agyFallbackModelOptions,
   effortOptionsFor,
   modelOptionsFor,
+  providerCatalogFresh,
   readCodexProviderModels,
   readCodexProviders,
   readHostModels,
@@ -45,7 +47,12 @@ import {
 } from "./catalog.js";
 import { TASK_ROLE_LABELS, TYPE_LABELS } from "./format.js";
 
-const WORKER_TYPES: SupportedWorkerType[] = ["pi", "codex", "agy"];
+const WORKER_TYPES: SupportedWorkerType[] = [
+  "pi",
+  "codex",
+  "codex-magpie",
+  "agy",
+];
 const AGY_QUOTA_REFRESH_POLL_MS = 5 * 60 * 1000;
 
 function quotaWindowLabel(bucket: AgyQuotaBucket): string {
@@ -77,6 +84,17 @@ type Loadable<T> = {
   error: string;
 };
 
+/** A service catalog plus when it was fetched; `fetchedAt` only exists on successful reads. */
+type ProviderCatalogEntry = Loadable<CodexServiceModelCatalog> & {
+  fetchedAt?: number;
+};
+
+/** Successful fixed-service reads survive closing settings, scoped to the host/Worker panel. */
+const magpieCatalogs = new WeakMap<
+  WorkerHost,
+  { value: CodexServiceModelCatalog; fetchedAt: number }
+>();
+
 function loading<T>(value: T | null = null): Loadable<T> {
   return { status: "loading", value, error: "" };
 }
@@ -104,37 +122,6 @@ function newConfigId(): string {
     "-" +
     hex.slice(20)
   );
-}
-
-function envText(env: Record<string, string>): string {
-  return Object.entries(env)
-    .map(([key, value]) => key + "=" + value)
-    .join("\n");
-}
-
-/** Parses the per-config Codex env textarea; only the first `=` separates each pair. */
-function parseEnv(text: string): {
-  env: Record<string, string>;
-  error: string;
-} {
-  const env: Record<string, string> = {};
-  for (const [index, line] of text.split(/\r?\n/).entries()) {
-    if (!line.trim()) continue;
-    const separator = line.indexOf("=");
-    if (separator < 0)
-      return {
-        env,
-        error: "额外环境变量第 " + (index + 1) + " 行需要 KEY=VALUE。",
-      };
-    const key = line.slice(0, separator).trim();
-    if (!key)
-      return {
-        env,
-        error: "额外环境变量第 " + (index + 1) + " 行的 KEY 不能为空。",
-      };
-    env[key] = line.slice(separator + 1);
-  }
-  return { env, error: "" };
 }
 
 /**
@@ -309,6 +296,11 @@ export function SettingsView({
   );
   // Only an explicit edit on a capable backend submits the idle field; saving other fields keeps the env fallback.
   const [acpIdleTimeoutDirty, setAcpIdleTimeoutDirty] = useState(false);
+  // Shared by every Codex Magpie config: the overrides are process launch flags, not per-card
+  // model settings. The normal settings save always submits it, so an empty box clears it.
+  const [magpieExtraArgs, setMagpieExtraArgs] = useState(
+    settings.codexMagpieExtraArgs ?? "",
+  );
 
   useEffect(() => {
     if (acpIdleSupported && !acpIdleTimeoutDirty) {
@@ -318,13 +310,6 @@ export function SettingsView({
       setAcpIdleTimeoutDirty(false);
     }
   }, [acpIdleSupported, settings.acpIdleTimeoutSeconds, acpIdleTimeoutDirty]);
-  const [envDraft, setEnvDraft] = useState<Record<string, string>>(() =>
-    Object.fromEntries(
-      settings.configs
-        .filter((config) => config.type === "codex")
-        .map((config) => [config.id, envText(config.codex?.env ?? {})]),
-    ),
-  );
   const [busy, setBusy] = useState(false);
   // Native HTML5 drag feedback: the config being dragged and the card currently under the
   // pointer. Only the drag handle is draggable; the order only changes on drop (or a move button).
@@ -345,13 +330,25 @@ export function SettingsView({
   const [codexCatalog, setCodexCatalog] = useState<Loadable<WorkerModelCatalog>>(loading());
   const [piCatalog, setPiCatalog] = useState<Loadable<PiModelCatalog>>(loading());
   const [codexDirectory, setCodexDirectory] = useState<Loadable<CodexModelsDirectory>>(loading());
+  const cachedMagpieCatalog = magpieCatalogs.get(host);
   const [codexModels, setCodexModels] = useState<
-    Record<string, Loadable<CodexServiceModelCatalog>>
-  >({});
+    Record<string, ProviderCatalogEntry>
+  >((): Record<string, ProviderCatalogEntry> =>
+    cachedMagpieCatalog
+      ? {
+          [CODEX_MAGPIE_PROVIDER]: {
+            status: "ready",
+            value: cachedMagpieCatalog.value,
+            error: "",
+            fetchedAt: cachedMagpieCatalog.fetchedAt,
+          },
+        }
+      : {},
+  );
   // Mirrors codexModels so the fetch effect can decide from the latest cache without
   // re-running on every response, and request tokens stop a stale response from overwriting
   // the result of a later explicit retry.
-  const codexModelsRef = useRef<Record<string, Loadable<CodexServiceModelCatalog>>>({});
+  const codexModelsRef = useRef<Record<string, ProviderCatalogEntry>>(codexModels);
   const providerRequestTokens = useRef<Record<string, number>>({});
   const [agyAttempt, setAgyAttempt] = useState(0);
   const [projectAttempt, setProjectAttempt] = useState(0);
@@ -480,11 +477,15 @@ export function SettingsView({
     };
   }, [host, directoryAttempt]);
 
-  /** The service Codex actually asks: the explicit id, or the directory's default service. */
-  const effectiveCodexProvider = (config: WorkerConfig): string | null =>
-    config.type === "codex"
-      ? config.codex?.modelProvider ?? codexDirectory.value?.defaultProvider ?? null
+  /** The service Codex actually asks: the fixed Magpie engine, an explicit id, or the default. */
+  const effectiveCodexProvider = (config: WorkerConfig): string | null => {
+    if (config.type === "codex-magpie") return CODEX_MAGPIE_PROVIDER;
+    return config.type === "codex"
+      ? config.codex?.modelProvider ||
+          codexDirectory.value?.defaultProvider ||
+          null
       : null;
+  };
 
   // Every effective service id used by the draft is fetched once and cached by that id, so the
   // default service and an explicit service share the same request/error/retry path.
@@ -505,22 +506,46 @@ export function SettingsView({
   );
   useEffect(() => {
     const inFlight = inFlightProviders.current;
-    const write = (id: string, entry: Loadable<CodexServiceModelCatalog>, token: number) => {
+    const write = (id: string, entry: ProviderCatalogEntry, token: number) => {
       if (providerRequestTokens.current[id] !== token) return;
       const next = { ...codexModelsRef.current, [id]: entry };
       codexModelsRef.current = next;
       setCodexModels(next);
     };
     for (const id of providerKey ? providerKey.split("\n") : []) {
-      // A cached result or an in-flight request for this id is reused; switching providers or
-      // retrying never duplicates or cancels a still-valid request.
-      if (inFlight.has(id) || codexModelsRef.current[id]) continue;
+      // A fresh result or an in-flight request for this id is reused; a failed catalog stays
+      // put until the user retries, and an expired one is re-read while its last rows remain
+      // selectable. Switching providers or retrying never duplicates a live request.
+      if (inFlight.has(id)) continue;
+      const cached = codexModelsRef.current[id];
+      if (cached) {
+        // Only the fixed Magpie catalog expires; every other service is read once per
+        // settings view. A failed Magpie catalog waits for the retry button, not a focus.
+        if (id !== CODEX_MAGPIE_PROVIDER) continue;
+        if (cached.status === "error") continue;
+        if (
+          cached.status === "ready" &&
+          providerCatalogFresh(cached.fetchedAt, Date.now())
+        )
+          continue;
+      }
       const token = (providerRequestTokens.current[id] ?? 0) + 1;
       providerRequestTokens.current[id] = token;
       inFlight.add(id);
-      write(id, { status: "loading", value: null, error: "" }, token);
+      write(
+        id,
+        { status: "loading", value: cached?.value ?? null, error: "" },
+        token,
+      );
       readCodexProviderModels(host, id, "gateway")
-        .then((value) => write(id, { status: "ready", value, error: "" }, token))
+        .then(({ catalog, fetchedAt: hostFetchedAt }) => {
+          // A host that reuses its own cached gateway listing reports the original success
+          // instant, so this editor's TTL does not restart on reopen. Older hosts omit it.
+          const fetchedAt = hostFetchedAt ?? Date.now();
+          if (id === CODEX_MAGPIE_PROVIDER)
+            magpieCatalogs.set(host, { value: catalog, fetchedAt });
+          write(id, { status: "ready", value: catalog, error: "", fetchedAt }, token);
+        })
         .catch((error) =>
           write(id, { status: "error", value: null, error: String(error) }, token),
         )
@@ -571,15 +596,6 @@ export function SettingsView({
     return options;
   }, [blockedProjectIds, projectCatalog.value]);
 
-  const envResults = useMemo(() => {
-    const results: Record<string, { env: Record<string, string>; error: string }> = {};
-    for (const config of draft.configs) {
-      if (config.type !== "codex") continue;
-      results[config.id] = parseEnv(envDraft[config.id] ?? "");
-    }
-    return results;
-  }, [draft.configs, envDraft]);
-
   const validNumber = (value: string): boolean => {
     const parsed = Number(value);
     return Number.isSafeInteger(parsed) && parsed > 0;
@@ -596,10 +612,6 @@ export function SettingsView({
     (config) => config.id === draft.defaultConfigId,
   );
   const enabledCount = draft.configs.filter((config) => config.enabled).length;
-  const codexNameWithEnvError = draft.configs.find(
-    (config) =>
-      config.type === "codex" && envResults[config.id]?.error,
-  );
   const validationMessage = !draft.configs.length
     ? "至少需要一个 Worker 配置。"
     : draft.configs.some((config) => !config.name.trim())
@@ -614,15 +626,10 @@ export function SettingsView({
                 (!Number.isSafeInteger(config.hardTimeoutSeconds) || config.hardTimeoutSeconds < 1),
             )
           ? "硬超时必须是大于 0 的整数，留空表示不限时。"
-        : codexNameWithEnvError
-          ? "配置 " +
-            codexNameWithEnvError.name +
-            "：" +
-            envResults[codexNameWithEnvError.id]!.error
           : !validNumber(retentionDays)
             ? "保留天数必须是大于 0 的整数。"
             : acpIdleSupported && !validAcpIdleTimeout(acpIdleTimeoutSeconds)
-              ? "ACP 空闲关闭时间必须是 1 到 2147483 之间的整数秒。"
+              ? "空闲关闭时间必须是 1 到 2147483 之间的整数秒。"
               : !enabledCount
               ? "至少需要启用一个 Worker 配置。"
               : !defaultConfig
@@ -656,9 +663,20 @@ export function SettingsView({
       return { ...current, configs };
     });
 
+  /**
+   * Re-reads the fixed Magpie catalog only after it outlived its TTL. The Magpie model control
+   * calls this on focus and on every click, including clicks while already focused; a fresh hit
+   * keeps its original `fetchedAt`, so using the control never extends the TTL.
+   */
+  const refreshMagpieCatalog = () => {
+    const cached = codexModelsRef.current[CODEX_MAGPIE_PROVIDER];
+    if (!cached || cached.status !== "ready") return;
+    if (providerCatalogFresh(cached.fetchedAt, Date.now())) return;
+    setProviderAttempt((value) => value + 1);
+  };
+
   const addConfig = (type: SupportedWorkerType) => {
     const id = newConfigId();
-    if (type === "codex") setEnvDraft((current) => ({ ...current, [id]: "" }));
     setDraft((current) => ({
       configs: [
         ...current.configs,
@@ -670,10 +688,6 @@ export function SettingsView({
 
   const duplicate = (config: WorkerConfig) => {
     const id = newConfigId();
-    // Copy the raw draft text of the source config, including an emptied or still-invalid
-    // textarea, so the copy saves exactly what the user currently sees.
-    if (config.type === "codex")
-      setEnvDraft((current) => ({ ...current, [id]: current[config.id] ?? "" }));
     setDraft((current) => ({
       configs: [
         ...current.configs,
@@ -694,11 +708,6 @@ export function SettingsView({
             : current.defaultConfigId,
       };
     });
-    setEnvDraft((current) => {
-      const next = { ...current };
-      delete next[config.id];
-      return next;
-    });
   };
 
   const setEnabled = (config: WorkerConfig, enabled: boolean) =>
@@ -715,6 +724,7 @@ export function SettingsView({
     });
 
   const setModel = (config: WorkerConfig, value: string) => {
+    if (config.type === "codex-magpie") refreshMagpieCatalog();
     // agy models carry their own effort, so the editor never keeps an explicit level for them.
     if (config.type === "agy") {
       update(config.id, { model: value || null, effort: null });
@@ -774,13 +784,16 @@ export function SettingsView({
           roles: [...config.roles],
           codex: {
             ...config.codex,
-            env: envResults[config.id]?.env ?? {},
+            // Preserve the stored selection and env: the backend owns legacy migration.
+            modelProvider: config.codex.modelProvider ?? null,
           },
         };
       }),
       defaultConfigId: draft.defaultConfigId,
       retentionDays: Number(retentionDays),
       blockedProjectIds,
+      // One line per `key=value` override; an empty string tells the backend to remove them.
+      codexMagpieExtraArgs: magpieExtraArgs.trim(),
       ...(submittedAcpIdle
         ? { acpIdleTimeoutSeconds: Number(acpIdleTimeoutSeconds) }
         : {}),
@@ -792,7 +805,7 @@ export function SettingsView({
       if (submittedAcpIdle && !responseSupportsAcpIdle) {
         onSaved(value, "");
         onError(
-          "其他设置已保存，但当前 Worker 插件服务版本较旧，不支持保存 ACP 空闲关闭时间；请重启当前 CloudCLI 服务后重试。",
+          "其他设置已保存，但当前 Worker 插件服务版本较旧，不支持保存空闲关闭时间；请重启当前 CloudCLI 服务后重试。",
         );
       } else {
         onSaved(value);
@@ -802,15 +815,9 @@ export function SettingsView({
         defaultConfigId: value.defaultConfigId,
       };
       setDraft(next);
-      setEnvDraft(
-        Object.fromEntries(
-          value.configs
-            .filter((config) => config.type === "codex")
-            .map((config) => [config.id, envText(config.codex?.env ?? {})]),
-        ),
-      );
       setRetentionDays(String(value.retentionDays));
       setBlockedProjectIds([...(value.blockedProjectIds ?? [])]);
+      setMagpieExtraArgs(value.codexMagpieExtraArgs ?? "");
       setAcpIdleTimeoutSeconds(
         responseSupportsAcpIdle ? String(value.acpIdleTimeoutSeconds) : "",
       );
@@ -887,7 +894,9 @@ export function SettingsView({
           const engineLocked = Boolean(configUsage?.referenced);
           const active = (configUsage?.activeRuns ?? 0) > 0;
           const providerId =
-            config.type === "codex" ? effectiveCodexProvider(config) : null;
+            config.type === "codex" || config.type === "codex-magpie"
+              ? effectiveCodexProvider(config)
+              : null;
           const modelsEntry = providerId
             ? catalogView.codexModels[providerId]
             : undefined;
@@ -903,6 +912,14 @@ export function SettingsView({
             if (catalogView.errors.agy)
               catalogProblems.push({ message: catalogView.errors.agy, source: "agy" });
             catalogLoading = catalogView.loading.agy;
+          } else if (config.type === "codex-magpie") {
+            if (modelsEntry?.status === "error")
+              catalogProblems.push({
+                message: modelsEntry.error,
+                source: "codexProvider",
+                provider: CODEX_MAGPIE_PROVIDER,
+              });
+            catalogLoading = modelsEntry?.status === "loading";
           } else {
             if (catalogView.errors.codex)
               catalogProblems.push({ message: catalogView.errors.codex, source: "codex" });
@@ -1082,8 +1099,6 @@ export function SettingsView({
                           : { codex: undefined }),
                         agy: undefined,
                       });
-                      if (type === "codex")
-                        setEnvDraft((current) => ({ ...current, [config.id]: "" }));
                     }}
                   >
                     {WORKER_TYPES.map((type) => (
@@ -1151,27 +1166,48 @@ export function SettingsView({
                       onChange={(event) => setProvider(config, event.target.value)}
                     >
                       <option value="">使用默认模型服务</option>
-                      {(catalogView.codexDirectory?.providers ?? []).map((provider) => (
-                        <option key={provider.id} value={provider.id}>
-                          {provider.name || provider.id}
-                        </option>
-                      ))}
+                      {(catalogView.codexDirectory?.providers ?? [])
+                        .filter((provider) => provider.id !== CODEX_MAGPIE_PROVIDER)
+                        .map((provider) => (
+                          <option key={provider.id} value={provider.id}>
+                            {provider.name || provider.id}
+                          </option>
+                        ))}
                       {config.codex?.modelProvider &&
+                      config.codex.modelProvider !== CODEX_MAGPIE_PROVIDER &&
                       !catalogView.codexDirectory?.providers.some(
-                        (provider) => provider.id === config.codex!.modelProvider,
+                        (provider) => provider.id === config.codex?.modelProvider,
                       ) ? (
                         <option value={config.codex.modelProvider}>
                           {config.codex.modelProvider + "（当前已保存）"}
                         </option>
                       ) : null}
                     </select>
+                    <small>
+                      Magpie 请使用单独的 Codex Magpie 引擎；这里留空时仍沿用全局默认模型服务。
+                    </small>
                   </label>
+                ) : null}
+                {config.type === "codex-magpie" ? (
+                  <small className="worker-form-wide worker-muted">
+                    固定使用 Magpie 模型服务，模型与 effort 来自网关目录。
+                  </small>
                 ) : null}
                 <label>
                   模型
                   <select
                     aria-label={"配置 " + position + " 模型"}
                     value={config.model ?? ""}
+                    onFocus={
+                      config.type === "codex-magpie"
+                        ? refreshMagpieCatalog
+                        : undefined
+                    }
+                    onClick={
+                      config.type === "codex-magpie"
+                        ? refreshMagpieCatalog
+                        : undefined
+                    }
                     onChange={(event) => setModel(config, event.target.value)}
                   >
                     {models.map((option) => (
@@ -1263,28 +1299,6 @@ export function SettingsView({
                   ))
                 ) : catalogLoading ? (
                   <small className="worker-form-wide worker-muted">正在读取模型目录…</small>
-                ) : null}
-                {config.type === "codex" ? (
-                  <label className="worker-form-wide">
-                    额外环境变量（每行一个 KEY=VALUE）
-                    <textarea
-                      rows={3}
-                      spellCheck={false}
-                      aria-label={"配置 " + position + " Codex 环境变量"}
-                      placeholder={"EXAMPLE_KEY=example value\nHTTPS_PROXY=http://127.0.0.1:7890"}
-                      value={envDraft[config.id] ?? ""}
-                      onChange={(event) =>
-                        setEnvDraft((current) => ({
-                          ...current,
-                          [config.id]: event.target.value,
-                        }))
-                      }
-                    />
-                    <small>
-                      覆盖继承环境中的同名变量；按首个 = 分割，值中的空格和后续 = 保留。
-                      留空表示不注入额外变量。
-                    </small>
-                  </label>
                 ) : null}
                 <div className="worker-form-wide worker-config-actions">
                   <button
@@ -1448,7 +1462,7 @@ export function SettingsView({
           </label>
           <div className="worker-settings-split">
             <label>
-              ACP 空闲关闭时间（秒）
+              空闲关闭时间（秒）
               {acpIdleSupported ? (
                 <>
                   <input
@@ -1456,7 +1470,7 @@ export function SettingsView({
                     min="1"
                     max={ACP_IDLE_TIMEOUT_MAX_SECONDS}
                     step="1"
-                    aria-label="ACP 空闲关闭时间（秒）"
+                    aria-label="空闲关闭时间（秒）"
                     value={acpIdleTimeoutSeconds}
                     onChange={(event) => {
                       setAcpIdleTimeoutSeconds(event.target.value);
@@ -1464,21 +1478,21 @@ export function SettingsView({
                     }}
                   />
                   <small>
-                    默认 {ACP_IDLE_TIMEOUT_DEFAULT_SECONDS} 秒（5 分钟）。AGY
-                    在最后一个任务结束后开始计时。
+                    默认 {ACP_IDLE_TIMEOUT_DEFAULT_SECONDS} 秒（5 分钟）。AGY ACP 与 Codex
+                    Magpie 各自在最后一个任务释放后独立计时。
                   </small>
                 </>
               ) : (
                 <>
                   <input
                     type="text"
-                    aria-label="ACP 空闲关闭时间（秒）"
+                    aria-label="空闲关闭时间（秒）"
                     value=""
                     placeholder="当前后端版本暂不支持"
                     disabled
                   />
                   <small>
-                    当前 Worker 插件服务版本较旧，暂不支持配置 ACP 空闲关闭时间；重启当前
+                    当前 Worker 插件服务版本较旧，暂不支持配置空闲关闭时间；重启当前
                     CloudCLI 服务后即可修改，其他设置仍可正常保存。
                   </small>
                 </>
@@ -1559,6 +1573,22 @@ export function SettingsView({
               ) : null}
             </div>
           </div>
+        </section>
+        <section className="worker-settings-block">
+          <label>
+            Codex Magpie 共用启动参数（每行一项）
+            <textarea
+              aria-label="Codex Magpie 共用启动参数（每行一项）"
+              rows={3}
+              value={magpieExtraArgs}
+              placeholder={"model_context_window=200000\nmodel_auto_compact_token_limit=160000"}
+              onChange={(event) => setMagpieExtraArgs(event.target.value)}
+            />
+            <small>
+              这两项均填写正整数。所有 Codex Magpie 配置共用这组参数，在下一次启动
+              app-server 时生效。清空后保存可沿用 Codex 自身设置。
+            </small>
+          </label>
         </section>
         <footer className="worker-settings-footer">
           <p>

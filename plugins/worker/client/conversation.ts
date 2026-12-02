@@ -860,7 +860,8 @@ function agyHandler(rows: Rows): Handler {
 
 function handlerFor(type: WorkerType, rows: Rows): Handler {
   if (type === "pi") return piHandler(rows);
-  if (type === "codex") return codexHandler(rows);
+  // Codex Magpie reuses the Codex exec event format, so both engines share one reader.
+  if (type === "codex" || type === "codex-magpie") return codexHandler(rows);
   if (type === "agy") return agyHandler(rows);
   return dshHandler(rows);
 }

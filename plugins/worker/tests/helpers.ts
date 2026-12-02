@@ -19,6 +19,10 @@ export const piFixture = path.join(pluginRoot, "tests/fixtures/fake-pi.mjs");
 export const codexFixture = path.join(pluginRoot, "tests/fixtures/fake-codex.mjs");
 export const agyFixture = path.join(pluginRoot, "tests/fixtures/fake-agy.mjs");
 export const agyAcpFixture = path.join(pluginRoot, "tests/fixtures/fake-agy-acp.mjs");
+export const codexMagpieFixture = path.join(
+  pluginRoot,
+  "tests/fixtures/codex-app-server.mjs",
+);
 export const guardianSource = path.join(pluginRoot, "server/guardian.ts");
 
 export function temporaryRoot(prefix: string): string {
@@ -105,6 +109,7 @@ export function createService(
       codex: codexFixture,
       agy: agyFixture,
       "agy-acp": agyAcpFixture,
+      "codex-magpie": codexMagpieFixture,
     },
     guardianCommand: [process.execPath, "--import", tsxLoader, guardianSource],
     ...extraOptions,

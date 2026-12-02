@@ -1403,14 +1403,24 @@ export class AcpConnection {
 
 //----------------- LAZY ON-DEMAND PROCESS SLOT ----------------
 
+/** Connection hooks that let one lazy slot own any shared native process, not just ACP. */
+export type LazyProcessHooks<Connection> = {
+  alive: (connection: Connection) => boolean;
+  onFailure: (connection: Connection, listener: () => void) => void;
+  /** Reaps a connection that reported its own failure; resolves false when exit is unconfirmed. */
+  reap: (connection: Connection) => Promise<boolean>;
+  shutdown: (connection: Connection, options?: { timeoutMs?: number }) => Promise<boolean>;
+};
+
 /**
- * Lazily starts and initializes one shared `AcpConnection` on first `acquire()`, deduplicates
- * concurrent initializers, and reaps any broken prior process group before starting a fresh
- * process. Imposes no policy on how upper layers partition slots.
+ * Lazily starts one shared connection on first `acquire()`, deduplicates concurrent
+ * initializers, and reaps any broken prior process group before starting a fresh process.
+ * Imposes no policy on how upper layers partition slots; `LazyAcpProcess` binds ACP hooks and
+ * the Codex Magpie app-server binds its own.
  */
-export class LazyAcpProcess {
-  private connection: AcpConnection | null = null;
-  private starting: Promise<AcpConnection> | null = null;
+export class LazyProcess<Connection> {
+  private connection: Connection | null = null;
+  private starting: Promise<Connection> | null = null;
   private draining: Promise<boolean> | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   /** When the current idle window began; null while occupied, starting, or draining. */
@@ -1418,17 +1428,30 @@ export class LazyAcpProcess {
   private activeTasks = 0;
   private idleTimeoutMs: number;
   private closed = false;
+  private readonly messages: { closed: string; draining: string; startingClosed: string };
 
   constructor(
-    private readonly factory: () => Promise<AcpConnection>,
-    options: { idleTimeoutMs?: number } = {},
+    private readonly factory: () => Promise<Connection>,
+    private readonly hooks: LazyProcessHooks<Connection>,
+    options: {
+      idleTimeoutMs?: number;
+      messages?: { closed?: string; draining?: string; startingClosed?: string };
+    } = {},
   ) {
     this.idleTimeoutMs = options.idleTimeoutMs ?? 300_000;
+    this.messages = {
+      closed: options.messages?.closed ?? "LazyAcpProcess 已关闭",
+      draining:
+        options.messages?.draining ??
+        "上一个 ACP 进程未能确认退出，拒绝启动新进程",
+      startingClosed:
+        options.messages?.startingClosed ?? "LazyAcpProcess 在初始化期间已关闭",
+    };
   }
 
   /** True only when an initialized connection is currently alive (never spawns on read). */
   get isRunning(): boolean {
-    return this.connection !== null && this.connection.alive;
+    return this.connection !== null && this.hooks.alive(this.connection);
   }
 
   /** True when a connection is live, starting, or draining a prior failed process. */
@@ -1436,19 +1459,25 @@ export class LazyAcpProcess {
     return this.connection !== null || this.starting !== null || this.draining !== null;
   }
 
+  /** True while at least one task holds a lease (including a spawn still in flight). */
+  get hasTasks(): boolean {
+    return this.activeTasks > 0;
+  }
+
   /** Returns the live initialized connection, waiting for any prior broken process to exit first. */
-  acquire(): Promise<AcpConnection> {
+  acquire(): Promise<Connection> {
     if (this.closed) {
       return Promise.reject(
         new AcpTransportError({
           kind: "shutdown",
-          message: "LazyAcpProcess 已关闭",
+          message: this.messages.closed,
           exitCode: null,
           signal: null,
         }),
       );
     }
-    if (this.connection?.alive) return Promise.resolve(this.connection);
+    if (this.connection && this.hooks.alive(this.connection))
+      return Promise.resolve(this.connection);
     if (this.starting) return this.starting;
     const starting = (async () => {
       if (this.draining) {
@@ -1456,7 +1485,7 @@ export class LazyAcpProcess {
         if (this.closed) {
           throw new AcpTransportError({
             kind: "shutdown",
-            message: "LazyAcpProcess 已关闭",
+            message: this.messages.closed,
             exitCode: null,
             signal: null,
           });
@@ -1464,7 +1493,7 @@ export class LazyAcpProcess {
         if (!drained) {
           throw new AcpTransportError({
             kind: "shutdown",
-            message: "上一个 ACP 进程未能确认退出，拒绝启动新进程",
+            message: this.messages.draining,
             exitCode: null,
             signal: null,
           });
@@ -1472,16 +1501,16 @@ export class LazyAcpProcess {
       }
       const conn = await this.factory();
       if (this.closed) {
-        await conn.shutdown().catch(() => {});
+        await this.hooks.shutdown(conn).catch(() => {});
         throw new AcpTransportError({
           kind: "shutdown",
-          message: "LazyAcpProcess 在初始化期间已关闭",
+          message: this.messages.startingClosed,
           exitCode: null,
           signal: null,
         });
       }
       this.connection = conn;
-      conn.client.onFailure(() => {
+      this.hooks.onFailure(conn, () => {
         // Idle recycle and close() detach the connection before shutdown; their own drain owns
         // the reaper evidence. Only a genuine connection failure needs this listener to drain.
         if (this.connection !== conn) return;
@@ -1489,7 +1518,7 @@ export class LazyAcpProcess {
         // Reap the failed process group (critical for stdout_closed/protocol_error where the
         // old PID may still be alive) before any subsequent acquire() spawns a replacement.
         const drain = (this.draining ?? Promise.resolve(true)).then(async (prev) => {
-          const reaped = await conn.reap({ graceMs: 150, termMs: 1500, killMs: 2000 });
+          const reaped = await this.hooks.reap(conn);
           return prev && reaped;
         });
         this.draining = drain;
@@ -1510,7 +1539,7 @@ export class LazyAcpProcess {
    * Marks one task as using the slot. The idle clock cannot start until every task has called
    * `endTask()` after closing its session.
    */
-  async beginTask(): Promise<AcpConnection> {
+  async beginTask(): Promise<Connection> {
     this.cancelIdle();
     this.activeTasks++;
     return this.acquire();
@@ -1562,14 +1591,14 @@ export class LazyAcpProcess {
    * Reaps an idle shared process through the existing guardian shutdown/reaper. The slot stays
    * open: the resulting drain must confirm group exit before a later acquire may spawn.
    */
-  private recycleIdle(): void {
+  recycleIdle(): void {
     if (this.closed || this.activeTasks > 0) return;
     const conn = this.connection;
     if (!conn) return;
     this.connection = null;
     this.idleSince = null;
     const drain = (this.draining ?? Promise.resolve(true)).then(async (prev) => {
-      const reaped = await conn.shutdown();
+      const reaped = await this.hooks.shutdown(conn);
       return prev && reaped;
     });
     this.draining = drain;
@@ -1587,11 +1616,11 @@ export class LazyAcpProcess {
     this.connection = null;
     let reaped = true;
     if (live) {
-      reaped = await live.shutdown(options);
+      reaped = await this.hooks.shutdown(live, options);
     } else if (inflight) {
       try {
         const started = await inflight;
-        reaped = await started.shutdown(options);
+        reaped = await this.hooks.shutdown(started, options);
       } catch {
         /* failed startup already reaped in AcpConnection.spawn */
       }
@@ -1600,6 +1629,26 @@ export class LazyAcpProcess {
       reaped = (await this.draining) && reaped;
     }
     return reaped;
+  }
+}
+
+/** Shared ACP process slot: existing agy/Pi behavior, now expressed through `LazyProcess`. */
+export class LazyAcpProcess extends LazyProcess<AcpConnection> {
+  constructor(
+    factory: () => Promise<AcpConnection>,
+    options: { idleTimeoutMs?: number } = {},
+  ) {
+    super(
+      factory,
+      {
+        alive: (connection) => connection.alive,
+        onFailure: (connection, listener) => connection.client.onFailure(listener),
+        reap: (connection) =>
+          connection.reap({ graceMs: 150, termMs: 1500, killMs: 2000 }),
+        shutdown: (connection, shutdownOptions) => connection.shutdown(shutdownOptions),
+      },
+      options,
+    );
   }
 }
 

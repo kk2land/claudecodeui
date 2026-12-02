@@ -782,7 +782,7 @@ export function ConversationPane({
         {capability ? (
           <ConversationHostView
             host={host}
-            provider={workerType}
+            provider={workerType === "codex-magpie" ? "codex" : workerType}
             messages={view.rows}
             scrollRef={conversation.scroller}
           />
