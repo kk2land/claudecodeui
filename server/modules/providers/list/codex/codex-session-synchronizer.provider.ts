@@ -2,7 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 
-import { sessionsDb } from '@/modules/database/index.js';
+import { CODEX_MAGPIE_WORKER_SESSION_SOURCE, sessionsDb } from '@/modules/database/index.js';
 import {
   buildLookupMap,
   extractFirstValidJsonlData,
@@ -20,13 +20,24 @@ type ParsedSession = {
 };
 
 /**
- * Reads the Codex runtime that wrote a transcript from its first metadata row.
+ * Reads the Codex origin that wrote a transcript from its first metadata row.
  *
- * Older transcripts and non-SDK writers may not declare a source; those are
- * recorded as "unknown" so the row stays visible and is not re-read forever.
- * Sub-agent object sources never reach here — their transcripts are skipped.
+ * Magpie Worker threads start through app-server with
+ * `threadSource: "cloudcli_worker_codex_magpie"`, which Codex persists on
+ * `session_meta.payload.thread_source` alongside `source: "vscode"`. Only that
+ * exact worker marker overrides `payload.source`; arbitrary `thread_source`
+ * values (such as "user") and regular `model_provider: "magpie"` sessions fall
+ * through to `payload.source`. Older transcripts and writers that declare no
+ * string source are recorded as "unknown" so the row stays visible and is not
+ * re-read forever. Sub-agent object sources never reach here — their
+ * transcripts are skipped.
  */
 function normalizeSessionSource(payload: Record<string, unknown> | undefined): string {
+  const threadSource = typeof payload?.thread_source === 'string' ? payload.thread_source.trim() : '';
+  if (threadSource === CODEX_MAGPIE_WORKER_SESSION_SOURCE) {
+    return CODEX_MAGPIE_WORKER_SESSION_SOURCE;
+  }
+
   const source = payload?.source;
   return typeof source === 'string' && source.trim() ? source.trim() : 'unknown';
 }

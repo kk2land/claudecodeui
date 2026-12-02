@@ -44,6 +44,8 @@ const threadListResponse = z.object({
     recencyAt: z.number().nullable().optional(),
     updatedAt: z.number(),
     status: z.object({ type: z.string() }),
+    threadSource: z.string().nullable().optional(),
+    path: z.string().nullable().optional(),
   })),
   nextCursor: z.string().nullable().optional(),
 });
@@ -64,6 +66,8 @@ export const codexAppServer = {
         isExec: thread.source === 'exec',
         lastUsedAt: (thread.recencyAt ?? thread.updatedAt) * 1000,
         active: thread.status.type === 'active',
+        threadSource: thread.threadSource ?? null,
+        path: thread.path ?? null,
       })),
       nextCursor: result.nextCursor ?? null,
     };

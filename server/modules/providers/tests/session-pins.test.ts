@@ -8,7 +8,7 @@ import test from 'node:test';
 
 import express, { type Request, type Response, type NextFunction } from 'express';
 
-import { closeConnection, initializeDatabase, projectsDb, sessionsDb, userDb } from '@/modules/database/index.js';
+import { CODEX_MAGPIE_WORKER_SESSION_SOURCE, closeConnection, initializeDatabase, projectsDb, sessionPinsDb, sessionsDb, userDb } from '@/modules/database/index.js';
 import providerRouter from '@/modules/providers/provider.routes.js';
 import { sessionsService } from '@/modules/providers/services/sessions.service.js';
 import { AppError } from '@/shared/index.js';
@@ -122,5 +122,92 @@ test('pinned forks include canonical ancestry beyond project pages and stop at a
     const list = await fetch(`${baseUrl}/pinned`, { headers: { 'x-test-user': String(userId) } });
     const archived = await list.json() as { data: { sessions: Array<Record<string, unknown>> } };
     assert.deepEqual(archived.data.sessions[0]?.forkAncestors, []);
+  });
+});
+
+test('pins API hides pre-existing Codex Magpie Worker pins, rejects pinning them by id with 404, and keeps unpin idempotent', async () => {
+  await withServer(async (baseUrl, userId) => {
+    sessionsDb.createSession(
+      'codex-worker-pin',
+      'codex',
+      '/workspace/pins',
+      'Codex Magpie Worker',
+      undefined,
+      '2026-07-01T10:00:00Z',
+      '/tmp/worker-pin.jsonl',
+      CODEX_MAGPIE_WORKER_SESSION_SOURCE,
+    );
+    sessionsDb.createSession(
+      'codex-regular-pin',
+      'codex',
+      '/workspace/pins',
+      'Regular Magpie',
+      undefined,
+      '2026-07-01T10:01:00Z',
+      '/tmp/regular-pin.jsonl',
+      'magpie',
+    );
+    sessionsDb.createSession(
+      'codex-exec-pin',
+      'codex',
+      '/workspace/pins',
+      'Legacy exec',
+      undefined,
+      '2026-07-01T10:02:00Z',
+      '/tmp/exec-pin.jsonl',
+      'exec',
+    );
+
+    // Simulate a pre-existing pin on the worker session alongside ordinary pins.
+    sessionPinsDb.setPinned(userId, 'pin-target', true);
+    sessionPinsDb.setPinned(userId, 'codex-worker-pin', true);
+
+    const listed = await fetch(`${baseUrl}/pinned`, { headers: { 'x-test-user': String(userId) } });
+    assert.equal(listed.status, 200);
+    const listedBody = await listed.json() as { data: { sessions: Array<{ sessionId: string }> } };
+    assert.deepEqual(listedBody.data.sessions.map((row) => row.sessionId), ['pin-target']);
+
+    // Unpinning a pre-existing worker pin remains idempotent and preserves visible pins.
+    const unpin = await fetch(`${baseUrl}/codex-worker-pin/pin`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', 'x-test-user': String(userId) },
+      body: JSON.stringify({ isPinned: false }),
+    });
+    assert.equal(unpin.status, 200);
+    const unpinBody = await unpin.json() as { data: { sessions: Array<{ sessionId: string }> } };
+    assert.deepEqual(unpinBody.data.sessions.map((row) => row.sessionId), ['pin-target']);
+
+    // Pinning the worker session by known id returns 404 SESSION_NOT_FOUND without creating a pin.
+    const pinWorker = await fetch(`${baseUrl}/codex-worker-pin/pin`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', 'x-test-user': String(userId) },
+      body: JSON.stringify({ isPinned: true }),
+    });
+    assert.equal(pinWorker.status, 404);
+    assert.deepEqual(await pinWorker.json(), { error: { code: 'SESSION_NOT_FOUND' } });
+    assert.throws(
+      () => sessionsService.setSessionPinned(userId, 'codex-worker-pin', true),
+      { code: 'SESSION_NOT_FOUND', statusCode: 404 },
+    );
+
+    // Unpinning when no pin exists stays idempotent too.
+    assert.deepEqual(
+      sessionsService.setSessionPinned(userId, 'codex-worker-pin', false).map((row) => row.sessionId),
+      ['pin-target'],
+    );
+
+    // Ordinary Magpie and legacy exec Codex sessions still pin normally.
+    for (const id of ['codex-regular-pin', 'codex-exec-pin']) {
+      const response = await fetch(`${baseUrl}/${id}/pin`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', 'x-test-user': String(userId) },
+        body: JSON.stringify({ isPinned: true }),
+      });
+      assert.equal(response.status, 200, id);
+    }
+    assert.deepEqual(
+      sessionsService.listPinnedSessions(userId).map((row) => row.sessionId),
+      ['codex-exec-pin', 'codex-regular-pin', 'pin-target'],
+    );
   });
 });

@@ -4,7 +4,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import {
+  CODEX_MAGPIE_WORKER_SESSION_SOURCE,
+  closeConnection,
+  initializeDatabase,
+  sessionsDb,
+} from '@/modules/database/index.js';
 import {
   broadcastSessionRemoved,
   broadcastSessionUpserted,
@@ -237,6 +242,51 @@ test('explicit SDK runtime broadcasts exec sessions again', async () => {
       await broadcastSessionUpserted('codex-sdk');
 
       assert.deepEqual(connection.frames.map((frame) => frame.sessionId), ['codex-sdk']);
+    });
+  } finally {
+    if (previousRuntime === undefined) delete process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+    else process.env.CLOUDCLI_CODEX_RUNTIME_MODE = previousRuntime;
+  }
+});
+
+test('Magpie Worker Codex sessions are never broadcast in app-server or sdk mode while regular Magpie sessions still broadcast', async () => {
+  const previousRuntime = process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+  delete process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+  try {
+    await withIsolatedDatabase(async () => {
+      sessionsDb.createSession(
+        'codex-magpie-worker',
+        'codex',
+        '/workspace/demo',
+        'Magpie Worker',
+        undefined,
+        undefined,
+        '/tmp/magpie-worker.jsonl',
+        CODEX_MAGPIE_WORKER_SESSION_SOURCE,
+      );
+      sessionsDb.createSession(
+        'codex-magpie-main',
+        'codex',
+        '/workspace/demo',
+        'Magpie Main',
+        undefined,
+        undefined,
+        '/tmp/magpie-main.jsonl',
+        'vscode',
+      );
+      const connection = new FakeConnection();
+      connectedClients.add(connection as never);
+
+      await broadcastSessionUpsertedBatch(['codex-magpie-worker', 'codex-magpie-main']);
+      await broadcastSessionUpserted('codex-magpie-worker');
+      assert.deepEqual(connection.frames.map((frame) => frame.sessionId), ['codex-magpie-main']);
+      assert.equal(sessionsDb.getSessionById('codex-magpie-worker')?.session_source, CODEX_MAGPIE_WORKER_SESSION_SOURCE);
+
+      connection.frames.length = 0;
+      process.env.CLOUDCLI_CODEX_RUNTIME_MODE = 'sdk';
+      await broadcastSessionUpsertedBatch(['codex-magpie-worker', 'codex-magpie-main']);
+      await broadcastSessionUpserted('codex-magpie-worker');
+      assert.deepEqual(connection.frames.map((frame) => frame.sessionId), ['codex-magpie-main']);
     });
   } finally {
     if (previousRuntime === undefined) delete process.env.CLOUDCLI_CODEX_RUNTIME_MODE;

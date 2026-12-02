@@ -83,21 +83,43 @@ const VISIBLE_SESSION_PROVIDER_SQL = retiredProviderSql();
 const CODEX_EXEC_SESSION_SOURCE = 'exec';
 
 /**
+ * Native `thread_source` marker written by CloudCLI's Codex Magpie Worker
+ * (`thread/start` `threadSource`). Exported via the Database barrel so the
+ * Providers Codex synchronizer persists the exact same value into
+ * `session_source` without a schema migration.
+ */
+export const CODEX_MAGPIE_WORKER_SESSION_SOURCE = 'cloudcli_worker_codex_magpie';
+
+/**
+ * Codex `session_source` values hidden from user-facing lists in the current
+ * runtime mode. Magpie Worker threads are always excluded; `exec` threads stay
+ * hidden unless `CLOUDCLI_CODEX_RUNTIME_MODE=sdk` is active.
+ */
+function hiddenCodexSessionSources(): readonly string[] {
+  return process.env.CLOUDCLI_CODEX_RUNTIME_MODE === 'sdk'
+    ? [CODEX_MAGPIE_WORKER_SESSION_SOURCE]
+    : [CODEX_EXEC_SESSION_SOURCE, CODEX_MAGPIE_WORKER_SESSION_SOURCE];
+}
+
+/**
  * SQL predicate for the rows a user may see in any conversation list.
  *
- * Codex transcripts whose source is "exec" — whether from the SDK or a manual
- * `codex exec` — belong to a runtime the default app-server mode does not
- * expose, so they are hidden unless the process runs with
- * `CLOUDCLI_CODEX_RUNTIME_MODE=sdk`. Unknown sources — including rows not yet
- * backfilled (NULL) — stay visible, as do all non-Codex providers. Kept next
- * to the list queries so every page, count, and search candidate applies it
- * before paging.
+ * Codex transcripts whose source is `cloudcli_worker_codex_magpie` belong to
+ * CloudCLI Worker runs and stay hidden in every runtime mode. Codex transcripts
+ * whose source is "exec" — whether from the SDK or a manual `codex exec` —
+ * belong to a runtime the default app-server mode does not expose, so they are
+ * hidden unless the process runs with `CLOUDCLI_CODEX_RUNTIME_MODE=sdk`.
+ * Unknown or other sources — including regular Magpie main conversations and
+ * rows not yet backfilled (NULL) — stay visible, as do all non-Codex providers.
+ * Kept next to the list queries so every page, count, and search candidate
+ * applies it before paging.
  */
 function visibleSessionsSql(alias: string = 'sessions'): string {
-  const execVisibility = process.env.CLOUDCLI_CODEX_RUNTIME_MODE === 'sdk'
-    ? ''
-    : ` AND NOT (${alias}.provider = 'codex'
-        AND COALESCE(${alias}.session_source, '') = '${CODEX_EXEC_SESSION_SOURCE}')`;
+  const hiddenSources = hiddenCodexSessionSources()
+    .map((source) => `'${source}'`)
+    .join(', ');
+  const codexSourceVisibility = ` AND NOT (${alias}.provider = 'codex'
+        AND COALESCE(${alias}.session_source, '') IN (${hiddenSources}))`;
 
   // A resident task may be hidden from the foreground lists without being
   // archived: the binding's own `visible` flag is the only source of that
@@ -108,7 +130,7 @@ function visibleSessionsSql(alias: string = 'sessions'): string {
       WHERE resident.session_id = ${alias}.session_id AND resident.visible = 0
     )`;
 
-  return `${retiredProviderSql(alias)}${execVisibility}${residentVisibility}`;
+  return `${retiredProviderSql(alias)}${codexSourceVisibility}${residentVisibility}`;
 }
 
 const SQLITE_UTC_TIMESTAMP_REGEX = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
@@ -745,9 +767,9 @@ export const sessionsDb = {
    * True when a session row belongs in user-facing lists.
    *
    * Mirrors `visibleSessionsSql` for callers that already hold a row — the
-   * realtime upsert broadcaster — so a watcher-rediscovered SDK transcript can
-   * never re-enter the sidebar while the app-server runtime owns the list.
-   * Archived state and retaining access by id are separate concerns.
+   * realtime upsert broadcaster — so a watcher-rediscovered SDK or Magpie
+   * Worker transcript can never enter the sidebar or realtime feed. Archived
+   * state and retaining access by id are separate concerns.
    */
   isSessionVisibleToUser(
     row: Pick<SessionRow, 'session_id' | 'provider' | 'session_source'>
@@ -760,8 +782,8 @@ export const sessionsDb = {
     }
     return !(
       row.provider === 'codex'
-      && row.session_source === CODEX_EXEC_SESSION_SOURCE
-      && process.env.CLOUDCLI_CODEX_RUNTIME_MODE !== 'sdk'
+      && row.session_source !== null
+      && hiddenCodexSessionSources().includes(row.session_source)
     );
   },
 

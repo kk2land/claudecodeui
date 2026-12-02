@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  CODEX_MAGPIE_WORKER_SESSION_SOURCE,
   closeConnection,
   getConnection,
   initializeDatabase,
@@ -187,4 +188,72 @@ test('session source migration is idempotent and preserves rows and indexes', { 
       );
     }
   });
+});
+
+test('Magpie Worker source stays hidden in every SQL list across runtime modes while non-worker sources stay visible', { concurrency: false }, async () => {
+  const previousRuntime = process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+  delete process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+  const root = '/workspace/magpie-source-project';
+
+  try {
+    await withIsolatedDatabase(() => {
+      sessionsDb.createSession('codex-worker', 'codex', root, 'Worker run', undefined, '2026-07-01T16:00:00Z', '/tmp/worker.jsonl', CODEX_MAGPIE_WORKER_SESSION_SOURCE);
+      sessionsDb.setSessionModel('codex-worker', 'worker-only-model');
+      sessionsDb.setSessionEffort('codex-worker', 'high');
+      sessionsDb.createSession('codex-worker-archived', 'codex', root, 'Archived worker', undefined, '2026-07-01T15:00:00Z', '/tmp/worker-archived.jsonl', CODEX_MAGPIE_WORKER_SESSION_SOURCE);
+      sessionsDb.updateSessionIsArchived('codex-worker-archived', true);
+      sessionsDb.createSession('codex-exec', 'codex', root, 'Exec run', undefined, '2026-07-01T14:00:00Z', '/tmp/exec.jsonl', 'exec');
+      sessionsDb.createSession('codex-magpie-main', 'codex', root, 'Regular Magpie', undefined, '2026-07-01T13:00:00Z', '/tmp/magpie.jsonl', 'vscode');
+      sessionsDb.setSessionModel('codex-magpie-main', 'magpie-main-model');
+      sessionsDb.setSessionEffort('codex-magpie-main', 'medium');
+      sessionsDb.createSession('codex-other-source', 'codex', root, 'Custom source', undefined, '2026-07-01T12:00:00Z', '/tmp/custom.jsonl', 'custom_other');
+      sessionsDb.createSession('claude-other', 'claude', root, 'Claude', undefined, '2026-07-01T11:00:00Z', '/tmp/claude.jsonl', CODEX_MAGPIE_WORKER_SESSION_SOURCE);
+
+      assert.deepEqual(
+        sessionsDb.getAllSessions().map((row) => row.session_id).sort(),
+        ['claude-other', 'codex-magpie-main', 'codex-other-source'],
+      );
+      const recent = sessionsDb.getRecentSessionsPage(10, 0);
+      assert.equal(recent.total, 3);
+      assert.deepEqual(
+        recent.sessions.map((row) => row.session_id),
+        ['codex-magpie-main', 'codex-other-source', 'claude-other'],
+      );
+      assert.equal(sessionsDb.countSessionsByProjectPath(root), 3);
+      assert.deepEqual(
+        sessionsDb.getSessionsByProjectPath(root).map((row) => row.session_id).sort(),
+        ['claude-other', 'codex-magpie-main', 'codex-other-source'],
+      );
+      assert.deepEqual(
+        sessionsDb.getSessionsByProjectPathPage(root, 10, 0).map((row) => row.session_id),
+        ['codex-magpie-main', 'codex-other-source', 'claude-other'],
+      );
+      assert.deepEqual(sessionsDb.getArchivedSessions(), []);
+      assert.equal(sessionsDb.getSessionsByProjectPathIncludingArchived(root).length, 6);
+      assert.deepEqual(
+        sessionsDb.getSessionsByProjectPathIncludingArchived(root, { visibleOnly: true })
+          .map((row) => row.session_id).sort(),
+        ['claude-other', 'codex-magpie-main', 'codex-other-source'],
+      );
+      assert.equal(sessionsDb.getLatestProjectSelection(root, 'codex')?.model, 'magpie-main-model');
+      assert.equal(sessionsDb.isSessionVisibleToUser(sessionsDb.getSessionById('codex-worker')!), false);
+      assert.equal(sessionsDb.isSessionVisibleToUser(sessionsDb.getSessionById('codex-magpie-main')!), true);
+      assert.equal(sessionsDb.isSessionVisibleToUser(sessionsDb.getSessionById('claude-other')!), true);
+
+      // Switching to SDK mode exposes exec, never Magpie Worker.
+      process.env.CLOUDCLI_CODEX_RUNTIME_MODE = 'sdk';
+      assert.deepEqual(
+        sessionsDb.getAllSessions().map((row) => row.session_id).sort(),
+        ['claude-other', 'codex-exec', 'codex-magpie-main', 'codex-other-source'],
+      );
+      assert.equal(sessionsDb.getRecentSessionsPage(10, 0).total, 4);
+      assert.equal(sessionsDb.countSessionsByProjectPath(root), 4);
+      assert.deepEqual(sessionsDb.getArchivedSessions(), []);
+      assert.equal(sessionsDb.isSessionVisibleToUser(sessionsDb.getSessionById('codex-worker')!), false);
+      assert.equal(sessionsDb.isSessionVisibleToUser(sessionsDb.getSessionById('codex-exec')!), true);
+    });
+  } finally {
+    if (previousRuntime === undefined) delete process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+    else process.env.CLOUDCLI_CODEX_RUNTIME_MODE = previousRuntime;
+  }
 });

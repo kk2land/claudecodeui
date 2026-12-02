@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test, { afterEach, beforeEach } from 'node:test';
 
-import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { CODEX_MAGPIE_WORKER_SESSION_SOURCE, closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { codexAppServer } from '@/modules/providers/list/codex/codex-app-server.client.js';
 import { CodexAppServerTransport, codexAppServerTransport } from '@/modules/providers/list/codex/codex-app-server.transport.js';
 import { cleanupExpiredCodexSessions } from '@/modules/providers/list/codex/codex-session-retention.provider.js';
@@ -59,6 +60,12 @@ test('retention covers every source and archive page, uses native recency, and r
   const invalidate = t.mock.method(sessionHistoryCache, 'invalidate');
   const failures = t.mock.method(console, 'error', () => {});
   const listed: Array<Record<string, unknown>> = [];
+  const readStream = fs.createReadStream.bind(fs) as (...args: unknown[]) => fs.ReadStream;
+  const opened: string[] = [];
+  t.mock.method(fs, 'createReadStream', ((...args: unknown[]) => {
+    opened.push(String(args[0]));
+    return readStream(...args);
+  }) as typeof fs.createReadStream);
   const deleted: string[] = [];
   t.mock.method(codexAppServerTransport, 'request', async (method: string, params: Record<string, unknown>) => {
     if (method === 'thread/list') {
@@ -98,6 +105,55 @@ test('retention covers every source and archive page, uses native recency, and r
   }
 });
 
+test('retention exempts only the exact Magpie Worker marker from the host policy', async (t) => {
+  const workerFile = path.join(root, 'native-worker.jsonl');
+  const plainFile = path.join(root, 'plain-vscode.jsonl');
+  const meta = (threadSource: string) => JSON.stringify({
+    type: 'session_meta', payload: { thread_source: threadSource },
+  }) + '\n';
+  await writeFile(workerFile, meta(CODEX_MAGPIE_WORKER_SESSION_SOURCE));
+  await writeFile(plainFile, meta('vscode'));
+
+  const pages = [[
+    thread('indexed-worker', 'vscode', 31),
+    thread('listed-worker', 'vscode', 31, { threadSource: CODEX_MAGPIE_WORKER_SESSION_SOURCE }),
+    thread('native-worker', 'vscode', 31, { path: workerFile }),
+    thread('active-native-worker', 'vscode', 31, { path: workerFile, status: { type: 'active' } }),
+    thread('recent-native-worker', 'vscode', 1, { path: workerFile }),
+    thread('indexed-normal', 'vscode', 31),
+    thread('listed-normal', 'vscode', 31, { threadSource: 'vscode', path: plainFile }),
+    thread('near-marker', 'vscode', 31, { threadSource: CODEX_MAGPIE_WORKER_SESSION_SOURCE + '-other' }),
+  ], []];
+  const indexedWorker = sessionsDb.createSession('indexed-worker', 'codex', root, 'Worker', undefined, undefined,
+    path.join(root, 'indexed-worker.jsonl'), 'vscode');
+  sessionsDb.setSessionSource(indexedWorker, CODEX_MAGPIE_WORKER_SESSION_SOURCE);
+  sessionsDb.createSession('indexed-normal', 'codex', root, 'Normal', undefined, undefined,
+    path.join(root, 'indexed-normal.jsonl'), 'vscode');
+  const readStream = fs.createReadStream.bind(fs) as (...args: unknown[]) => fs.ReadStream;
+  const opened: string[] = [];
+  t.mock.method(fs, 'createReadStream', ((...args: unknown[]) => {
+    opened.push(String(args[0]));
+    return readStream(...args);
+  }) as typeof fs.createReadStream);
+  const deleted: string[] = [];
+  t.mock.method(codexAppServerTransport, 'request', async (method: string, params: Record<string, unknown>) => {
+    if (method === 'thread/list') return { data: params.archived ? [] : pages[0], nextCursor: null };
+    assert.equal(method, 'thread/delete');
+    deleted.push(params.threadId as string);
+    return {};
+  });
+
+  const result = await cleanupExpiredCodexSessions(NOW, new Set());
+  assert.deepEqual(result, {
+    exec: { deleted: 0, skipped: 0, failed: 0 },
+    other: { deleted: 3, skipped: 5, failed: 0 },
+  });
+  assert.deepEqual(deleted.sort(), ['indexed-normal', 'listed-normal', 'near-marker'].sort());
+  assert.deepEqual(opened, [workerFile], 'only the unindexed deletion candidate reads its rollout header');
+  assert.ok(sessionsDb.getSessionById('indexed-worker'));
+  assert.equal(sessionsDb.getSessionById('indexed-normal'), null);
+});
+
 test('a failed or malformed native list never starts a partially collected deletion sweep', async (t) => {
   const remove = t.mock.method(codexAppServer, 'deleteThread', async () => {});
   t.mock.method(codexAppServerTransport, 'request', async (_method: string, params: { archived: boolean }) => {
@@ -121,14 +177,17 @@ test('pinned app-server retains opened chats through their policy boundaries and
   const directory = path.join(home, 'sessions', '2026', '08', '01');
   await mkdir(directory, { recursive: true });
   await writeFile(path.join(home, 'config.toml'), '');
-  const ids = { source: randomUUID(), exec: randomUUID(), archive: randomUUID(), openedCli: randomUUID(), openedExec: randomUUID() };
+  const ids = { source: randomUUID(), exec: randomUUID(), archive: randomUUID(), openedCli: randomUUID(),
+    openedExec: randomUUID(), worker: randomUUID(), plainVscode: randomUUID() };
   const files = new Map<string, string>();
   for (const [kind, id] of Object.entries(ids)) {
     const file = path.join(directory, 'rollout-2026-08-01T00-00-00-' + id + '.jsonl');
     const rows = [
       { timestamp: '2026-08-01T00:00:00Z', type: 'session_meta', payload: {
-        id, timestamp: '2026-08-01T00:00:00Z', cwd: root, source: kind === 'exec' || kind === 'openedExec' ? 'exec' : 'cli',
+        id, timestamp: '2026-08-01T00:00:00Z', cwd: root,
+        source: kind === 'exec' || kind === 'openedExec' ? 'exec' : kind === 'worker' || kind === 'plainVscode' ? 'vscode' : 'cli',
         originator: 'retention-test', cli_version: '0.165.0', model_provider: 'openai',
+        ...(kind === 'worker' ? { thread_source: CODEX_MAGPIE_WORKER_SESSION_SOURCE } : {}),
       } },
       { timestamp: '2026-08-01T00:00:01Z', type: 'response_item', payload: {
         type: 'message', role: 'user', content: [{ type: 'input_text', text: 'isolated retained fork history' }],
@@ -172,10 +231,15 @@ test('pinned app-server retains opened chats through their policy boundaries and
     const live = await codexAppServer.listThreads(false);
     const archived = await codexAppServer.listThreads(true);
     assert.ok(live.threads.some((item) => item.id === fork.thread.id));
-    assert.ok(![...live.threads, ...archived.threads].some((item) => [ids.source, ids.exec, ids.archive].some((id) => id === item.id)));
+    assert.ok(![...live.threads, ...archived.threads].some((item) => [ids.source, ids.exec, ids.archive, ids.plainVscode].some((id) => id === item.id)));
     assert.ok(live.threads.some((item) => item.id === ids.openedCli));
     assert.ok(live.threads.some((item) => item.id === ids.openedExec));
+    // The exact Worker marker is exempt, while an ordinary vscode rollout from
+    // the same service still follows the host's 30-day policy.
+    assert.ok(live.threads.some((item) => item.id === ids.worker));
+    await stat(files.get(ids.worker)!);
     await assert.rejects(stat(files.get(ids.exec)!), { code: 'ENOENT' });
+    await assert.rejects(stat(files.get(ids.plainVscode)!), { code: 'ENOENT' });
     const retained = await transport.request('thread/read', { threadId: fork.thread.id, includeTurns: true });
     assert.ok(JSON.stringify(retained).includes('isolated retained fork history'));
 

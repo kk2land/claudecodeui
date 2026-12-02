@@ -4,7 +4,14 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { closeConnection, getConnection, initializeDatabase, projectsDb, sessionsDb } from '@/modules/database/index.js';
+import {
+  CODEX_MAGPIE_WORKER_SESSION_SOURCE,
+  closeConnection,
+  getConnection,
+  initializeDatabase,
+  projectsDb,
+  sessionsDb,
+} from '@/modules/database/index.js';
 import { getProjectSessionsPage, getProjectsWithSessions } from '@/modules/projects/services/projects-with-sessions-fetch.service.js';
 import { sessionsService } from '@/modules/providers/index.js';
 
@@ -132,9 +139,23 @@ test('ancestor context stops at rows the sidebar itself hides', async () => {
     assert.deepEqual(sessionsDb.getForkAncestors('child-of-visible').map((ancestor) => ancestor.id), ['visible-root']);
     assert.deepEqual(sessionsDb.getForkAncestors('codex-child'), [], 'a Codex exec row is not ancestry');
 
+    sessionsDb.createAppSession('codex-worker-root', 'codex', PROJECT_PATH);
+    sessionsDb.setSessionSource('codex-worker-root', CODEX_MAGPIE_WORKER_SESSION_SOURCE);
+    sessionsDb.createForkedSession({
+      sessionId: 'codex-worker-child', provider: 'codex', projectPath: PROJECT_PATH, customName: 'codex-worker-child',
+      providerSessionId: 'native-codex-worker-child', jsonlPath: '/transcripts/codex-worker-child.jsonl',
+      forkedFromSessionId: 'codex-worker-root', model: null, effort: null,
+    });
+    assert.deepEqual(sessionsDb.getForkAncestors('codex-worker-child'), [], 'a Magpie Worker row is not ancestry');
+
     const [project] = await getProjectsWithSessions({ skipSynchronization: true, sessionsLimit: 20 });
     const byId = new Map(project.sessions.map((session) => [session.id, session]));
+    assert.equal(byId.has('codex-worker-root'), false);
     assert.deepEqual(byId.get('child-of-hidden')?.forkAncestors, []);
     assert.deepEqual(byId.get('codex-child')?.forkAncestors, []);
+    assert.deepEqual(byId.get('codex-worker-child')?.forkAncestors, []);
+
+    const recentIds = sessionsService.listRecentSessions(20, 0).conversations.map((conversation) => conversation.sessionId);
+    assert.equal(recentIds.includes('codex-worker-root'), false);
   });
 });

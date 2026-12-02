@@ -8,7 +8,7 @@ import { closeConnection, getConnection } from '@/modules/database/connection.js
 import { initializeDatabase } from '@/modules/database/init-db.js';
 import { runMigrations } from '@/modules/database/migrations.js';
 import { sessionPinsDb } from '@/modules/database/repositories/session-pins.db.js';
-import { sessionsDb } from '@/modules/database/repositories/sessions.db.js';
+import { CODEX_MAGPIE_WORKER_SESSION_SOURCE, sessionsDb } from '@/modules/database/repositories/sessions.db.js';
 import { projectsDb } from '@/modules/database/repositories/projects.db.js';
 import { userDb } from '@/modules/database/repositories/users.js';
 
@@ -115,3 +115,66 @@ for (const replacement of ['assign', 'repoint', 'fork'] as const) {
     });
   });
 }
+
+test('list hides pre-existing pins on Codex Magpie Worker sessions while preserving ordinary, exec, and non-Codex pins', async () => {
+  await withDatabase((userId) => {
+    sessionsDb.createSession(
+      'codex-magpie-worker',
+      'codex',
+      '/workspace/one',
+      'Worker session',
+      undefined,
+      '2026-07-01T10:00:00Z',
+      '/tmp/worker.jsonl',
+      CODEX_MAGPIE_WORKER_SESSION_SOURCE,
+    );
+    sessionsDb.createSession(
+      'codex-regular-magpie',
+      'codex',
+      '/workspace/one',
+      'Regular Magpie',
+      undefined,
+      '2026-07-01T10:01:00Z',
+      '/tmp/regular.jsonl',
+      'magpie',
+    );
+    sessionsDb.createSession(
+      'codex-exec-legacy',
+      'codex',
+      '/workspace/one',
+      'Legacy exec',
+      undefined,
+      '2026-07-01T10:02:00Z',
+      '/tmp/exec.jsonl',
+      'exec',
+    );
+    sessionsDb.createSession(
+      'claude-same-source',
+      'claude',
+      '/workspace/two',
+      'Claude same marker',
+      undefined,
+      '2026-07-01T10:03:00Z',
+      '/tmp/claude.jsonl',
+      CODEX_MAGPIE_WORKER_SESSION_SOURCE,
+    );
+
+    sessionPinsDb.setPinned(userId, 'old-session', true);
+    sessionPinsDb.setPinned(userId, 'codex-magpie-worker', true);
+    sessionPinsDb.setPinned(userId, 'codex-regular-magpie', true);
+    sessionPinsDb.setPinned(userId, 'codex-exec-legacy', true);
+    sessionPinsDb.setPinned(userId, 'claude-same-source', true);
+
+    assert.deepEqual(
+      sessionPinsDb.list(userId).map((row) => row.session_id),
+      ['claude-same-source', 'codex-exec-legacy', 'codex-regular-magpie', 'old-session'],
+    );
+
+    // Unpinning the hidden worker row still deletes the stale pin cleanly.
+    sessionPinsDb.setPinned(userId, 'codex-magpie-worker', false);
+    assert.deepEqual(
+      getConnection().prepare("SELECT COUNT(*) AS count FROM session_pins WHERE session_id = 'codex-magpie-worker'").get(),
+      { count: 0 },
+    );
+  });
+});

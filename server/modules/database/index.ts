@@ -22,6 +22,8 @@ export type {
   SessionDraftRecord,
 } from '@/shared/types.js';
 export { sessionsDb } from '@/modules/database/repositories/sessions.db.js';
+// CODEX_MAGPIE_WORKER_SESSION_SOURCE: the Providers Codex synchronizer persists this marker from session_meta.payload.thread_source.
+export { CODEX_MAGPIE_WORKER_SESSION_SOURCE } from '@/modules/database/repositories/sessions.db.js';
 // isRetiredSessionProvider: the Providers sessions service refuses to pin a retired provider's stored row.
 export { isRetiredSessionProvider } from '@/modules/database/repositories/sessions.db.js';
 // residentBindingsDb: the project-scheduler host module owns resident binding

@@ -1,7 +1,25 @@
-import { sessionsDb } from '@/modules/database/index.js';
+import { CODEX_MAGPIE_WORKER_SESSION_SOURCE, sessionsDb } from '@/modules/database/index.js';
 import { codexAppServer } from '@/modules/providers/list/codex/codex-app-server.client.js';
 import { sessionHistoryCache } from '@/modules/providers/services/session-history-cache.service.js';
-import type { SessionRetentionSummary } from '@/shared/index.js';
+import { extractFirstValidJsonlData, type SessionRetentionSummary } from '@/shared/index.js';
+
+/**
+ * Reads only the first session metadata row. Retention calls this only for an
+ * unindexed thread that would otherwise be deleted, when `thread/list` cannot
+ * expose the persisted `threadSource`; it matches the field the synchronizer
+ * indexes without loading the full native thread.
+ */
+async function rolloutHasMagpieWorkerSource(filePath: string | null): Promise<boolean> {
+  if (!filePath) return false;
+  const meta = await extractFirstValidJsonlData(filePath, (rawData) => {
+    const row = rawData as { type?: unknown; payload?: { thread_source?: unknown } };
+    if (row.type !== 'session_meta') return null;
+    return {
+      threadSource: typeof row.payload?.thread_source === 'string' ? row.payload.thread_source : null,
+    };
+  });
+  return meta?.threadSource === CODEX_MAGPIE_WORKER_SESSION_SOURCE;
+}
 
 /** The daily maintenance service supplies known active native ids, including SDK runs. */
 export async function cleanupExpiredCodexSessions(now: number, activeSessionIds: ReadonlySet<string>) {
@@ -25,16 +43,27 @@ export async function cleanupExpiredCodexSessions(now: number, activeSessionIds:
     const summary = thread.isExec ? summaries.exec : summaries.other;
     const cutoff = now - (thread.isExec ? 7 : 30) * 86_400_000;
     const indexed = sessionsDb.getSessionByProviderSessionId(thread.id, 'codex');
+    const effectiveSource = thread.threadSource ?? indexed?.session_source ?? null;
+    const isMagpieWorker = effectiveSource === CODEX_MAGPIE_WORKER_SESSION_SOURCE;
     // Native recency does not change when the app reads or resumes a thread.
     const lastUsedAt = Math.max(thread.lastUsedAt, indexed?.last_opened_at ? Date.parse(indexed.last_opened_at) : 0);
     // A resident task keeps the native thread and its transcript: retention
-    // must not delete a thread the user still sees in the plugin.
+    // must not delete a thread the user still sees in the plugin. The Magpie
+    // Worker owns its rollout retention, so the host's 30-day policy must not
+    // remove that exact marker; ordinary sessions keep the original policy.
     if (
-      thread.active
+      isMagpieWorker
+      || thread.active
       || activeSessionIds.has(thread.id)
       || lastUsedAt >= cutoff
       || sessionsDb.isProviderSessionResidentProtected('codex', thread.id)
     ) {
+      summary.skipped++;
+      continue;
+    }
+    // Read the native header only for a thread this sweep would delete. Active,
+    // recent, resident, and already-marked threads never pay that startup I/O.
+    if (effectiveSource === null && await rolloutHasMagpieWorkerSource(thread.path)) {
       summary.skipped++;
       continue;
     }
