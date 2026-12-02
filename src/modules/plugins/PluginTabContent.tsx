@@ -6,6 +6,7 @@ import { useNavigate } from 'react-router-dom';
 import { OPEN_CHAT_TAB_EVENT } from '@/shared/constants';
 import { useTheme } from '@/shared/context/ThemeContext';
 import { api } from '@/shared/api';
+import { useAuth } from '@/modules/auth';
 import { usePlugins } from '@/modules/plugins/context/PluginsContext';
 import { usePluginProjectActions, usePluginSessionActions } from '@/modules/plugins/usePluginProjectActions';
 import { ConversationOutput, SessionOutput } from '@/modules/chat';
@@ -29,6 +30,84 @@ type MountedConversationOutput = {
   /** Unique per mount, so an older controller can only ever address the view it created. */
   key: number;
 };
+
+/** One Worker Magpie gateway listing kept by the host, with the instant its network read succeeded. */
+type CachedMagpieGatewayCatalog = {
+  data: unknown;
+  fetchedAt: number;
+};
+
+/**
+ * The Worker plugin's Magpie catalog is cached here, in the host module, because a tab switch
+ * remounts the plugin: it re-fetches its bundle and builds a new host object, so a cache owned by
+ * the plugin cannot outlive the switch. This module does outlive it, which is what preserves the
+ * catalog's 60s life across a tab switch. Entries are scoped to the signed-in account, so another
+ * account can never read them, and they stay in memory only - never in storage and never on the
+ * plugin side.
+ */
+const MAGPIE_GATEWAY_CATALOG_TTL_MS = 60_000;
+const magpieGatewayCatalogs = new Map<string, CachedMagpieGatewayCatalog>();
+const magpieGatewayReads = new Map<string, Promise<unknown>>();
+
+/**
+ * Cache key for one gateway read, or null when the read must remain an uncached passthrough. Only
+ * the Worker plugin's fixed Magpie service is cached; every other plugin, provider, and
+ * non-gateway directory read keeps the existing behaviour.
+ */
+function magpieGatewayCacheKey(
+  pluginName: string,
+  identity: string | null,
+  modelProvider: string,
+  source: 'gateway' | undefined,
+): string | null {
+  if (pluginName !== 'worker' || modelProvider !== 'magpie' || source !== 'gateway') return null;
+  if (!identity) return null;
+  return `${pluginName}\u0000${identity}\u0000${modelProvider}`;
+}
+
+/** Attaches the optional `fetchedAt` the Worker catalog uses as the start of its own UI TTL. */
+function withMagpieFetchedAt(data: unknown, fetchedAt: number): unknown {
+  return data && typeof data === 'object'
+    ? { ...(data as Record<string, unknown>), fetchedAt }
+    : data;
+}
+
+/**
+ * Serves a fresh listing (or joins one already in flight) from the host cache. A stale entry is
+ * dropped and a failed read caches nothing, so either one goes straight back to the authenticated
+ * endpoint - which is what makes a retry immediate.
+ */
+async function readMagpieGatewayCatalog(
+  key: string,
+  read: () => Promise<unknown>,
+): Promise<unknown> {
+  const cached = magpieGatewayCatalogs.get(key);
+  if (cached) {
+    if (Date.now() - cached.fetchedAt < MAGPIE_GATEWAY_CATALOG_TTL_MS) {
+      // Reuse keeps the original success instant, so reopening the tab never restarts the TTL.
+      return withMagpieFetchedAt(cached.data, cached.fetchedAt);
+    }
+    magpieGatewayCatalogs.delete(key);
+  }
+  const inFlight = magpieGatewayReads.get(key);
+  if (inFlight) return inFlight;
+
+  const request = read()
+    .then((data) => {
+      const fetchedAt = Date.now();
+      magpieGatewayCatalogs.set(key, { data, fetchedAt });
+      return withMagpieFetchedAt(data, fetchedAt);
+    })
+    .catch((error) => {
+      magpieGatewayCatalogs.delete(key);
+      throw error;
+    })
+    .finally(() => {
+      magpieGatewayReads.delete(key);
+    });
+  magpieGatewayReads.set(key, request);
+  return request;
+}
 
 type PluginContext = {
   theme: 'dark' | 'light';
@@ -112,6 +191,11 @@ export default function PluginTabContent({
   const [loadError, setLoadError] = useState<string | null>(null);
   const { isDarkMode } = useTheme();
   const { plugins } = usePlugins();
+  const { user } = useAuth();
+  // The mounted plugin's host surface outlives re-renders, so its cached gateway reads must read
+  // the current account through a ref instead of capturing it when the plugin was mounted.
+  const authIdentityRef = useRef<string | null>(null);
+  authIdentityRef.current = user ? String(user.id ?? user.username) : null;
 
   // Stable refs so effects don't need context values in their dep arrays
   const contextRef = useRef<PluginContext>(buildContext(isDarkMode, selectedProject, selectedSession));
@@ -347,15 +431,26 @@ export default function PluginTabContent({
             if (typeof modelProvider !== 'string' || !modelProvider.trim()) {
               throw new Error('A model provider id is required');
             }
-            const res = await api.providers.codexModelProviderModels(modelProvider, source);
-            if (!res.ok) {
-              throw new Error(`Failed to load models for "${modelProvider}" (HTTP ${res.status})`);
-            }
-            const body = await res.json() as { success?: boolean; data?: unknown };
-            if (!body.success || !body.data) {
-              throw new Error(`Failed to load models for "${modelProvider}"`);
-            }
-            return body.data;
+            const read = async () => {
+              const res = await api.providers.codexModelProviderModels(modelProvider, source);
+              if (!res.ok) {
+                throw new Error(`Failed to load models for "${modelProvider}" (HTTP ${res.status})`);
+              }
+              const body = await res.json() as { success?: boolean; data?: unknown };
+              if (!body.success || !body.data) {
+                throw new Error(`Failed to load models for "${modelProvider}"`);
+              }
+              return body.data;
+            };
+            const cacheKey = magpieGatewayCacheKey(
+              pluginName,
+              authIdentityRef.current,
+              modelProvider,
+              source,
+            );
+            return cacheKey
+              ? readMagpieGatewayCatalog(cacheKey, read)
+              : read();
           },
 
           // Archive (hide, keep sessions) or delete (also sessions and transcripts) a project by its path, as the

@@ -42,6 +42,13 @@ const project = {
   fullPath: '/tmp/project-a',
 } as unknown as Project;
 
+const WORKER_PLUGIN = {
+  ...PLUGIN,
+  name: 'worker',
+  displayName: 'Worker',
+  dirName: 'worker',
+} as unknown as Plugin;
+
 type Host = {
   models?: (provider: 'codex' | 'dsh') => Promise<unknown>;
   codexModelProviders?: () => Promise<unknown>;
@@ -73,6 +80,18 @@ function capturedViewerProps(): CapturedViewerProps | null {
   return ((globalThis as Record<string, unknown>).__sessionViewerProps ?? null) as CapturedViewerProps | null;
 }
 
+/**
+ * Signed-in account the mocked AuthContext exposes. The host scopes its cached Worker gateway
+ * catalog by this identity, so tests change `id` to prove entries never cross accounts.
+ */
+const AUTH: { user: { id: number; username: string } } = { user: { id: 1, username: 'tester' } };
+
+vi.mock('@/modules/auth', () => ({
+  useAuth: () => AUTH,
+}));
+
+let nextTestUserId = 1;
+
 /** The host object the fake plugin received from the real host component. */
 let harness: Host | null = null;
 
@@ -84,18 +103,18 @@ const pluginSource = `
   export function unmount() {}
 `;
 
-function stubAssetsAndPlugins() {
+function stubAssetsAndPlugins(plugin: Plugin = PLUGIN) {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.includes('/api/plugins/project-scheduler/assets/index.js')) {
+      if (url.includes(`/api/plugins/${plugin.name}/assets/index.js`)) {
         return new Response(pluginSource, {
           status: 200,
           headers: { 'Content-Type': 'application/javascript' },
         });
       }
-      return new Response(JSON.stringify({ plugins: [PLUGIN] }), {
+      return new Response(JSON.stringify({ plugins: [plugin] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -109,6 +128,9 @@ const pluginUrl = 'data:text/javascript,' + encodeURIComponent(pluginSource);
 
 beforeEach(() => {
   harness = null;
+  // Every test signs in as a fresh account, so host-level gateway caches from an earlier test
+  // can never be observed by the next one.
+  AUTH.user = { id: nextTestUserId++, username: 'tester' };
   vi.unstubAllGlobals();
   vi.stubGlobal('__schedulerHost', null);
   vi.stubGlobal('__sessionViewerProps', null);
@@ -338,18 +360,208 @@ describe('PluginTabContent Codex provider directory capabilities', () => {
   });
 });
 
+describe('PluginTabContent Worker Magpie gateway cache', () => {
+  const gatewayResponse = (models: string[]) =>
+    new Response(JSON.stringify({ success: true, data: { modelProvider: 'magpie', models } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  /** Mounts one plugin and returns its captured host plus the view, so a test can remount. */
+  async function mountPlugin(plugin: Plugin) {
+    const globals = globalThis as Record<string, unknown>;
+    globals.__schedulerHost = null;
+    harness = null;
+    stubAssetsAndPlugins(plugin);
+    const view = renderHost(plugin.name);
+    await waitFor(() => {
+      harness = (globals.__schedulerHost ?? null) as Host | null;
+      expect(harness).toBeTruthy();
+    });
+    return { host: harness as unknown as Host, view };
+  }
+
+  it('keeps a successful read across a remount and reuses its original fetchedAt', async () => {
+    const { api } = await import('@/shared/api');
+    const providerModels = vi.fn(async () => gatewayResponse(['gpt-6-sol']));
+    vi.spyOn(api.providers, 'codexModelProviderModels').mockImplementation(providerModels as never);
+    const realNow = Date.now.bind(Date);
+    let clockOffset = 0;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + clockOffset);
+    try {
+      const first = await mountPlugin(WORKER_PLUGIN);
+      const firstRead = (await first.host.codexModelProviderModels!('magpie', 'gateway')) as {
+        models: string[];
+        fetchedAt: number;
+      };
+      expect(providerModels).toHaveBeenCalledTimes(1);
+      expect(firstRead.models).toEqual(['gpt-6-sol']);
+      expect(typeof firstRead.fetchedAt).toBe('number');
+      first.view.unmount();
+
+      // A tab switch remounts the plugin and hands it a brand-new host object; the host module
+      // itself survives, so half a minute later it must serve the same listing.
+      clockOffset = 30_000;
+      const second = await mountPlugin(WORKER_PLUGIN);
+      const secondRead = (await second.host.codexModelProviderModels!('magpie', 'gateway')) as {
+        fetchedAt: number;
+      };
+      expect(providerModels).toHaveBeenCalledTimes(1);
+      // Reuse must not restart the UI TTL from the remount.
+      expect(secondRead.fetchedAt).toBe(firstRead.fetchedAt);
+    } finally {
+      nowSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('re-reads the gateway once the host cache TTL has expired', async () => {
+    const { api } = await import('@/shared/api');
+    const providerModels = vi.fn(async () => gatewayResponse(['gpt-6-sol']));
+    vi.spyOn(api.providers, 'codexModelProviderModels').mockImplementation(providerModels as never);
+    const realNow = Date.now.bind(Date);
+    let clockOffset = 0;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + clockOffset);
+    try {
+      const first = await mountPlugin(WORKER_PLUGIN);
+      const firstRead = (await first.host.codexModelProviderModels!('magpie', 'gateway')) as {
+        fetchedAt: number;
+      };
+      first.view.unmount();
+
+      clockOffset = 60_001;
+      const second = await mountPlugin(WORKER_PLUGIN);
+      const secondRead = (await second.host.codexModelProviderModels!('magpie', 'gateway')) as {
+        fetchedAt: number;
+      };
+      expect(providerModels).toHaveBeenCalledTimes(2);
+      expect(secondRead.fetchedAt).not.toBe(firstRead.fetchedAt);
+    } finally {
+      nowSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('joins an in-flight gateway read instead of starting a second', async () => {
+    const { api } = await import('@/shared/api');
+    let respond!: (response: Response) => void;
+    const providerModels = vi.fn(() => new Promise<Response>((resolve) => {
+      respond = resolve;
+    }));
+    vi.spyOn(api.providers, 'codexModelProviderModels').mockImplementation(providerModels as never);
+    try {
+      const { host } = await mountPlugin(WORKER_PLUGIN);
+      const first = host.codexModelProviderModels!('magpie', 'gateway');
+      const second = host.codexModelProviderModels!('magpie', 'gateway');
+      await waitFor(() => expect(providerModels).toHaveBeenCalledTimes(1));
+      respond(gatewayResponse(['gpt-6-sol']));
+      await expect(first).resolves.toMatchObject({ models: ['gpt-6-sol'] });
+      await expect(second).resolves.toMatchObject({ models: ['gpt-6-sol'] });
+      expect(providerModels).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('caches no failure, so the next call retries the gateway immediately', async () => {
+    const { api } = await import('@/shared/api');
+    const providerModels = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: false }), {
+        status: 502,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(gatewayResponse(['gpt-6-sol']));
+    vi.spyOn(api.providers, 'codexModelProviderModels').mockImplementation(providerModels as never);
+    try {
+      const { host } = await mountPlugin(WORKER_PLUGIN);
+      await expect(host.codexModelProviderModels!('magpie', 'gateway')).rejects.toThrow(/HTTP 502/);
+      await expect(host.codexModelProviderModels!('magpie', 'gateway')).resolves
+        .toMatchObject({ models: ['gpt-6-sol'] });
+      expect(providerModels).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('leaves other providers and non-gateway reads uncached', async () => {
+    const { api } = await import('@/shared/api');
+    const providerModels = vi.fn(async (modelProvider: string) =>
+      new Response(JSON.stringify({ success: true, data: { modelProvider, models: [] } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.spyOn(api.providers, 'codexModelProviderModels').mockImplementation(providerModels as never);
+    try {
+      const { host } = await mountPlugin(WORKER_PLUGIN);
+      await host.codexModelProviderModels!('openai', 'gateway');
+      await host.codexModelProviderModels!('openai', 'gateway');
+      await host.codexModelProviderModels!('magpie');
+      await host.codexModelProviderModels!('magpie');
+      expect(providerModels).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('never serves one account the gateway listing cached for another', async () => {
+    const { api } = await import('@/shared/api');
+    const providerModels = vi.fn(async () => gatewayResponse(['gpt-6-sol']));
+    vi.spyOn(api.providers, 'codexModelProviderModels').mockImplementation(providerModels as never);
+    try {
+      AUTH.user = { id: 100, username: 'alice' };
+      const alice = await mountPlugin(WORKER_PLUGIN);
+      await alice.host.codexModelProviderModels!('magpie', 'gateway');
+      alice.view.unmount();
+
+      AUTH.user = { id: 200, username: 'bob' };
+      const bob = await mountPlugin(WORKER_PLUGIN);
+      await bob.host.codexModelProviderModels!('magpie', 'gateway');
+      expect(providerModels).toHaveBeenCalledTimes(2);
+      bob.view.unmount();
+
+      // Alice's entry is still fresh; only her account may read it.
+      AUTH.user = { id: 100, username: 'alice' };
+      const aliceAgain = await mountPlugin(WORKER_PLUGIN);
+      await aliceAgain.host.codexModelProviderModels!('magpie', 'gateway');
+      expect(providerModels).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('keeps non-Worker plugins on the uncached passthrough', async () => {
+    const { api } = await import('@/shared/api');
+    const providerModels = vi.fn(async () => gatewayResponse(['gpt-6-sol']));
+    vi.spyOn(api.providers, 'codexModelProviderModels').mockImplementation(providerModels as never);
+    try {
+      AUTH.user = { id: 300, username: 'carol' };
+      const worker = await mountPlugin(WORKER_PLUGIN);
+      await worker.host.codexModelProviderModels!('magpie', 'gateway');
+      worker.view.unmount();
+
+      const scheduler = await mountPlugin(PLUGIN);
+      await scheduler.host.codexModelProviderModels!('magpie', 'gateway');
+      await scheduler.host.codexModelProviderModels!('magpie', 'gateway');
+      expect(providerModels).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+});
+
 /**
  * Mounts the host inside the providers PluginTabContent depends on. `MemoryRouter` is one of
  * them: the component now opens sessions through the app router (`openSession`), and the real
  * app always renders it inside a route, so the fixture must too.
  */
-function renderHost() {
+function renderHost(pluginName = 'project-scheduler') {
   return render(
     <MemoryRouter>
       <ThemeProvider>
         <PluginsProvider>
           <PluginTabContent
-            pluginName="project-scheduler"
+            pluginName={pluginName}
             selectedProject={project}
             selectedSession={null}
           />

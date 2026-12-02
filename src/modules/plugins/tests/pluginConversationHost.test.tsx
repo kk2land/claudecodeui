@@ -71,6 +71,10 @@ type CapturedView = {
 // The host renders the mounted view itself, so a stub at the chat module boundary is what lets the
 // test see exactly which rows, scroll container and preferences the host handed it. Views are
 // recorded per container, so several simultaneous mounts stay distinguishable.
+vi.mock('@/modules/auth', () => ({
+  useAuth: () => ({ user: { id: 1, username: 'tester' } }),
+}));
+
 vi.mock('@/modules/chat', async importOriginal => {
   const actual = await importOriginal<typeof ChatModule>();
   return {
