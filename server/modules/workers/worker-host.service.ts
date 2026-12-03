@@ -12,6 +12,7 @@ import type {
   WorkerNotification,
   WorkerOwner,
   WorkerWakeSource,
+  WorkerWakeResult,
   WorkerWakeTurnInput,
   WorkerYieldHandoff,
 } from '@/shared/index.js';
@@ -55,6 +56,8 @@ type WorkerHostDependencies = {
   runTurn(input: WorkerWakeTurnInput): Promise<{ started: boolean; error: string | null }>;
   setTimeout?: typeof setTimeout;
   clearTimeout?: typeof clearTimeout;
+  /** Clock used only to compare owner deadlines; tests inject a controlled clock. */
+  now?: () => number;
   randomToken?: () => string;
   randomBatchId?: () => string;
   log?: (message: string, detail?: unknown) => void;
@@ -68,8 +71,54 @@ type RegisteredOwner = {
   registered: boolean;
 };
 
+/** One owner's pending merge/retry timer plus the absolute time it is due. */
+type OwnerTimer = {
+  timer: ReturnType<typeof setTimeout>;
+  dueAt: number;
+};
+
 const RETRY_DELAY_MS = 2_000;
 const IDLE_MERGE_MS = 500;
+
+/**
+ * Non-obvious qualifiers attached to the status line. Statuses that already say the same thing
+ * (failed, cancelled, interrupted, unknown) add nothing, so only checkpoints and acceptance get one.
+ */
+const WAKE_QUALIFIERS: Record<string, string> = {
+  running: 'soft',
+  completed: 'needs acceptance',
+};
+
+/** Collapse a free-text field to one line so it cannot imitate another wake-up field. */
+function wakeLine(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Render one claimed event for the parent prompt. Field order is stable and optional ledger fields
+ * disappear entirely when a legacy notification lacks them instead of printing empty placeholders,
+ * so the parent never mistakes "not recorded" for an empty reason or evidence list.
+ */
+function formatWakeResult(result: WorkerWakeResult): string {
+  const qualifier = WAKE_QUALIFIERS[result.status];
+  const lines = [
+    `Worker: ${result.workerId}`,
+    `Run: ${result.runId}`,
+    `Status: ${result.status}${qualifier ? ` (${qualifier})` : ''}`,
+  ];
+  if (result.eventId) lines.push(`Event: ${result.eventId}`);
+  if (result.taskId) {
+    lines.push(`Task: ${result.taskId}${result.version === undefined ? '' : ` v${result.version}`}`);
+  } else if (result.version !== undefined) {
+    lines.push(`Task version: ${result.version}`);
+  }
+  if (result.reason) lines.push(`Reason: ${wakeLine(result.reason)}`);
+  if (result.evidence?.length) {
+    lines.push('Evidence:', ...result.evidence.map((item) => `- ${wakeLine(item)}`));
+  }
+  lines.push(`Summary: ${wakeLine(result.summary)}`);
+  return lines.join('\n');
+}
 
 /**
  * Host-side orchestration for the bundled Worker plugin. The returned object
@@ -88,38 +137,46 @@ export function createWorkerHostService(dependencies: WorkerHostDependencies) {
   const unsubscribe: Array<() => void> = [];
   const schedule = dependencies.setTimeout ?? setTimeout;
   const cancel = dependencies.clearTimeout ?? clearTimeout;
+  const now = dependencies.now ?? Date.now;
   const randomToken = dependencies.randomToken ?? (() => randomBytes(32).toString('hex'));
   const randomBatchId = dependencies.randomBatchId ?? randomUUID;
   const log = dependencies.log ?? console.error;
-  const ownerTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const ownerTimers = new Map<string, OwnerTimer>();
   let refreshing = false;
   let shuttingDown = false;
 
   function clearOwnerTimer(ownerId: string): void {
-    const timer = ownerTimers.get(ownerId);
-    if (timer) cancel(timer);
+    const scheduled = ownerTimers.get(ownerId);
+    if (scheduled) cancel(scheduled.timer);
     ownerTimers.delete(ownerId);
   }
 
   function clearAllTimers(): void {
-    for (const timer of ownerTimers.values()) cancel(timer);
+    for (const scheduled of ownerTimers.values()) cancel(scheduled.timer);
     ownerTimers.clear();
   }
 
   /**
-   * One timer per owner. A busy owner's later event can never replace an idle
-   * owner's earlier due window, and same-owner events still merge.
+   * One timer per owner, always holding the earliest known deadline. A busy owner's later
+   * retry can never replace an idle owner's earlier merge window, and repeatedly scanning the
+   * outbox (every Worker `changed` refreshes it for all owners) or receiving more same-owner
+   * events can no longer postpone the first wakeable deadline: only an earlier deadline
+   * replaces the existing timer. Same-owner events still merge because the flush always reads
+   * the current candidates.
    */
   function scheduleOwnerFlush(entry: RegisteredOwner, delay: number): void {
     if (shuttingDown) return;
     const ownerId = entry.owner.id;
+    const dueAt = now() + delay;
+    const existing = ownerTimers.get(ownerId);
+    if (existing && existing.dueAt <= dueAt) return;
     clearOwnerTimer(ownerId);
     const timer = schedule(() => {
       ownerTimers.delete(ownerId);
       if (owners.get(ownerId) === entry) void deliverOwner(entry);
     }, delay);
     timer.unref?.();
-    ownerTimers.set(ownerId, timer);
+    ownerTimers.set(ownerId, { timer, dueAt });
   }
 
   function currentOwners(): RegisteredOwner[] {
@@ -339,25 +396,22 @@ export function createWorkerHostService(dependencies: WorkerHostDependencies) {
           runId: notification.runId,
           status: notification.status,
           summary: notification.summary,
+          eventId: notification.id,
+          ...(notification.taskId ? { taskId: notification.taskId } : {}),
+          ...(notification.version === undefined ? {} : { version: notification.version }),
+          ...(notification.reason ? { reason: notification.reason } : {}),
+          ...(notification.evidence?.length ? { evidence: [...notification.evidence] } : {}),
         })),
       };
       const hasReminders = notifications.some((notification) => notification.status === 'running');
-      // Keep only the boundary and the reminder's decision rules here. Detailed
-      // handover and repeated-testing guidance lives in the worker skill.
+      const hasResults = notifications.some((notification) => notification.status !== 'running');
+      const kind = hasReminders ? (hasResults ? 'progress + result' : 'progress') : 'result';
+      // Boundary plus per-event facts only. Receipt/acceptance rules live in the worker skill, and
+      // a "needs acceptance" qualifier already marks a completed event, so no prose repeats them.
       const content = [
-        `Automatic Worker ${hasReminders ? 'progress reminder / execution result' : 'execution result'} (batch ${source.batchId}).`,
-        'This is not user acceptance. Review the result before continuing.',
-        ...(hasReminders ? [
-          'A running status is a soft reminder. Match this notification in one worker_context call, read worker_logs by runId to compare deliverables, diff and verification evidence, and wait for the next notification while there is useful progress. Use worker_list only when the user explicitly asks for status.',
-          'For deviation or a persistent stall cancel only that worker with worker_cancel (pause: false) and confirm the stop before resuming. A user Stop needs an explicit continuation, and an unknown run needs verification that it stopped before worker_recover.',
-        ] : []),
+        `Worker ${kind} (batch ${source.batchId}).`,
         '',
-        ...source.results.map((result) => [
-          `Worker: ${result.workerId}`,
-          `Run: ${result.runId}`,
-          `Status: ${result.status}`,
-          `Summary: ${result.summary}`,
-        ].join('\n')),
+        source.results.map(formatWakeResult).join('\n\n'),
       ].join('\n');
       const appServerInstanceId = entry.owner.appServerInstanceId;
       try {
@@ -408,7 +462,12 @@ export function createWorkerHostService(dependencies: WorkerHostDependencies) {
         }
       }
       for (const entry of currentOwners()) {
-        if (candidatesFor(entry).length) scheduleOwnerFlush(entry, IDLE_MERGE_MS);
+        // A delivery already in flight reschedules itself in `ensureScheduled` once it
+        // settles, so refreshing the outbox must not arm a duplicate wake for it.
+        if (inFlight.has(entry.owner.id)) continue;
+        if (candidatesFor(entry).length) {
+          scheduleOwnerFlush(entry, busyReason(entry) !== null ? RETRY_DELAY_MS : IDLE_MERGE_MS);
+        }
       }
     } catch (error) {
       log('[Workers] Could not refresh the persisted notification outbox', error);

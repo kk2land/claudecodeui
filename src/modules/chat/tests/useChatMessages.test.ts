@@ -24,14 +24,20 @@ function message(
 for (const provider of ['codex', 'opencode'] as const) {
   for (const status of ['completed', 'running', 'failed', 'cancelled', 'interrupted', 'unknown']) {
     test(`${provider} renders a Worker ${status} wake-up as a task notification and result`, () => {
-      const title = `Automatic Worker ${status === 'running' ? 'progress reminder / ' : ''}execution result (batch batch-1).`;
-      const result = `Worker: worker-1\nRun: run-1\nStatus: ${status}\nSummary: First line\nMore details.`;
-      const content = [
-        title,
-        'This is not user acceptance. Review the result before continuing.',
-        ...(status === 'running' ? ['Read worker_get for the current run before acting.'] : []),
-        '', result,
+      const title = `Worker ${status === 'running' ? 'progress' : 'result'} (batch batch-1).`;
+      const statusLine = { running: 'running (soft)', completed: 'completed (needs acceptance)', failed: 'failed', cancelled: 'cancelled', interrupted: 'interrupted', unknown: 'unknown' }[status];
+      const result = [
+        'Worker: worker-1',
+        'Run: run-1',
+        `Status: ${statusLine}`,
+        'Event: notification-1',
+        'Task: W1 v2',
+        'Reason: plan checkpoint',
+        'Evidence:',
+        '- npm test passed',
+        'Summary: First line',
       ].join('\n');
+      const content = [title, '', result].join('\n');
       const live = message('worker-live', { provider, role: 'user', content });
       const history = message('worker-history', { provider, role: 'user', content });
 
@@ -44,20 +50,111 @@ for (const provider of ['codex', 'opencode'] as const) {
         assert.equal(rows[0].content, title);
         assert.equal(rows[1].type, 'assistant');
         assert.equal(rows[1].content, result);
-        assert.ok(rows.every((row) => !row.content?.includes('Review the result before continuing.')));
+        assert.ok(rows.every((row) => !row.content?.includes('Flag:')));
       }
     });
   }
 }
 
-test('keeps every result in a merged Worker batch and reports an unfinished status', () => {
+test('renders the bf808b79 running wake-up with guard and old tutorial paragraphs', () => {
+  const content = [
+    'Automatic Worker progress reminder / execution result (batch batch-1).',
+    'This is not user acceptance. Review the result before continuing.',
+    'A running status is a soft reminder. Match this notification in one worker_context call, read worker_logs by runId to compare deliverables, diff and verification evidence, and wait for the next notification while there is useful progress. Use worker_list only when the user explicitly asks for status.',
+    'For deviation or a persistent stall cancel only that worker with worker_cancel (pause: false) and confirm the stop before resuming. A user Stop needs an explicit continuation, and an unknown run needs verification that it stopped before worker_recover.',
+    '',
+    'Worker: worker-1\nRun: run-1\nStatus: running\nSummary: Still working.',
+  ].join('\n');
+  const rows = normalizedToChatMessages([message('bf-running', { provider: 'codex', role: 'user', content })]);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].isTaskNotification, true);
+  assert.equal(rows[0].taskNotificationStatus, 'running');
+  assert.equal(rows[0].content, 'Automatic Worker progress reminder / execution result (batch batch-1).');
+  assert.equal(rows[1].content, 'Worker: worker-1\nRun: run-1\nStatus: running\nSummary: Still working.');
+  assert.ok(rows.every((row) => !row.content?.includes('worker_context')));
+});
+
+test('renders the f3654489 wake-up whose guard mentions Codex', () => {
+  const result = 'Worker: worker-2\nRun: run-2\nStatus: completed\nEvent: notification-2\nSummary: Done.';
+  const content = [
+    'Automatic Worker execution result (batch batch-2).',
+    'This is not user acceptance. Review the result with Codex before continuing.',
+    '',
+    result,
+  ].join('\n');
+  const rows = normalizedToChatMessages([message('f365', { provider: 'claude', role: 'user', content })]);
+  assert.equal(rows[0].isTaskNotification, true);
+  assert.equal(rows[0].taskNotificationStatus, 'completed');
+  assert.equal(rows[1].content, result);
+});
+
+test('parses a legacy batch with multiple results after old envelope prose', () => {
   const result = [
     'Worker: worker-1\nRun: run-1\nStatus: completed\nSummary: Done.',
-    'Worker: worker-2\nRun: run-2\nStatus: running\nSummary: Still working.',
+    'Worker: worker-2\nRun: run-2\nStatus: cancelled\nSummary: Stopped.',
   ].join('\n');
-  const content = `Automatic Worker progress reminder / execution result (batch batch-1).\nThis is not user acceptance. Review the result before continuing.\n\n${result}`;
+  const content = [
+    'Automatic Worker progress reminder / execution result (batch batch-3).',
+    'This is not user acceptance. Review the result before continuing.',
+    'Ack each event id with worker_ack; that only confirms receipt.',
+    '',
+    result,
+  ].join('\n');
+  const rows = normalizedToChatMessages([message('legacy-batch', { provider: 'codex', role: 'user', content })]);
+  assert.equal(rows[0].isTaskNotification, true);
+  assert.equal(rows[0].taskNotificationStatus, 'cancelled');
+  assert.equal(rows[1].content, result);
+});
+
+test('keeps rendering a legacy Worker wake-up without ledger fields', () => {
+  const result = 'Worker: worker-1\nRun: run-1\nStatus: completed\nSummary: Legacy result.';
+  const content = `Automatic Worker execution result (batch batch-1).\nThis is not user acceptance. Review the result before continuing.\n\n${result}`;
+  const rows = normalizedToChatMessages([message('legacy', { provider: 'codex', role: 'user', content })]);
+  assert.equal(rows[0].isTaskNotification, true);
+  assert.equal(rows[0].taskNotificationStatus, 'completed');
+  assert.equal(rows[1].content, result);
+});
+
+test('keeps every result in a merged Worker batch and reports an unfinished status', () => {
+  const result = [
+    'Worker: worker-1\nRun: run-1\nStatus: completed (needs acceptance)\nEvent: notification-1\nSummary: Done.',
+    'Worker: worker-2\nRun: run-2\nStatus: running (soft)\nEvent: notification-2\nSummary: Still working.',
+  ].join('\n');
+  const content = `Worker progress + result (batch batch-1).\n\n${result}`;
   const rows = normalizedToChatMessages([message('batch', { provider: 'codex', role: 'user', content })]);
   assert.equal(rows[0].taskNotificationStatus, 'running');
+  assert.equal(rows[1].content, result);
+});
+
+test('ignores Status lines quoted inside a multi-line Summary', () => {
+  // A completed result can quote a build log whose own lines look like status fields.
+  const result = [
+    'Worker: worker-1',
+    'Run: run-1',
+    'Status: completed (needs acceptance)',
+    'Summary: Build finished.',
+    'Status: failed to compile',
+    'Status: failed',
+  ].join('\n');
+  const content = `Worker result (batch batch-1).\n\n${result}`;
+  const rows = normalizedToChatMessages([message('quoted-status', { provider: 'codex', role: 'user', content })]);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].isTaskNotification, true);
+  assert.equal(rows[0].taskNotificationStatus, 'completed');
+  assert.equal(rows[1].content, result);
+});
+
+test('keeps a real failed run when its Summary quotes a completed status', () => {
+  const result = [
+    'Worker: worker-1',
+    'Run: run-1',
+    'Status: failed',
+    'Summary: Retried and reported Status: completed at first.',
+  ].join('\n');
+  const content = `Worker progress + result (batch batch-1).\n\n${result}`;
+  const rows = normalizedToChatMessages([message('real-failed', { provider: 'codex', role: 'user', content })]);
+  assert.equal(rows[0].isTaskNotification, true);
+  assert.equal(rows[0].taskNotificationStatus, 'failed');
   assert.equal(rows[1].content, result);
 });
 
@@ -66,6 +163,8 @@ test('ordinary messages mentioning Worker results keep their author and content'
     'Please fix Automatic Worker execution result rendering.',
     'Automatic Worker execution result (batch batch-1).\nThis is my own message.',
     'Automatic Worker execution result (batch batch-1).\nThis is not user acceptance. Review the result before continuing.\n\nNo result fields.',
+    'Worker result (batch batch-1).\n\nNo result fields.',
+    'Worker result (batch batch-1).\n\nWorker: worker-1\nRun: run-1\nStatus: completed\nStill my text.',
   ]) {
     const [row] = normalizedToChatMessages([message('human', { provider: 'codex', role: 'user', content })]);
     assert.equal(row.type, 'user');

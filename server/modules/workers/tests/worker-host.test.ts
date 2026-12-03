@@ -23,6 +23,16 @@ function notification(overrides: Partial<WorkerNotification> = {}): WorkerNotifi
   };
 }
 
+/**
+ * Mirrors the plugin: a claimed batch is no longer listed as pending, so a later outbox refresh
+ * cannot rediscover and redeliver it while the host is still settling the claim.
+ */
+async function claimAndRemove(ids: string[], outbox: Map<string, WorkerNotification>) {
+  const notifications = ids.map((id) => outbox.get(id)).filter((value): value is WorkerNotification => Boolean(value));
+  for (const id of ids) outbox.delete(id);
+  return { batchId: 'batch-1', notifications };
+}
+
 function harness(options: {
   sessions?: Record<string, string>;
   claim?: (ids: string[], outbox: Map<string, WorkerNotification>) => Promise<unknown>;
@@ -34,8 +44,11 @@ function harness(options: {
   const events = new Set<(event: never) => void>();
   const ready = new Set<() => void>();
   const disconnects = new Set<() => void>();
-  const timers = new Map<number, { callback: () => void; delay: number }>();
+  const timers = new Map<number, { callback: () => void; delay: number; dueAt: number }>();
   let nextTimer = 1;
+  // Controlled clock shared by the fake scheduler; only `advance` moves it so tests can
+  // reproduce real elapsed time without waiting.
+  let clock = 0;
   const activeRuns = new Set<string>();
   const activeWorkerOwners = new Set<string>();
   const queueHeld = new Set<string>();
@@ -142,13 +155,14 @@ function harness(options: {
     runTurn: (input) => runTurnImpl(input as unknown as Record<string, unknown>),
     setTimeout: ((callback: () => void, delay = 0) => {
       const id = nextTimer++;
-      timers.set(id, { callback, delay });
+      timers.set(id, { callback, delay, dueAt: clock + delay });
       return { unref() {}, id };
     }) as unknown as typeof setTimeout,
     clearTimeout: ((handle: { id?: number } | number) => {
       const id = typeof handle === 'number' ? handle : handle?.id;
       if (typeof id === 'number') timers.delete(id);
     }) as typeof clearTimeout,
+    now: () => clock,
     randomToken: () => 'owner-token',
     randomBatchId: () => 'batch-1',
     log: (message, detail) => { logs.push({ message, detail }); },
@@ -213,6 +227,30 @@ function harness(options: {
         timer.callback();
       }
     },
+    /**
+     * Moves the controlled clock forward, firing every timer whose deadline is reached in
+     * deadline order and flushing pending promises after each callback. This is the only way
+     * tests simulate the elapsed merge/retry windows without real waiting.
+     */
+    async advance(ms: number) {
+      const target = clock + ms;
+      for (;;) {
+        await tick();
+        const due = [...timers.entries()]
+          .filter(([, timer]) => timer.dueAt <= target)
+          .sort((left, right) => left[1].dueAt - right[1].dueAt || left[0] - right[0]);
+        if (!due.length) {
+          clock = target;
+          await tick();
+          return;
+        }
+        const [id, timer] = due[0];
+        timers.delete(id);
+        clock = Math.max(clock, timer.dueAt);
+        timer.callback();
+      }
+    },
+    now() { return clock; },
     timerDelays() { return [...timers.values()].map((timer) => timer.delay); },
   };
 }
@@ -492,7 +530,7 @@ test('busy parent is checked every window without claiming until it becomes idle
   assert.equal(h.wakeCalls.length, 1);
   assert.deepEqual(h.wakeCalls[0].workerSource, {
     batchId: 'batch-1',
-    results: [{ workerId: 'worker-1', runId: 'run-1', status: 'completed', summary: 'The worker finished its review.' }],
+    results: [{ workerId: 'worker-1', runId: 'run-1', status: 'completed', summary: 'The worker finished its review.', eventId: 'notification-1' }],
   });
   assert.equal((h.wakeCalls[0].workerSource as { results: unknown[] }).results.length, 1);
   assert.equal(h.settlements.at(-1)?.delivery, 'delivered');
@@ -610,16 +648,79 @@ test('two simultaneous results are merged into one wake turn with batch metadata
   assert.equal(source.batchId, 'batch-1');
   assert.deepEqual(source.results.map((result) => result.workerId), ['worker-1', 'worker-2']);
   const content = String(h.wakeCalls[0].content);
-  assert.match(content, /Automatic Worker execution result \(batch batch-1\)/);
-  assert.match(content, /This is not user acceptance\./);
-  for (const result of source.results) {
+  assert.match(content, /^Worker result \(batch batch-1\)\./);
+  assert.doesNotMatch(content, /This is not user acceptance|Ack each event id|Flag:/);
+  for (const [index, result] of source.results.entries()) {
     assert.match(content, new RegExp(`Worker: ${result.workerId}`));
+    assert.match(content, new RegExp(`Event: notification-${index + 1}`));
   }
   assert.match(content, /Run: run-1/);
   assert.match(content, /Run: run-2/);
-  assert.match(content, /Status: completed/);
+  assert.match(content, /Status: completed \(needs acceptance\)/);
   assert.match(content, /Summary: Second result\./);
   assert.equal(h.settlements.filter((settle) => settle.delivery === 'delivered').length, 1);
+});
+
+test('includes ledger context and stable flags without repeating the worker how-to', async () => {
+  const h = harness();
+  await h.prepare();
+  h.emitNotification(notification({
+    status: 'failed',
+    taskId: 'W2',
+    version: 3,
+    reason: 'typecheck failed',
+    evidence: ['npm test -- worker-host', 'failure at server/modules/workers/tests/worker-host.test.ts:612'],
+  }));
+  h.fireTimers();
+  await tick();
+
+  const call = h.wakeCalls[0];
+  const source = call.workerSource as { results: Array<Record<string, unknown>> };
+  assert.deepEqual(source.results[0], {
+    workerId: 'worker-1',
+    runId: 'run-1',
+    status: 'failed',
+    summary: 'The worker finished its review.',
+    eventId: 'notification-1',
+    taskId: 'W2',
+    version: 3,
+    reason: 'typecheck failed',
+    evidence: ['npm test -- worker-host', 'failure at server/modules/workers/tests/worker-host.test.ts:612'],
+  });
+  const content = String(call.content);
+  assert.match(content, /Task: W2 v3/);
+  assert.match(content, /Reason: typecheck failed/);
+  assert.match(content, /Evidence:\n- npm test -- worker-host\n- failure at server\/modules\/workers\/tests\/worker-host\.test\.ts:612/);
+  assert.match(content, /Status: failed\nEvent: notification-1/);
+  assert.doesNotMatch(content, /Flag:|worker_context|worker_logs|worker_cancel|worker_recover/);
+  await h.service.shutdown();
+});
+
+test('renders one line per event and omits ledger fields a legacy notification never had', async () => {
+  const h = harness();
+  await h.prepare();
+  const expected = {
+    running: 'running (soft)',
+    completed: 'completed (needs acceptance)',
+    failed: 'failed',
+    cancelled: 'cancelled',
+    interrupted: 'interrupted',
+    unknown: 'unknown',
+  } as const;
+  let index = 0;
+  for (const [status, line] of Object.entries(expected) as Array<[WorkerNotification['status'], string]>) {
+    const id = `notification-${index + 1}`;
+    h.emitNotification(notification({ id, runId: `run-${index + 1}`, status }));
+    h.fireTimers();
+    await tick();
+    const content = String(h.wakeCalls[index].content);
+    assert.match(content, new RegExp(`Event: ${id}`));
+    assert.ok(content.includes(`Status: ${line}\nEvent: ${id}`));
+    assert.doesNotMatch(content, /Task:|Reason:|Evidence:/);
+    index++;
+  }
+  assert.equal(h.wakeCalls.length, Object.keys(expected).length);
+  await h.service.shutdown();
 });
 
 test('delivers a progress reminder after user work and retains the original run identity', async () => {
@@ -641,26 +742,34 @@ test('delivers a progress reminder after user work and retains the original run 
   await tick();
   assert.equal(h.wakeCalls.length, 1);
   assert.deepEqual(h.wakeCalls[0].workerSource, {
-    batchId: 'batch-1', results: [{ workerId: 'worker-1', runId: 'run-1', status: 'running', summary: 'Task soft budget reached (600s elapsed).' }],
+    batchId: 'batch-1',
+    results: [{
+      workerId: 'worker-1',
+      runId: 'run-1',
+      status: 'running',
+      summary: 'Task soft budget reached (600s elapsed).',
+      eventId: 'notification-1',
+    }],
   });
   const content = String(h.wakeCalls[0].content);
-  assert.match(content, /Automatic Worker progress reminder \/ execution result \(batch batch-1\)/);
-  assert.match(content, /Match this notification in one worker_context call/);
-  assert.match(content, /read worker_logs by runId/);
-  assert.match(content, /deliverables, diff and verification/);
-  assert.match(content, /useful progress/);
-  assert.match(content, /worker_list only when the user explicitly asks for status/);
-  assert.match(content, /worker_cancel \(pause: false\)/);
-  assert.match(content, /confirm the stop before resuming/);
-  assert.match(content, /explicit continuation/);
-  assert.match(content, /worker_recover/);
+  assert.match(content, /^Worker progress \(batch batch-1\)\./);
+  assert.match(content, /Status: running \(soft\)\nEvent: notification-1/);
+  // The removed how-to text lives in the worker skill; the wake-up must not repeat it.
+  assert.doesNotMatch(content, /worker_context|worker_logs|worker_cancel|worker_recover|worker_list/);
   assert.equal(h.settlements.at(-1)?.delivery, 'delivered');
   h.emitNotification(notification({ id: 'notification-2', status: 'running', summary: 'Task soft budget reached (1200s elapsed).' }));
   h.fireTimers();
   await tick();
   assert.equal(h.wakeCalls.length, 2, 'a later checkpoint must wake the same parent for the same run');
   assert.deepEqual(h.wakeCalls[1].workerSource, {
-    batchId: 'batch-1', results: [{ workerId: 'worker-1', runId: 'run-1', status: 'running', summary: 'Task soft budget reached (1200s elapsed).' }],
+    batchId: 'batch-1',
+    results: [{
+      workerId: 'worker-1',
+      runId: 'run-1',
+      status: 'running',
+      summary: 'Task soft budget reached (1200s elapsed).',
+      eventId: 'notification-2',
+    }],
   });
   assert.equal(h.settlements.filter((settle) => settle.delivery === 'delivered').length, 2);
   await h.service.shutdown();
@@ -855,6 +964,178 @@ test('one busy owner timer never postpones another owner idle merge window', asy
   // A remains busy and pending, and still has its own later timer.
   assert.equal(h.wakeCalls.length, 1);
   assert.ok(h.timerDelays().includes(2000));
+});
+
+test('a continuously changing other Worker never postpones an idle merge deadline', async () => {
+  const h = harness({
+    sessions: { 'session-1': '/repo', 'session-2': '/other-repo' },
+    claim: claimAndRemove,
+  });
+  await h.prepare('session-1', 'instance-1');
+  await h.prepare('session-2', 'instance-2');
+
+  // Owner A has a real result waiting for the 500ms idle merge window.
+  h.emitNotification(notification({ id: 'notification-a', ownerId: 'instance-1:session-1', workerId: 'worker-a' }));
+
+  // Owner B is an active Worker that reports `changed` every 100ms for 5s. Each event
+  // refreshes the whole outbox and previously re-armed every owner's 500ms timer, so A
+  // was postponed for as long as B kept reporting (the 283s production symptom).
+  for (let elapsed = 100; elapsed <= 5000; elapsed += 100) {
+    h.ipc.emit({
+      channel: 'cloudcli-workers', kind: 'event', event: 'changed',
+      value: { ownerId: 'instance-2:session-2', workerIds: ['worker-b'] },
+    });
+    await h.advance(100);
+    if (elapsed === 500) {
+      assert.deepEqual(h.wakeCalls.map((call) => call.sessionId), ['session-1'],
+        'A must merge into a parent wake inside its first 500ms window');
+      assert.deepEqual(h.claims, [['notification-a']]);
+    }
+  }
+
+  // The continuous stream never created a second or late delivery for A.
+  assert.deepEqual(h.wakeCalls.map((call) => call.sessionId), ['session-1']);
+  assert.equal(h.claims.length, 1);
+});
+
+test('same-owner events share the first merge window and batch into one wake', async () => {
+  const h = harness({ claim: claimAndRemove });
+  await h.prepare();
+  h.emitNotification(notification({ id: 'notification-1' }));
+  await h.advance(200);
+  h.emitNotification(notification({ id: 'notification-2', workerId: 'worker-2', runId: 'run-2', status: 'running' }));
+  await h.advance(300);
+
+  assert.equal(h.wakeCalls.length, 1, 'both events merge into the first 500ms window');
+  assert.deepEqual(h.claims, [['notification-1', 'notification-2']]);
+  const source = h.wakeCalls[0].workerSource as { results: Array<{ eventId: string }> };
+  assert.deepEqual(source.results.map((result) => result.eventId), ['notification-1', 'notification-2']);
+
+  await h.advance(5000);
+  assert.equal(h.wakeCalls.length, 1, 'the shared deadline is not re-armed by the later event');
+});
+
+test('a busy owner that becomes idle wakes exactly once at the earlier deadline', async () => {
+  const h = harness({ claim: claimAndRemove });
+  await h.prepare();
+  h.setActiveRun('session-1', true);
+  h.emitNotification(notification({ id: 'notification-1' }));
+  await h.advance(1000);
+  assert.equal(h.claims.length, 0, 'a busy parent is never claimed or interrupted');
+
+  h.setActiveRun('session-1', false);
+  h.emitNotification(notification({ id: 'notification-2', status: 'running', workerId: 'worker-2', runId: 'run-2' }));
+  await h.advance(500);
+  assert.equal(h.wakeCalls.length, 1);
+  assert.deepEqual(h.claims, [['notification-1', 'notification-2']]);
+
+  await h.advance(5000);
+  assert.equal(h.wakeCalls.length, 1, 'idle transition delivers exactly one merged wake');
+  assert.equal(h.claims.length, 1);
+});
+
+test('continuous changes from one owner never starve either owner in a two-owner outbox', async () => {
+  const h = harness({
+    sessions: { 'session-1': '/repo', 'session-2': '/other-repo' },
+    claim: claimAndRemove,
+  });
+  await h.prepare('session-1', 'instance-1');
+  await h.prepare('session-2', 'instance-2');
+  h.emitNotification(notification({ id: 'notification-a', ownerId: 'instance-1:session-1', workerId: 'worker-a' }));
+  h.emitNotification(notification({ id: 'notification-b', ownerId: 'instance-2:session-2', workerId: 'worker-b' }));
+
+  for (let elapsed = 100; elapsed <= 2000; elapsed += 100) {
+    h.ipc.emit({
+      channel: 'cloudcli-workers', kind: 'event', event: 'changed',
+      value: { ownerId: 'instance-2:session-2', workerIds: ['worker-b'] },
+    });
+    await h.advance(100);
+    if (elapsed === 500) {
+      assert.deepEqual(h.wakeCalls.map((call) => call.sessionId).sort(), ['session-1', 'session-2']);
+    }
+  }
+
+  assert.deepEqual(h.wakeCalls.map((call) => call.sessionId).sort(), ['session-1', 'session-2']);
+  assert.equal(h.claims.length, 2);
+});
+
+test('an explicit Stop during continuous events holds pending results without replay', async () => {
+  const h = harness({
+    sessions: { 'session-1': '/repo', 'session-2': '/other-repo' },
+    claim: claimAndRemove,
+  });
+  await h.prepare('session-1', 'instance-1');
+  await h.prepare('session-2', 'instance-2');
+  await h.stop('session-1');
+  h.emitNotification(notification({ id: 'notification-a', ownerId: 'instance-1:session-1', workerId: 'worker-a' }));
+
+  for (let elapsed = 100; elapsed <= 2000; elapsed += 100) {
+    h.ipc.emit({
+      channel: 'cloudcli-workers', kind: 'event', event: 'changed',
+      value: { ownerId: 'instance-2:session-2', workerIds: ['worker-b'] },
+    });
+    await h.advance(100);
+  }
+
+  assert.equal(h.wakeCalls.filter((call) => call.sessionId === 'session-1').length, 0);
+  assert.equal(h.settlements.filter((settle) => settle.delivery === 'held').length, 1);
+  assert.deepEqual(h.claims, [['notification-a']]);
+});
+
+test('a same-owner result arriving while a wake is in flight is delivered exactly once', async () => {
+  const h = harness({ claim: claimAndRemove });
+  await h.prepare();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let first = true;
+  h.setRunTurn(async (input) => {
+    h.wakeCalls.push(input);
+    if (first) { first = false; await gate; }
+    return { started: true, error: null };
+  });
+
+  h.emitNotification(notification({ id: 'notification-1' }));
+  await h.advance(500);
+  assert.equal(h.wakeCalls.length, 1);
+
+  h.emitNotification(notification({ id: 'notification-2', workerId: 'worker-2', runId: 'run-2' }));
+  await h.advance(100);
+  assert.equal(h.wakeCalls.length, 1, 'the in-flight turn is not duplicated');
+
+  release();
+  await h.advance(1000);
+  assert.equal(h.wakeCalls.length, 2);
+  assert.deepEqual(h.claims, [['notification-1'], ['notification-2']]);
+
+  await h.advance(5000);
+  assert.equal(h.wakeCalls.length, 2, 'the next batch is neither lost nor resent');
+  assert.equal(h.claims.length, 2);
+});
+
+test('a result emitted as a wake-up turn finishes is neither lost nor resent', async () => {
+  const h = harness({ claim: claimAndRemove });
+  await h.prepare();
+  let first = true;
+  h.setRunTurn(async (input) => {
+    h.wakeCalls.push(input);
+    if (first) {
+      first = false;
+      // Simulates a Worker yield ending and persisting its next notification while
+      // the parent turn that consumed the previous batch is still settling.
+      h.emitNotification(notification({ id: 'notification-2', workerId: 'worker-2', runId: 'run-2' }));
+    }
+    return { started: true, error: null };
+  });
+
+  h.emitNotification(notification({ id: 'notification-1' }));
+  await h.advance(500);
+  await h.advance(500);
+  assert.equal(h.wakeCalls.length, 2);
+  assert.deepEqual(h.claims, [['notification-1'], ['notification-2']]);
+
+  await h.advance(5000);
+  assert.equal(h.wakeCalls.length, 2);
+  assert.equal(h.claims.length, 2);
 });
 
 test('a session Stop during deferred owner registration preserves the local fence', async () => {

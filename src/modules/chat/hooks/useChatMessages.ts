@@ -47,8 +47,41 @@ type CachedMessageProjection = {
 // disappear automatically after their source records are no longer retained.
 const projectionCache = new WeakMap<NormalizedMessage, CachedMessageProjection>();
 
+const WORKER_TITLE = /^(?:Automatic Worker (?:progress reminder \/ )?execution result|Worker (?:progress \+ result|progress|result)) \(batch [\w-]+\)\.$/;
+const WORKER_GUARD = /^This is not user acceptance\. Review the result(?: with Codex)? before continuing\.$/;
+const WORKER_BODY = /^Worker: [^\n]+\nRun: [^\n]+\nStatus: (?:running|completed|failed|cancelled|interrupted|unknown)(?: \([^)\n]+\))?\n(?:[^\n]*\n)*?Summary: [\s\S]*$/;
+// A task status is only the `Status:` line that closes its own `Worker:`/`Run:` field group. Bare
+// `Status:` lines belong to the multi-line `Summary` text (e.g. a build log reporting
+// `Status: failed to compile`) and must not decide the notification badge.
+const WORKER_STATUS_GROUP = /^Worker: [^\n]+\nRun: [^\n]+\nStatus: (running|completed|failed|cancelled|interrupted|unknown)(?: \([^)\n]+\))?$/gm;
+
 /**
- * Parses background-agent notifications, including the Worker host's persisted
+ * Split a host wake-up into its type header and the first complete field group. Legacy envelopes
+ * may carry a guard line, an ack line, and paragraphs of old tutorials (or blank lines) before the
+ * results; only the field group is rendered, so the historical instructions do not leak as prose.
+ */
+function parseWorkerWake(content: string): { title: string; body: string } | null {
+  const lines = content.split('\n');
+  const title = (lines.shift() ?? '').trimEnd();
+  if (!WORKER_TITLE.test(title)) return null;
+
+  if (title.startsWith('Worker ')) {
+    while (lines[0] === '') lines.shift();
+    const body = lines.join('\n').trimEnd();
+    return WORKER_BODY.test(body) ? { title, body } : null;
+  }
+
+  const firstLine = lines.findIndex((line) => line.trim() !== '');
+  if (firstLine === -1 || !WORKER_GUARD.test(lines[firstLine].trim())) return null;
+  for (let index = firstLine + 1; index < lines.length; index++) {
+    if (!lines[index].startsWith('Worker: ')) continue;
+    const body = lines.slice(index).join('\n').trimEnd();
+    if (WORKER_BODY.test(body)) return { title, body };
+  }
+  return null;
+}
+
+/** Parses background-agent notifications, including the Worker host's persisted
  * wake-up format. Native providers record both kinds as user-role messages.
  *
  * The harness injects these as user-role messages when a background task stops.
@@ -60,15 +93,20 @@ const projectionCache = new WeakMap<NormalizedMessage, CachedMessageProjection>(
  */
 function parseTaskNotification(content: string): ParsedTaskNotification | null {
   // Match the host envelope and result fields, not an ordinary mention of Workers.
-  // This also covers existing history, whose native user role cannot be changed.
-  const worker = /^(Automatic Worker (?:progress reminder \/ )?execution result \(batch [\w-]+\)\.)\nThis is not user acceptance\. Review the result before continuing\.\n[\s\S]*?\n(Worker: [^\n]+\nRun: [^\n]+\nStatus: (?:running|completed|failed|cancelled|interrupted|unknown)\nSummary: [\s\S]*)$/.exec(content);
-  if (worker) {
-    const statuses = [...worker[2].matchAll(/^Status: (running|completed|failed|cancelled|interrupted|unknown)$/gm)];
+  // This also covers existing history, whose native user role cannot be changed. Older wakes kept
+  // their guard text, ack/tutorial prose, and blank lines between them, so those are skipped until a
+  // structurally valid Worker/Run/Status.../Summary field group starts. Ledger fields are optional
+  // so wake-ups persisted before they existed keep the same rendering.
+  const wake = parseWorkerWake(content);
+  if (wake) {
+    const statuses = [...wake.body.matchAll(WORKER_STATUS_GROUP)];
     return {
-      summary: worker[1],
+      summary: wake.title,
+      // A merged batch keeps any real unfinished result visible; only text quoted in a
+      // `Summary` is ignored, because it is not the status of a run in this batch.
       status: statuses.find((match) => match[1] !== 'completed')?.[1] ?? 'completed',
       // Runtime instructions stay in the model prompt; show the actual results.
-      result: worker[2],
+      result: wake.body,
     };
   }
 

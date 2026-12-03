@@ -358,8 +358,10 @@ test('worker entry, host IPC and MCP proxy deliver and hold real results for Cod
   const firstSource = firstWake.workerSource as { batchId: string; results: Array<Record<string, string>> };
   assert.match(String(firstWake.content), new RegExp(`Worker: ${started.worker.id}`));
   assert.match(String(firstWake.content), new RegExp(`Run: ${started.run.id}`));
-  assert.match(String(firstWake.content), /Status: completed/);
+  assert.match(String(firstWake.content), /Status: completed \(needs acceptance\)/);
+  assert.match(String(firstWake.content), new RegExp(`Event: ${firstNotification.id}`));
   assert.match(String(firstWake.content), new RegExp(`batch ${firstSource.batchId}`));
+  assert.doesNotMatch(String(firstWake.content), /worker_context|worker_logs|worker_cancel|worker_recover/);
 
   const acked = toolResult(await client.callTool({
     name: 'worker_ack',
@@ -378,9 +380,9 @@ test('worker entry, host IPC and MCP proxy deliver and hold real results for Cod
     arguments: { workerId: started.worker.id, prompt: 'Continue the targeted fixture check.', requestId: 'e2e-first-pi-reminder' },
   })) as { run: { id: string } };
   await waitFor(() => wakeCalls.length, (count) => count === 2, 8_000);
-  assert.match(String(wakeCalls[1]!.content), /progress reminder/);
+  assert.match(String(wakeCalls[1]!.content), /^Worker progress \(batch/);
   assert.match(String(wakeCalls[1]!.content), new RegExp(`Run: ${resumed.run.id}`));
-  assert.match(String(wakeCalls[1]!.content), /Status: running/);
+  assert.match(String(wakeCalls[1]!.content), /Status: running \(soft\)/);
   const active = toolResult(await client.callTool({ name: 'worker_list', arguments: {} })) as {
     workers: Array<{ id: string; latestRun: { status: string } }>;
   };

@@ -2772,12 +2772,28 @@ export type StageLogBridge = {
 // ---------------------------
 
 //----------------- WORKER HOST BRIDGE ------------
-/** One claimed Worker reminder or result merged into the parent wake-up turn; `running` denotes a soft-budget reminder. */
+/**
+ * One claimed Worker reminder or result merged into the parent wake-up turn; `running` denotes a
+ * soft-budget reminder. The optional fields mirror the plugin notification that produced the
+ * entry: they are present only when that notification recorded them and are absent for legacy
+ * events, so consumers must not invent fallbacks for them. `eventId` is the outbox id accepted by
+ * `worker_ack`; acknowledging it confirms receipt only, never acceptance.
+ */
 export type WorkerWakeResult = {
   workerId: string;
   runId: string;
   status: string;
   summary: string;
+  /** Plugin outbox event id for a batch ack; absent on sources built before event ids were exposed. */
+  eventId?: string;
+  /** Ledger task this event reports on; absent when the notification predates the task ledger. */
+  taskId?: string;
+  /** Ledger task revision that produced the result; absent for legacy events. */
+  version?: number;
+  /** Short cause-oriented change note supplied by the ledger; absent for legacy events. */
+  reason?: string;
+  /** Short verification evidence lines; absent for legacy events and never a full log excerpt. */
+  evidence?: string[];
 };
 
 /**
