@@ -6,6 +6,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import type {
+  WorkerTaskAttempt,
+  WorkerTaskDetail,
+  WorkerTaskGraphItem,
+  WorkerTaskSummary,
+} from "../shared/contracts.js";
 
 // jsdom ships no types in this repository; createRequire keeps this import type-free.
 const require = createRequire(import.meta.url);
@@ -133,6 +139,29 @@ function installDom() {
     globals[name] = (dom.window as unknown as Record<string, unknown>)[name];
   // jsdom provides no ResizeObserver; the fake lets a test flush the plugin's layout hook.
   globals.ResizeObserver = FakeResizeObserver;
+  // The task pages place their restored scroll on the next animation frame. jsdom has no
+  // requestAnimationFrame unless it is created with pretendToBeVisual, so give it the browser
+  // timing the production code relies on instead of changing that code for the test.
+  if (typeof globals.requestAnimationFrame !== "function") {
+    globals.requestAnimationFrame = (callback: (time: number) => void) => {
+      const handle = setTimeout(() => callback(Date.now()), 0);
+      return handle as unknown as number;
+    };
+    globals.cancelAnimationFrame = (handle: number) =>
+      clearTimeout(handle as unknown as ReturnType<typeof setTimeout>);
+  }
+  // jsdom implements scrollTop but not Element.scrollTo; the list/detail pages use scrollTo.
+  const elementPrototype = dom.window.HTMLElement.prototype as unknown as {
+    scrollTo?: (options?: ScrollToOptions) => void;
+    scrollTop: number;
+    scrollLeft: number;
+  };
+  if (typeof elementPrototype.scrollTo !== "function") {
+    elementPrototype.scrollTo = function (options?: ScrollToOptions) {
+      if (options && typeof options.top === "number") this.scrollTop = options.top;
+      if (options && typeof options.left === "number") this.scrollLeft = options.left;
+    };
+  }
   globals.IS_REACT_ACT_ENVIRONMENT = true;
   return dom;
 }
@@ -357,6 +386,8 @@ type Mode = {
   state?: (path: string) => Promise<unknown> | unknown;
   /** `GET /history`; the default is an empty final page. */
   history?: (kind: string, path: string) => Promise<unknown> | unknown;
+  tasks?: (path: string) => Promise<unknown> | unknown;
+  task?: (taskId: string, path: string) => Promise<unknown> | unknown;
   /** `POST /notifications/retry`; the default queues nothing. */
   retry?: (body: unknown) => Promise<unknown> | unknown;
   detail?: (workerId: string) => unknown;
@@ -500,6 +531,15 @@ async function mountPlugin(mode: Mode = {}): Promise<Mounted> {
         if (mode.history) return mode.history(kind, pathAndQuery);
         return { items: [], nextCursor: null };
       }
+      if (pathAndQuery.startsWith("/tasks?")) {
+        if (mode.tasks) return mode.tasks(pathAndQuery);
+        throw new Error("RPC error 404");
+      }
+      const taskMatch = /^\/tasks\/([^/?]+)\?/.exec(pathAndQuery);
+      if (taskMatch) {
+        if (mode.task) return mode.task(decodeURIComponent(taskMatch[1]!), pathAndQuery);
+        throw new Error("RPC error 404");
+      }
       const workerMatch = /^\/workers\/([^/?]+)$/.exec(pathAndQuery);
       if (workerMatch) {
         if (mode.detail) return mode.detail(workerMatch[1]!);
@@ -617,6 +657,1235 @@ function callsTo(mounted: Mounted, path: string) {
 function stateCalls(mounted: Mounted) {
   return mounted.calls.filter((call) => call.path.startsWith("/state"));
 }
+
+function ledgerTask(overrides: Partial<WorkerTaskSummary> = {}): WorkerTaskSummary {
+  return {
+    planId: "plan-1", taskId: "T1", taskName: "任务甲", version: 2,
+    status: "accepted", dependsOn: [], workerId: "worker-1", runId: "run-new",
+    reason: null, projectId: "project-a", parentSessionId: "session-1",
+    ...overrides,
+  };
+}
+
+function graphTask(overrides: Partial<WorkerTaskGraphItem> = {}): WorkerTaskGraphItem {
+  return {
+    ...ledgerTask(),
+    engine: "codex",
+    runStatus: null,
+    startedAt: null,
+    finishedAt: null,
+    ...overrides,
+  };
+}
+
+function ledgerAttempt(overrides: Partial<WorkerTaskAttempt> = {}): WorkerTaskAttempt {
+  return {
+    taskId: "T1", version: 2, runId: null, workerId: null, status: "pending",
+    kind: "run", dependsOn: [], inputVersion: null, verificationKey: null,
+    conclusion: null, verification: null, evidence: [], artifacts: [], reason: null,
+    createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function ledgerDetail(task: WorkerTaskSummary, overrides: Partial<WorkerTaskDetail> = {}): WorkerTaskDetail {
+  return {
+    task: {
+      ...task, prompt: "原始任务要求", acceptance: "测试通过",
+      workspace: { mode: "existing", cwd: "/tmp/project-a" }, writePaths: ["src/"],
+      taskRole: null, configId: "codex-default", verificationKey: null,
+      conclusion: null, verification: null, evidence: [], inputVersion: null,
+      reusedFromTaskId: null, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    },
+    plan: null, summary: task, attempts: [], upstream: [], downstream: [], report: "任务摘要",
+    ...overrides,
+  };
+}
+
+test("task ledger: retained attempt text and notes expand without requesting expired logs", async () => {
+  const task = ledgerTask({ taskName: "长期任务", version: 3, status: "ready", workerId: null, runId: null });
+  const oldText = "旧运行完整原文\n<未解析内容> & 保留标点";
+  const oldNotes = "旧运行备注\n需保留第二行";
+  const detail = ledgerDetail(task, { attempts: [
+    ledgerAttempt({ version: 1, workerId: "old-worker", runId: "expired-run", status: "succeeded", parsed: false, finalText: oldText, notes: oldNotes }),
+    ledgerAttempt({ version: 2, workerId: "new-worker", runId: "new-run", status: "succeeded", parsed: true, finalText: "新运行原文", notes: "新运行备注" }),
+    ledgerAttempt({ version: 3, finalText: null, notes: null }),
+  ] });
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [] }),
+    tasks: () => ({ items: [task], nextCursor: null }),
+    task: () => detail,
+    detail: () => { throw new Error("该运行记录已经过期"); },
+    logs: () => { throw new Error("该日志已经过期"); },
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "查看任务 长期任务 session-1")), "任务摘要");
+    assert.equal(mounted.calls.some((call) => /^\/tasks\//.test(call.path)), false);
+    (byLabel(mounted.container, "查看任务 长期任务 session-1") as HTMLButtonElement).click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "运行原文 expired-run")), "旧运行原文入口");
+    const old = byLabel(mounted.container, "运行原文 expired-run") as HTMLDetailsElement;
+    const latest = byLabel(mounted.container, "运行原文 new-run") as HTMLDetailsElement;
+    const oldAttempt = old.closest("li")!;
+    const newAttempt = latest.closest("li")!;
+    assert.equal(old.open, false);
+    assert.equal(old.querySelector("summary")!.textContent, "未解析，可查看原文");
+    assert.equal(latest.querySelector("summary")!.textContent, "查看原文");
+    assert.ok(oldAttempt.textContent!.includes(oldNotes));
+    assert.equal(oldAttempt.textContent!.includes("新运行备注"), false);
+    assert.ok(newAttempt.textContent!.includes("新运行备注"));
+    assert.equal(byLabel(mounted.container, "运行原文 版本 3"), null);
+
+    (old.querySelector("summary") as HTMLElement).click();
+    await waitFor(() => old.open, "展开旧运行原文");
+    assert.equal(old.querySelector("pre")!.textContent, oldText);
+    assert.equal(old.querySelector("pre")!.querySelector("*"), null);
+    assert.equal(latest.querySelector("pre")!.textContent, "新运行原文");
+    assert.equal(mounted.calls.some((call) => call.path.startsWith("/workers/")), false);
+    assert.equal(mounted.calls.filter((call) => /^\/tasks\//.test(call.path)).length, 1);
+  } finally { mounted.unmount(); }
+});
+
+test("task ledger: invalidated review and waiting use the effective summary reason", async () => {
+  const parent = ledgerTask();
+  const review = ledgerTask({ taskId: "T2", taskName: "已验收下游", status: "review", reason: "DEPENDENCY_REWORKED", workerId: null, runId: null });
+  const waiting = ledgerTask({ taskId: "T3", taskName: "未开始下游", status: "waiting", reason: "DEPENDENCY_REWORKED", workerId: null, runId: null });
+  const runtime = ledgerTask({ taskId: "T4", taskName: "运行原因优先", status: "review", reason: "OWNER_PENDING", runtimeReason: "OWNER_PENDING", workerId: null, runId: null });
+  const abandoned = ledgerTask({ taskId: "T5", taskName: "上游放弃", status: "review", reason: "DEPENDENCY_ABANDONED", workerId: null, runId: null });
+  const runtimeDetail = ledgerDetail(runtime);
+  runtimeDetail.task.reason = "DEPENDENCY_REWORKED";
+  runtimeDetail.task.runtimeReason = "OWNER_PENDING";
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [] }),
+    tasks: () => ({ items: [parent, review, waiting, runtime, abandoned], nextCursor: null }),
+    task: (id) => id === "T4" ? runtimeDetail : ledgerDetail(parent, { downstream: [review, waiting, runtime, abandoned] }),
+  });
+  try {
+    await waitFor(() => textOf(mounted.container.querySelector(".worker-tasks")).includes("已验收下游"), "任务摘要");
+    const row = (name: string) => [...mounted.container.querySelectorAll(".worker-task-table tbody tr")].find((item) => textOf(item).includes(name))!;
+    assert.equal(textOf(row("已验收下游").querySelector(".worker-status")), "上游已变更，待复核");
+    assert.equal(textOf(row("已验收下游")).includes("等待依赖重新验收"), false);
+    assert.equal(textOf(row("未开始下游").querySelector(".worker-status")), "等待中");
+    assert.ok(textOf(row("未开始下游")).includes("等待依赖重新验收"));
+    assert.equal(textOf(row("运行原因优先").querySelector(".worker-status")), "待验收");
+    assert.ok(textOf(row("运行原因优先")).includes("OWNER_PENDING"));
+    assert.equal(textOf(row("上游放弃").querySelector(".worker-status")), "上游已变更，待复核");
+    assert.ok(textOf(row("上游放弃")).includes("上游任务已放弃"));
+
+    (byLabel(mounted.container, "查看任务 任务甲 session-1") as HTMLButtonElement).click();
+    await waitFor(() => textOf(mounted.container).includes("下游任务"), "关联任务详情");
+    const details = mounted.container.querySelector(".worker-task-detail")!;
+    const related = (name: string) => [...details.querySelectorAll("small")].find((item) => textOf(item).includes(name))!;
+    assert.ok(textOf(related("已验收下游")).includes("上游已变更，待复核"));
+    assert.ok(textOf(related("未开始下游")).includes("等待依赖重新验收"));
+    assert.ok(textOf(related("运行原因优先")).includes("待验收"));
+    assert.ok(textOf(related("运行原因优先")).includes("OWNER_PENDING"));
+
+    (byLabel(mounted.container, "查看任务 运行原因优先 session-1") as HTMLButtonElement).click();
+    await waitFor(() => mounted.calls.some((call) => call.path.startsWith("/tasks/T4?")), "覆盖原因的任务详情");
+    assert.equal(textOf(row("运行原因优先").querySelector(".worker-status")), "待验收");
+    assert.ok(textOf(row("运行原因优先")).includes("OWNER_PENDING"));
+    assert.equal(mounted.calls.some((call) => call.path.startsWith("/workers/")), false);
+  } finally { mounted.unmount(); }
+});
+
+test("task ledger: actual task and run states, downstream review and lazy details", async () => {
+  const accepted = ledgerTask();
+  const waiting = ledgerTask({ taskId: "T2", taskName: "任务乙", status: "waiting", workerId: null, runId: null, dependsOn: ["T1"], reason: "等待 T1 验收" });
+  const queued = ledgerTask({ taskId: "T4", taskName: "排队任务", status: "running", workerId: "worker-queue", runId: "run-queue" });
+  const otherRun = ledgerTask({ taskId: "T5", taskName: "不同运行", status: "running", workerId: "worker-queue", runId: "run-other" });
+  const downstream = ledgerTask({ taskId: "T3", taskName: "下游复核", status: "waiting", workerId: null, runId: null, dependsOn: ["T1"], reason: "DEPENDENCY_REWORKED" });
+  const queueRun = run({ id: "run-queue", workerId: "worker-queue", status: "queued" });
+  const oldRun = run({ id: "run-old", taskName: "历史尝试", status: "completed" });
+  const latestRun = run({ id: "run-new", taskName: "最新尝试", status: "completed" });
+  const downstreamDetail = ledgerDetail(downstream, {
+    upstream: [accepted],
+    attempts: [
+      ledgerAttempt({ taskId: "T3", workerId: "worker-1", runId: "run-old", version: 1, status: "succeeded", conclusion: "旧结论", verification: "旧验证", evidence: ["测试记录"], artifacts: [{ path: "src/old.ts", commit: "abc" }] }),
+      ledgerAttempt({ taskId: "T3", dependsOn: ["T1"] }),
+    ],
+  });
+  const acceptedDetail = ledgerDetail(accepted, { downstream: [downstream] });
+  acceptedDetail.task = {
+    ...acceptedDetail.task, conclusion: "最终结论", verification: "本轮验证", evidence: ["最终证据"],
+    reusedFromTaskId: "T0", inputVersion: "base-123", verificationKey: "check-1",
+  };
+  acceptedDetail.plan = {
+    projectId: "project-a", parentSessionId: "session-1", planId: "plan-1",
+    baseline: "共享基线", constraints: "共享约束", checks: "共享检查",
+    createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+  };
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [worker({ id: "worker-queue", type: "codex", latestRun: queueRun })] }),
+    tasks: (path) => new URLSearchParams(path.split("?")[1]).has("cursor")
+      ? { items: [downstream], nextCursor: null }
+      : { items: [accepted, waiting, queued, otherRun], nextCursor: "page-2" },
+    task: (id) => id === "T3" ? downstreamDetail : id === "T4"
+      ? ledgerDetail(queued, { attempts: [ledgerAttempt({ taskId: "T4", workerId: "worker-queue", runId: "run-queue", status: "running" })] })
+      : acceptedDetail,
+    detail: () => ({ worker: worker({ type: "codex", latestRun }), runs: [oldRun, latestRun] }),
+  });
+  try {
+    await waitFor(() => textOf(mounted.container).includes("等待 T1 验收"), "账本摘要");
+    const content = textOf(mounted.container.querySelector(".worker-tasks"));
+    for (const text of ["任务甲", "已验收", "worker-1", "任务乙", "等待中", "T1", "排队任务", "已派发", "排队中"])
+      assert.ok(content.includes(text), text);
+    const otherRow = [...mounted.container.querySelectorAll(".worker-task-table tbody tr")].find((row) => textOf(row).includes("不同运行"))!;
+    assert.ok(textOf(otherRow).includes("状态未提供"));
+    assert.equal(textOf(otherRow).includes("排队中"), false);
+    assert.equal(mounted.calls.filter((call) => /^\/tasks\//.test(call.path)).length, 0);
+    assert.equal(mounted.calls.filter((call) => /\/workers\//.test(call.path)).length, 0);
+    assert.ok(mounted.calls.some((call) => call.path === "/tasks?projectId=project-a&parentSessionId=session-1&limit=25"));
+
+    (byLabel(mounted.container, "查看任务 排队任务 session-1") as HTMLButtonElement).click();
+    await waitFor(() => textOf(mounted.container).includes("运行状态：排队中"), "排队尝试详情");
+    assert.equal(mounted.calls.filter((call) => /\/workers\//.test(call.path)).length, 0);
+    (byLabel(mounted.container, "查看任务 任务甲 session-1") as HTMLButtonElement).click();
+    await waitFor(() => textOf(mounted.container).includes("上游任务返工，等待依赖重新验收"), "真实下游状态");
+    for (const value of ["下游任务", "最终结论", "本轮验证", "最终证据", "复用任务：T0", "base-123", "check-1", "共享基线", "共享约束", "共享检查"])
+      assert.ok(textOf(mounted.container).includes(value), value);
+    assert.equal(mounted.calls.filter((call) => /\/workers\//.test(call.path)).length, 0);
+
+    button(mounted.container, "下一页").click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "查看任务 下游复核 session-1")), "下游任务下一页");
+    assert.equal(byLabel(mounted.container, "查看任务 任务甲 session-1"), null);
+    (byLabel(mounted.container, "查看任务 下游复核 session-1") as HTMLButtonElement).click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "查看运行 run-old")), "历史尝试");
+    assert.ok(mounted.calls.some((call) => call.path === "/tasks/T3?projectId=project-a&parentSessionId=session-1"));
+    for (const text of ["验收要求：测试通过", "历史结果，当前版本需重新复核", "验证：旧验证", "证据：测试记录", "src/old.ts @ abc", "原始任务要求", "依赖任务"])
+      assert.ok(textOf(mounted.container).includes(text), text);
+    assert.equal(mounted.calls.filter((call) => /\/workers\//.test(call.path)).length, 0);
+
+    (byLabel(mounted.container, "查看运行 run-old") as HTMLButtonElement).click();
+    await waitFor(() => textOf(mounted.container).includes("历史尝试"), "指定历史运行");
+    await waitFor(() => mounted.calls.some((call) => call.path.includes("/logs?") && call.path.includes("runId=run-old")), "按需读取该次日志");
+    assert.ok(mounted.calls.some((call) => call.path === "/workers/worker-1/input?runId=run-old"));
+    assert.equal(mounted.calls.some((call) => call.path.includes("/logs?") && call.path.includes("runId=run-new")), false);
+  } finally { mounted.unmount(); }
+});
+
+test("task ledger: only the visible page refreshes and previous pages remain navigable", async () => {
+  let accepted = false;
+  const first = ledgerTask();
+  const second = ledgerTask({ taskId: "T2", taskName: "需检查", status: "review" });
+  const third = ledgerTask({ taskId: "T3", taskName: "末页检查", status: "review" });
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [] }),
+    tasks: (path) => {
+      const cursor = new URLSearchParams(path.split("?")[1]).get("cursor");
+      if (cursor === "page-3") return { items: [{ ...third, status: accepted ? "accepted" : "review" }], nextCursor: null };
+      if (cursor === "page-2") return { items: [second], nextCursor: "page-3" };
+      return { items: [first], nextCursor: "page-2" };
+    },
+  });
+  try {
+    await waitFor(() => Boolean(findButton(mounted.container, "下一页") && !findButton(mounted.container, "下一页")!.disabled), "下一页");
+    button(mounted.container, "下一页").click();
+    await waitFor(() => textOf(mounted.container).includes("需检查"), "第二页");
+    button(mounted.container, "下一页").click();
+    await waitFor(() => textOf(mounted.container).includes("末页检查"), "第三页");
+    assert.ok(textOf(mounted.container.querySelector(".worker-tasks")).includes("待验收"));
+    const callsBeforeRefresh = mounted.calls.length;
+    accepted = true;
+    await waitFor(() => textOf(mounted.container.querySelector(".worker-tasks")).includes("已验收"), "当前页刷新验收状态");
+    const refreshed = mounted.calls.slice(callsBeforeRefresh).filter((call) => call.path.startsWith("/tasks?"));
+    assert.equal(refreshed.length, 1);
+    assert.ok(refreshed[0]!.path.includes("cursor=page-3"));
+    button(mounted.container, "上一页").click();
+    await waitFor(() => textOf(mounted.container).includes("需检查"), "返回第二页");
+    button(mounted.container, "上一页").click();
+    await waitFor(() => textOf(mounted.container.querySelector(".worker-tasks")).includes("任务甲"), "返回第一页");
+  } finally { mounted.unmount(); }
+});
+
+test("task ledger: session, project and all scopes each keep pagination", async () => {
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [] }),
+    tasks: (path) => {
+      const params = new URLSearchParams(path.split("?")[1]);
+      const suffix = params.get("parentSessionId") ? "会话" : params.get("projectId") ? "项目" : "全部";
+      return params.has("cursor")
+        ? { items: [ledgerTask({ taskName: suffix + "第二页" })], nextCursor: null }
+        : { items: [ledgerTask({ taskName: suffix + "第一页" })], nextCursor: "next" };
+    },
+  });
+  try {
+    for (const [scope, label] of [["", "会话"], ["当前项目", "项目"], ["全部", "全部"]]) {
+      if (scope) (byLabel(mounted.container, "范围：" + scope) as HTMLButtonElement).click();
+      await waitFor(() => textOf(mounted.container.querySelector(".worker-tasks")).includes(label + "第一页"), label + "第一页");
+      assert.ok(textOf(mounted.container.querySelector(".worker-tasks")).includes("第 1 页"));
+      button(mounted.container, "下一页").click();
+      await waitFor(() => textOf(mounted.container.querySelector(".worker-tasks")).includes(label + "第二页"), label + "第二页");
+      assert.ok(textOf(mounted.container.querySelector(".worker-tasks")).includes("第 2 页"));
+      const path = mounted.calls.filter((call) => call.path.startsWith("/tasks?")).at(-1)!.path;
+      const params = new URLSearchParams(path.split("?")[1]);
+      assert.equal(params.get("cursor"), "next");
+      assert.equal(params.get("projectId"), label === "全部" ? null : "project-a");
+      assert.equal(params.get("parentSessionId"), label === "会话" ? "session-1" : null);
+    }
+  } finally { mounted.unmount(); }
+});
+
+test("task ledger: changing a task version hides the old attempt before the new detail arrives", async () => {
+  let version = 1;
+  let resolveNew: ((value: unknown) => void) | undefined;
+  const current = () => ledgerTask({ version });
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [] }),
+    tasks: () => ({ items: [current()], nextCursor: null }),
+    task: () => version === 1
+      ? ledgerDetail(current(), { attempts: [ledgerAttempt({ workerId: "worker-1", runId: "old-run", version: 1, status: "stale" })] })
+      : new Promise((resolve) => { resolveNew = resolve; }),
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "查看任务 任务甲 session-1")), "初始任务");
+    (byLabel(mounted.container, "查看任务 任务甲 session-1") as HTMLButtonElement).click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "查看运行 old-run")), "旧尝试");
+    version = 2;
+    await waitFor(() => Boolean(resolveNew), "新版本详情在途");
+    assert.equal(byLabel(mounted.container, "查看运行 old-run"), null);
+    resolveNew!(ledgerDetail(current(), { attempts: [ledgerAttempt({ workerId: "worker-1", runId: "new-run", version: 2, status: "succeeded" })] }));
+    await waitFor(() => Boolean(byLabel(mounted.container, "查看运行 new-run")), "新版本尝试");
+  } finally { mounted.unmount(); }
+});
+
+test("task ledger: identical IDs use each row scope and late details cannot cross sessions", async () => {
+  const a = ledgerTask();
+  const b = ledgerTask({ projectId: "project-b", parentSessionId: "session-2", taskName: "任务乙" });
+  let resolveA: ((value: unknown) => void) | undefined;
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [] }),
+    tasks: (path) => {
+      const params = new URLSearchParams(path.split("?")[1]);
+      return { items: params.get("projectId") === "project-b" ? [b] : params.has("projectId") ? [a] : [a, b], nextCursor: null };
+    },
+    task: (_id, path) => path.includes("projectId=project-a")
+      ? new Promise((resolve) => { resolveA = resolve; })
+      : ledgerDetail(b, { attempts: [ledgerAttempt({ workerId: "worker-b", runId: "run-b", status: "running" })] }),
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "范围：全部")), "范围按钮");
+    (byLabel(mounted.container, "范围：当前项目") as HTMLButtonElement).click();
+    await waitFor(() => mounted.calls.some((call) => call.path === "/tasks?projectId=project-a&limit=25"), "项目范围任务请求");
+    (byLabel(mounted.container, "范围：全部") as HTMLButtonElement).click();
+    await waitFor(() => mounted.calls.some((call) => call.path === "/tasks?limit=25"), "全部范围任务请求");
+    const labelA = "查看任务 任务甲 session-1 · 项目 project-a · 会话 session-1";
+    const labelB = "查看任务 任务乙 session-2 · 项目 project-b · 会话 session-2";
+    await waitFor(() => Boolean(byLabel(mounted.container, labelA)) && Boolean(byLabel(mounted.container, labelB)), "多个父会话");
+    (byLabel(mounted.container, labelA) as HTMLButtonElement).click();
+    await waitFor(() => Boolean(resolveA), "旧详情在途");
+    (byLabel(mounted.container, labelB) as HTMLButtonElement).click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "查看运行 run-b")), "新会话详情");
+    assert.ok(mounted.calls.some((call) => call.path === "/tasks/T1?projectId=project-b&parentSessionId=session-2"));
+    resolveA!(ledgerDetail(a, { attempts: [ledgerAttempt({ workerId: "worker-a", runId: "run-a", status: "failed" })] }));
+    await delay(40);
+    assert.equal(byLabel(mounted.container, "查看运行 run-a"), null);
+    assert.ok(byLabel(mounted.container, "查看运行 run-b"));
+
+    mounted.emit({ theme: "light", project: { name: "project-b", path: "/tmp/project-b" }, session: { id: "session-2", title: "新会话" } });
+    await waitFor(() => !byLabel(mounted.container, "查看运行 run-b"), "切换上下文清除详情");
+  } finally { mounted.unmount(); }
+});
+
+test("task ledger: same-named rows in different scopes read their scope on click and keyboard entries", async () => {
+  const a = ledgerTask({ taskId: "T1", taskName: "同名任务", projectId: "project-a", parentSessionId: "session-1" });
+  const b = ledgerTask({ taskId: "T1", taskName: "同名任务", projectId: "project-b", parentSessionId: "session-2" });
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [], liveTasks: [] }),
+    tasks: (path) => {
+      const params = new URLSearchParams(path.split("?")[1]);
+      return { items: params.get("projectId") ? [a] : [a, b], nextCursor: null };
+    },
+    task: (_id, path) => path.includes("project-b")
+      ? ledgerDetail(b, { attempts: [] })
+      : ledgerDetail(a, { attempts: [] }),
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "范围：全部")), "范围按钮");
+    (byLabel(mounted.container, "范围：全部") as HTMLButtonElement).click();
+    const labelA = "打开任务 同名任务 · 项目 project-a · 会话 session-1";
+    const labelB = "打开任务 同名任务 · 项目 project-b · 会话 session-2";
+    await waitFor(() => Boolean(byLabel(mounted.container, labelA)) && Boolean(byLabel(mounted.container, labelB)), "多范围入口");
+
+    const rowA = byLabel(mounted.container, labelA)!;
+    assert.ok(rowA.getAttribute("aria-description")!.includes("任务编号 T1"));
+    rowA.focus();
+    assert.equal(mounted.container.ownerDocument.activeElement, rowA, "任务行可聚焦");
+    rowA.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务详情 T1")), "键盘打开第一范围");
+    assert.ok(callsTo(mounted, "/tasks/T1?projectId=project-a&parentSessionId=session-1").length === 1, "键盘入口带第一范围");
+    button(mounted.container, "返回列表").click();
+    await waitFor(() => !byLabel(mounted.container, "任务详情 T1"), "返回列表");
+
+    const rowB = byLabel(mounted.container, labelB)!;
+    const openB = [...rowB.querySelectorAll("button")].find(
+      (item) => item.getAttribute("aria-label") === labelB,
+    )!;
+    openB.click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务详情 T1")), "点击打开第二范围");
+    assert.ok(callsTo(mounted, "/tasks/T1?projectId=project-b&parentSessionId=session-2").length === 1, "点击入口带第二范围");
+  } finally { mounted.unmount(); }
+});
+
+test("task ledger: a detail returned for another scope is not rendered", async () => {
+  const a = ledgerTask();
+  const other = ledgerTask({ projectId: "project-b", parentSessionId: "session-2" });
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [] }),
+    tasks: () => ({ items: [a], nextCursor: null }),
+    task: () => ledgerDetail(other, { attempts: [ledgerAttempt({ workerId: "other", runId: "other-run", status: "succeeded" })] }),
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "查看任务 任务甲 session-1")), "任务列表");
+    (byLabel(mounted.container, "查看任务 任务甲 session-1") as HTMLButtonElement).click();
+    await waitFor(() => textOf(mounted.container).includes("返回的任务不属于此项目或会话"), "拒绝其他范围详情");
+    assert.equal(byLabel(mounted.container, "查看运行 other-run"), null);
+  } finally { mounted.unmount(); }
+});
+
+test("task ledger: notification metadata uses the shared reason wording and keeps its scope", async () => {
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [], notifications: { items: [
+      {
+        ...notification(0), taskId: "T1", version: 2, reason: "DEPENDENCY_REWORKED",
+        evidence: ["测试记录"], projectId: "project-a", parentSessionId: "session-1",
+      },
+      {
+        ...notification(1), taskId: "T1", version: 3, reason: "DEPENDENCY_REWORKED",
+        projectId: "project-b", parentSessionId: "session-2",
+      },
+    ], nextCursor: null } }),
+    tasks: () => ({ items: [], nextCursor: null }),
+  });
+  try {
+    await waitFor(() => textOf(mounted.container).includes("证据：测试记录"), "通知证据");
+    const [first] = [...mounted.container.querySelectorAll(".worker-notification")];
+    const text = textOf(first);
+    for (const value of ["任务 T1", "版本 2", "上游任务返工", "项目 project-a", "父会话 session-1", "测试记录"])
+      assert.ok(text.includes(value), value);
+    assert.equal(text.includes("DEPENDENCY_REWORKED"), false, "通知使用已有原因文案");
+    assert.ok(byLabel(mounted.container, "查看 已结束 0 · 项目 project-a · 父会话 session-1"), "通知入口带范围");
+    assert.ok(byLabel(mounted.container, "查看 已结束 1 · 项目 project-b · 父会话 session-2"), "同号任务按范围区分");
+    assert.equal(mounted.calls.some((call) => /^\/tasks\//.test(call.path)), false);
+  } finally { mounted.unmount(); }
+});
+
+test("task ledger: a legacy notification without a task id shows its known scope in a multi-scope view", async () => {
+  const owner = worker({
+    id: "finished-0", projectId: "project-a", parentSessionId: "session-1",
+  });
+  const mounted = await mountPlugin({
+    context: { theme: "light", project: null, session: null },
+    state: () => snapshot({
+      workers: [owner],
+      notifications: { items: [{
+        ...notification(0), reason: "RUN_FAILED",
+      }], nextCursor: null },
+    }),
+    tasks: () => ({ items: [], nextCursor: null }),
+  });
+  try {
+    await waitFor(() => textOf(mounted.container).includes("原因：执行失败"), "旧通知原因");
+    const row = mounted.container.querySelector(".worker-notification")!;
+    const text = textOf(row);
+    assert.ok(text.includes("项目 project-a"), "可见项目");
+    assert.ok(text.includes("父会话 session-1"), "可见父会话");
+    assert.equal(text.includes("任务 undefined"), false);
+    assert.ok(byLabel(mounted.container, "查看 已结束 0 · 项目 project-a · 父会话 session-1"), "入口仍带范围");
+  } finally { mounted.unmount(); }
+});
+
+test("task ledger: an outdated response and a late page never replace the current scope", async () => {
+  const a = ledgerTask();
+  const b = ledgerTask({ projectId: "project-b", parentSessionId: "session-2", taskName: "新范围" });
+  let resolvePage: ((value: unknown) => void) | undefined;
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [] }),
+    tasks: (path) => {
+      const params = new URLSearchParams(path.split("?")[1]);
+      if (params.has("cursor")) return new Promise((resolve) => { resolvePage = resolve; });
+      return params.get("projectId") === "project-b" ? { items: [b], nextCursor: null } : { items: [a], nextCursor: "old-page" };
+    },
+    task: () => ledgerDetail({ ...a, version: 1 }, { attempts: [ledgerAttempt({ workerId: "old", runId: "old", version: 1, status: "succeeded" })] }),
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "查看任务 任务甲 session-1")), "初始账本");
+    (byLabel(mounted.container, "查看任务 任务甲 session-1") as HTMLButtonElement).click();
+    await waitFor(() => textOf(mounted.container).includes("任务详情版本已变更"), "过期详情被拒绝");
+    assert.equal(byLabel(mounted.container, "查看运行 old"), null);
+    button(mounted.container, "下一页").click();
+    await waitFor(() => Boolean(resolvePage), "旧分页在途");
+    mounted.emit({ theme: "light", project: { name: "project-b", path: "/tmp/project-b" }, session: { id: "session-2", title: "新会话" } });
+    await waitFor(() => textOf(mounted.container).includes("新范围"), "新范围账本");
+    resolvePage!({ items: [ledgerTask({ taskName: "旧分页" })], nextCursor: null });
+    await delay(40);
+    assert.equal(textOf(mounted.container).includes("旧分页"), false);
+    assert.equal(textOf(mounted.container).includes("任务详情版本已变更"), false);
+  } finally { mounted.unmount(); }
+});
+
+function liveGraph(root: ParentNode): HTMLElement {
+  const section = byLabel(root, "运行中的任务");
+  assert.ok(section, "找不到运行中的任务区域");
+  return section!;
+}
+
+function liveList(root: ParentNode): HTMLElement {
+  const section = byLabel(root, "任务列表");
+  assert.ok(section, "找不到任务列表区域");
+  return section!;
+}
+
+function graphNode(root: ParentNode, name: string): HTMLButtonElement {
+  const buttons = [...liveGraph(root).querySelectorAll("button")];
+  const node = buttons.find(
+    (item) => (item.getAttribute("aria-label") ?? "").startsWith("查看任务 " + name),
+  );
+  assert.ok(node, "找不到图节点：" + name + "；现有：" +
+    buttons.map((item) => item.getAttribute("aria-label")).join(" | "));
+  return node!;
+}
+
+function listRow(root: ParentNode, name: string): HTMLTableRowElement {
+  const row = [...liveList(root).querySelectorAll<HTMLTableRowElement>("tbody tr")].find(
+    (item) => textOf(item).includes(name),
+  );
+  assert.ok(row, "找不到任务行：" + name);
+  return row!;
+}
+
+function graphCard(root: ParentNode, id: string): HTMLButtonElement {
+  const card = [...liveGraph(root).querySelectorAll<HTMLButtonElement>("button")].find(
+    (item) => (item.getAttribute("aria-description") ?? "").startsWith("任务编号 " + id + " "),
+  );
+  assert.ok(card, "找不到任务卡片：" + id);
+  return card!;
+}
+
+function graphRow(root: ParentNode, id: string): HTMLTableRowElement {
+  const row = [...liveList(root).querySelectorAll<HTMLTableRowElement>("tbody tr")].find(
+    (item) => item.querySelector(".worker-task-graph-id")?.getAttribute("title") === id,
+  );
+  assert.ok(row, "找不到任务行：" + id);
+  return row!;
+}
+
+function setGraphWidth(root: ParentNode, width: number): void {
+  const container = liveGraph(root)
+    .querySelector(".worker-task-graph-canvas")!
+    .parentElement as HTMLElement;
+  Object.defineProperty(container, "clientWidth", {
+    configurable: true,
+    get: () => width,
+  });
+  FakeResizeObserver.flush();
+}
+
+function taskDetail(root: ParentNode): HTMLElement | null {
+  return root.querySelector<HTMLElement>('[aria-label^="任务详情 "]');
+}
+
+function taskTitle(detail: HTMLElement): string {
+  return textOf(detail.querySelector("h2"));
+}
+
+test("worker task graph: the live ledger renders its dependency graph and a waiting node opens its task page", async () => {
+  const now = Date.now();
+  const t1 = graphTask({ taskId: "T-01", taskName: "检查构建环境", status: "accepted", workerId: null, runId: null });
+  const t2 = graphTask({
+    taskId: "T-02", taskName: "构建 macOS 包", status: "running",
+    workerId: "worker-2", runId: "run-2", engine: "codex", runStatus: "running",
+    startedAt: new Date(now - 138_000).toISOString(), dependsOn: ["T-01"],
+  });
+  const t3 = graphTask({
+    taskId: "T-03", taskName: "运行单元测试", status: "running",
+    workerId: "worker-3", runId: "run-3", engine: "pi", runStatus: "running",
+    startedAt: new Date(now - 96_000).toISOString(), dependsOn: ["T-01"],
+  });
+  const t4 = graphTask({
+    taskId: "T-04", taskName: "验收发布包", status: "waiting",
+    workerId: null, runId: null, engine: null, runStatus: null,
+    dependsOn: ["T-02", "T-03"], reason: "等待依赖",
+  });
+  const tasks = [t1, t2, t3, t4];
+  const workers = [
+    worker({
+      id: "worker-2", type: "codex", configId: "codex-default", configName: "Codex default",
+      taskName: t2.taskName, latestRun: run({
+        id: "run-2", workerId: "worker-2", taskName: t2.taskName, status: "running",
+        startedAt: t2.startedAt,
+      }),
+    }),
+    worker({
+      id: "worker-3", type: "pi", configId: "pi-default", configName: "Pi default",
+      taskName: t3.taskName, latestRun: run({
+        id: "run-3", workerId: "worker-3", taskName: t3.taskName, status: "running",
+        startedAt: t3.startedAt,
+      }),
+    }),
+  ];
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers, liveTasks: tasks }),
+    task: (id) => ledgerDetail(tasks.find((item) => item.taskId === id)!, { attempts: [] }),
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "运行中的任务")) &&
+      Boolean(byLabel(mounted.container, "任务列表")), "任务图与任务列表");
+    const graph = liveGraph(mounted.container);
+    for (const name of ["检查构建环境", "构建 macOS 包", "运行单元测试", "验收发布包"])
+      assert.ok(graphNode(mounted.container, name), name);
+    assert.ok(textOf(graph).includes("2 项运行中"));
+    assert.ok(textOf(graph).includes("已验收"));
+    assert.ok(textOf(graph).includes("等待依赖"));
+
+    const rows = [...liveList(mounted.container).querySelectorAll<HTMLTableRowElement>("tbody tr")];
+    assert.equal(rows.length, 4);
+    assert.deepEqual(rows.map((row) => textOf(row).match(/T-0[1-4]/)?.[0]), ["T-01", "T-02", "T-03", "T-04"]);
+    assert.ok(textOf(listRow(mounted.container, "验收发布包")).includes("T-02, T-03"));
+    assert.ok(textOf(listRow(mounted.container, "验收发布包")).includes("—"));
+    assert.ok(textOf(listRow(mounted.container, "构建 macOS 包")).includes("Codex"));
+    assert.ok(textOf(listRow(mounted.container, "运行单元测试")).includes("Pi"));
+
+    graphNode(mounted.container, "验收发布包").click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务详情 T-04")), "等待任务详情");
+    const detail = taskDetail(mounted.container)!;
+    assert.equal(taskTitle(detail), "验收发布包");
+    assert.ok(textOf(detail).includes("project-a · 父会话 session-1"));
+    assert.ok(textOf(detail).includes("任务 T-04"));
+    assert.ok(mounted.calls.some((call) =>
+      call.path === "/tasks/T-04?projectId=project-a&parentSessionId=session-1"), "任务页使用节点自己的范围");
+    assert.equal(mounted.calls.some((call) => /^\/workers\//.test(call.path)), false,
+      "无运行的等待节点只打开账本，不伪造 Worker 详情");
+
+    button(mounted.container, "返回列表").click();
+    await waitFor(() => !byLabel(mounted.container, "任务详情 T-04"), "返回任务列表");
+    assert.ok(byLabel(mounted.container, "任务列表"));
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("worker task graph: graph and table share one task page, row click and keyboard open it, and the list returns to its scroll", async () => {
+  const task = graphTask({
+    taskId: "T-10", taskName: "同一任务", status: "running",
+    workerId: "worker-10", runId: "run-10", engine: "pi", runStatus: "running",
+    startedAt: new Date(Date.now() - 60_000).toISOString(),
+  });
+  const liveWorker = worker({
+    id: "worker-10", type: "pi", configId: "pi-default", configName: "Pi default",
+    taskName: task.taskName, latestRun: run({
+      id: "run-10", workerId: "worker-10", taskName: task.taskName, status: "running",
+      startedAt: task.startedAt,
+    }),
+  });
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [liveWorker], liveTasks: [task] }),
+    task: () => ledgerDetail(task, { attempts: [] }),
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务列表")), "任务列表");
+    const root = mounted.container.querySelector<HTMLElement>(".worker-plugin")!;
+    root.scrollTop = 240;
+
+    const graphEntry = graphNode(mounted.container, "同一任务");
+    graphEntry.focus();
+    assert.equal(mounted.container.ownerDocument.activeElement, graphEntry, "图节点可聚焦");
+    graphEntry.click();
+    await waitFor(() => Boolean(taskDetail(mounted.container)), "图节点打开任务页");
+    const graphTitle = taskTitle(taskDetail(mounted.container)!);
+    const graphLabel = taskDetail(mounted.container)!.getAttribute("aria-label");
+    assert.equal(graphTitle, "同一任务");
+    button(mounted.container, "返回列表").click();
+    await waitFor(() => !taskDetail(mounted.container), "从任务页返回");
+    await waitFor(
+      () => mounted.container.ownerDocument.activeElement === graphEntry,
+      "返回后焦点回到图节点",
+    );
+
+    const row = listRow(mounted.container, "同一任务");
+    row.click();
+    await waitFor(() => Boolean(taskDetail(mounted.container)), "点击 tr 打开任务页");
+    assert.equal(taskTitle(taskDetail(mounted.container)!), graphTitle,
+      "图和表打开同一个详情标题");
+    assert.equal(taskDetail(mounted.container)!.getAttribute("aria-label"), graphLabel,
+      "图和表打开同一个任务身份");
+    button(mounted.container, "返回列表").click();
+    await waitFor(() => !taskDetail(mounted.container), "再次返回列表");
+
+    // The row is opened by its native name button, which is the keyboard affordance: a
+    // focused <button> fires click on Enter/Space in the browser. jsdom has no default
+    // activation behavior, so focus it and dispatch the click the browser would synthesize.
+    const keyboardRow = listRow(mounted.container, "同一任务");
+    const keyboardButton = [...keyboardRow.querySelectorAll("button")].find(
+      (item) => item.getAttribute("aria-label") === "查看任务 同一任务",
+    )!;
+    keyboardButton.focus();
+    assert.equal(mounted.container.ownerDocument.activeElement, keyboardButton,
+      "任务行名称按钮可通过键盘聚焦");
+    keyboardButton.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    keyboardButton.click();
+    await waitFor(() => Boolean(taskDetail(mounted.container)), "键盘打开任务页");
+    assert.equal(taskTitle(taskDetail(mounted.container)!), "同一任务");
+    button(mounted.container, "返回列表").click();
+    await waitFor(() => !taskDetail(mounted.container), "键盘打开后返回列表");
+    await waitFor(
+      () => mounted.container.ownerDocument.activeElement === keyboardButton,
+      "返回后焦点回到键盘入口",
+    );
+    await delay(30);
+    assert.equal(root.scrollTop, 240, "返回列表保留原来的滚动位置");
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("worker task graph: a task page header follows the live version and run while its detail reloads", async () => {
+  let current = graphTask({
+    taskId: "T-30", taskName: "重载任务", version: 2, status: "running",
+    workerId: "worker-30", runId: "run-old", engine: "pi", runStatus: "running",
+    startedAt: new Date(Date.now() - 60_000).toISOString(),
+  });
+  let calls = 0;
+  let resolveNext: ((value: unknown) => void) | undefined;
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [], liveTasks: [current] }),
+    task: () => {
+      calls += 1;
+      if (calls === 1) return ledgerDetail(current, { attempts: [] });
+      return new Promise((resolve) => { resolveNext = resolve; });
+    },
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务列表")), "任务列表");
+    graphNode(mounted.container, "重载任务").click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务详情 T-30")), "任务页");
+    const meta = () => textOf(mounted.container.querySelector(".worker-task-meta"));
+    await waitFor(() => meta().includes("版本 2") && meta().includes("运行 run-old"), "旧版本页首");
+
+    current = {
+      ...current,
+      version: 3,
+      runId: "run-new",
+      runStatus: "running",
+    };
+    await waitFor(() => Boolean(resolveNext), "新版本详情在途");
+    await waitFor(
+      () => meta().includes("版本 3") && meta().includes("运行 run-new"),
+      "页首改用新版本与运行",
+    );
+    assert.equal(meta().includes("版本 2"), false, "页首不沿用旧版本");
+    assert.equal(meta().includes("run-old"), false, "页首不沿用旧运行");
+    assert.ok(byLabel(mounted.container, "任务详情 T-30"), "任务页仍在");
+    assert.ok(findButton(mounted.container, "返回列表"), "返回入口仍在");
+
+    resolveNext!(ledgerDetail(current, { attempts: [] }));
+    await waitFor(() => textOf(mounted.container).includes("验收要求：测试通过"), "新详情恢复");
+    assert.equal(meta().includes("版本 3"), true);
+    assert.equal(meta().includes("run-new"), true);
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("worker task graph: final acceptance keeps the last loaded header while its detail is in flight", async () => {
+  const waiting = graphTask({
+    taskId: "T-90", taskName: "终验任务", status: "waiting", version: 4,
+    workerId: null, runId: null, engine: null, runStatus: null,
+    updatedAt: "2026-12-02T10:00:00.000Z",
+  });
+  const running: WorkerTaskGraphItem = {
+    ...waiting, status: "running", workerId: "worker-90", runId: "run-90",
+    engine: "pi", runStatus: "running", startedAt: "2026-12-02T10:00:30.000Z",
+    updatedAt: "2026-12-02T10:00:31.000Z",
+  };
+  let phase: "waiting" | "running" | "accepted" = "waiting";
+  let detailReads = 0;
+  let resolveFinal: ((value: unknown) => void) | undefined;
+  const mounted = await mountPlugin({
+    state: () => snapshot({
+      workers: [],
+      liveTasks: phase === "accepted"
+        ? []
+        : [phase === "running" ? running : waiting],
+    }),
+    task: () => {
+      detailReads += 1;
+      if (phase === "accepted")
+        return new Promise((resolve) => { resolveFinal = resolve; });
+      return ledgerDetail(phase === "running" ? running : waiting, { attempts: [] });
+    },
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "运行中的任务")), "任务图");
+    graphNode(mounted.container, "终验任务").click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务详情 T-90")), "任务页");
+    phase = "running";
+    await waitFor(
+      () => textOf(taskDetail(mounted.container)?.querySelector(".worker-status")) === "已派发",
+      "运行中的页首",
+      6000,
+    );
+    phase = "accepted";
+    await waitFor(
+      () => detailReads >= 3 && Boolean(resolveFinal),
+      "最终详情在途",
+      6000,
+    );
+    assert.equal(
+      textOf(taskDetail(mounted.container)?.querySelector(".worker-status")),
+      "已派发",
+      "live 消失后不退回打开时的等待中",
+    );
+    resolveFinal!(ledgerDetail({ ...waiting, status: "accepted" }, { attempts: [] }));
+    await waitFor(
+      () => textOf(taskDetail(mounted.container)?.querySelector(".worker-status")) === "已验收",
+      "最终验收页首",
+    );
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("worker task graph: a phone-width single column keeps same-name deploy targets after rotation", async () => {
+  const now = Date.now();
+  const upstream = graphTask({
+    taskId: "T-02", taskName: "准备生产环境",
+    status: "accepted", workerId: null, runId: null,
+    engine: "codex-magpie", runStatus: null,
+  });
+  const ios = graphTask({
+    taskId: "deploy-ios-prod", taskName: "部署生产环境",
+    status: "running", workerId: "worker-ios", runId: "run-ios",
+    engine: "codex-magpie", runStatus: "running",
+    startedAt: new Date(now - 60_000).toISOString(),
+    dependsOn: ["T-02"],
+  });
+  const web = graphTask({
+    taskId: "deploy-web-prod", taskName: "部署生产环境",
+    status: "running", workerId: "worker-web", runId: "run-web",
+    engine: "pi", runStatus: "running",
+    startedAt: new Date(now - 30_000).toISOString(),
+    dependsOn: ["T-02"],
+  });
+  const tasks = [upstream, ios, web];
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [], liveTasks: tasks }),
+    task: (id) => ledgerDetail(tasks.find((item) => item.taskId === id)!, { attempts: [] }),
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务列表")), "任务列表");
+
+    // jsdom reports no layout; reacquire the live container after detail remounts the list.
+    const cardId = (node: HTMLElement) => textOf(node.querySelector(".worker-task-graph-node-id")!);
+    const placement = () => {
+      const stage = liveGraph(mounted.container).querySelector(".worker-task-graph-stage")!;
+      const a = graphCard(mounted.container, ios.taskId);
+      const b = graphCard(mounted.container, web.taskId);
+      return {
+        vertical: stage.classList.contains("worker-task-graph-stage-vertical"),
+        sameTop: a.style.top === b.style.top,
+        sameLeft: a.style.left === b.style.left,
+        topOrder: Number.parseFloat(a.style.top) < Number.parseFloat(b.style.top),
+      };
+    };
+    const doc = mounted.container.ownerDocument;
+
+    setGraphWidth(mounted.container, 338);
+    await waitFor(() => {
+      const p = placement();
+      return p.vertical && p.sameTop && !p.sameLeft;
+    }, "338px 两列竖图");
+    const focused = graphCard(mounted.container, ios.taskId);
+    focused.focus();
+    assert.equal(doc.activeElement, focused, "图节点可聚焦");
+
+    setGraphWidth(mounted.container, 1100);
+    await waitFor(() => {
+      const p = placement();
+      return !p.vertical && p.sameLeft && !p.sameTop;
+    }, "1100px 横图");
+    assert.equal(doc.activeElement, focused, "切换布局后焦点不变");
+    assert.equal(cardId(graphCard(mounted.container, ios.taskId)), ios.taskId, "横图显示完整任务编号");
+    assert.equal(cardId(graphCard(mounted.container, web.taskId)), web.taskId, "横图显示另一个完整编号");
+    const iosRowId = textOf(graphRow(mounted.container, ios.taskId).querySelector(".worker-task-graph-id")!);
+    assert.equal(iosRowId, ios.taskId, "任务列表显示完整编号");
+    assert.ok(textOf(graphRow(mounted.container, upstream.taskId)).includes("Codex Magpie"));
+
+    setGraphWidth(mounted.container, 145);
+    await waitFor(() => {
+      const p = placement();
+      return p.vertical && p.sameLeft && !p.sameTop && p.topOrder;
+    }, "145px 单列竖图");
+    assert.equal(doc.activeElement, focused, "单列布局后焦点不变");
+    const iosText = cardId(graphCard(mounted.container, ios.taskId));
+    const webText = cardId(graphCard(mounted.container, web.taskId));
+    assert.ok(iosText.includes("ios") && !iosText.includes("…"), "窄幅实际编号含 ios");
+    assert.ok(webText.includes("web") && !webText.includes("…"), "窄幅实际编号含 web");
+    const iosTop = parseFloat(graphCard(mounted.container, ios.taskId).style.top);
+    const webTop = parseFloat(graphCard(mounted.container, web.taskId).style.top);
+    assert.ok(iosTop < webTop, "单列按拓扑顺序排列同名任务");
+    assert.equal(
+      [...liveGraph(mounted.container).querySelectorAll("path[marker-end]")].length,
+      2,
+      "单列仍绘制两条真实依赖走线",
+    );
+
+    const iosPath = "/tasks/" + ios.taskId + "?projectId=project-a&parentSessionId=session-1";
+    const webPath = "/tasks/" + web.taskId + "?projectId=project-a&parentSessionId=session-1";
+    graphCard(mounted.container, ios.taskId).click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务详情 " + ios.taskId)), "单列点图打开任务");
+    assert.equal(callsTo(mounted, iosPath).length, 1, "旋转后点图使用完整任务与范围");
+    button(mounted.container, "返回列表").click();
+    await waitFor(() => !taskDetail(mounted.container), "从任务页返回列表");
+
+    setGraphWidth(mounted.container, 338);
+    await waitFor(() => {
+      const p = placement();
+      return p.vertical && p.sameTop && !p.sameLeft;
+    }, "恢复两列竖图");
+    graphRow(mounted.container, ios.taskId).click();
+    await waitFor(
+      () => Boolean(byLabel(mounted.container, "任务详情 " + ios.taskId)),
+      "恢复后点表行打开同一任务",
+    );
+    assert.equal(callsTo(mounted, iosPath).length, 2, "图和表打开同一个完整任务");
+    button(mounted.container, "返回列表").click();
+    await waitFor(() => !taskDetail(mounted.container), "从同一任务返回列表");
+    graphRow(mounted.container, web.taskId).click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务详情 " + web.taskId)), "点另一个同名任务");
+    assert.equal(callsTo(mounted, webPath).length, 1, "另一个同名任务也打开自己的范围");
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("worker task graph: repeated long and emoji task ids stay whole and open their exact task", async () => {
+  const smokeIds = [
+    "ios-production-release-smoke-1",
+    "ios-production-release-smoke-2",
+    "web-production-release-smoke-1",
+    "web-production-release-smoke-2",
+  ];
+  const buildIds = ["构建-🚀", "构建-🚧"];
+  const desktopIds = [
+    "deploy-prod-ios-release-candidate-1",
+    "deploy-prod-web-release-candidate-1",
+  ];
+  const specs = [
+    ...smokeIds.map((taskId) => ({ taskId, taskName: "运行冒烟测试" })),
+    ...buildIds.map((taskId) => ({ taskId, taskName: "构建" })),
+    ...desktopIds.map((taskId) => ({ taskId, taskName: "发布候选部署" })),
+  ];
+  const tasks = specs.map((spec, index) => graphTask({
+    ...spec,
+    status: "running",
+    workerId: "worker-" + index,
+    runId: "run-" + index,
+    engine: "pi",
+    runStatus: "running",
+  }));
+  const phoneTasks = tasks.slice(0, smokeIds.length + buildIds.length);
+  const desktopTasks = tasks.slice(phoneTasks.length);
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [], liveTasks: tasks }),
+    task: (id) => ledgerDetail(tasks.find((item) => item.taskId === id)!, { attempts: [] }),
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务列表")), "任务列表");
+    setGraphWidth(mounted.container, 338);
+    await waitFor(() => {
+      const stage = liveGraph(mounted.container).querySelector(".worker-task-graph-stage");
+      return Boolean(stage?.classList.contains("worker-task-graph-stage-vertical")) &&
+        tasks.every((task) =>
+          textOf(liveGraph(mounted.container)).includes(task.taskId) &&
+          textOf(liveList(mounted.container)).includes(task.taskId));
+    }, "338px 重复编号竖图");
+
+    const view = mounted.dom.window;
+    const visibleTextNodes = (element: HTMLElement) => {
+      const walker = view.document.createTreeWalker(element, 4);
+      const parts: string[] = [];
+      while (walker.nextNode()) {
+        const node = walker.currentNode as Text;
+        const parent = node.parentElement;
+        if (!parent) continue;
+        const style = view.getComputedStyle(parent);
+        if (parent.hidden || style.display === "none" || style.visibility === "hidden") continue;
+        parts.push(node.data);
+      }
+      return parts;
+    };
+    const assertWholeId = (element: HTMLElement, expected: string, label: string) => {
+      const parts = visibleTextNodes(element);
+      assert.equal(parts.join(""), expected, label + " 的完整编号");
+      for (const part of parts) {
+        assert.ok(!/[\uD800-\uDBFF]$/.test(part),
+          label + " 把高代理项留在了前一个文本节点：" + JSON.stringify(part));
+        assert.ok(!/^[\uDC00-\uDFFF]/.test(part),
+          label + " 把低代理项留在了后一个文本节点：" + JSON.stringify(part));
+      }
+    };
+    const assertWrappable = (element: HTMLElement, label: string) => {
+      assert.notEqual(view.getComputedStyle(element).whiteSpace, "nowrap",
+        label + " 的编号不应强制单行");
+    };
+
+    for (const task of phoneTasks) {
+      const cardId = graphCard(mounted.container, task.taskId)
+        .querySelector<HTMLElement>(".worker-task-graph-node-id")!;
+      assertWholeId(cardId, task.taskId, "图卡 " + task.taskId);
+      assertWrappable(cardId, "图卡 " + task.taskId);
+      const rowId = graphRow(mounted.container, task.taskId)
+        .querySelector<HTMLElement>(".worker-task-graph-id")!;
+      assertWholeId(rowId, task.taskId, "表行 " + task.taskId);
+      assertWrappable(rowId, "表行 " + task.taskId);
+    }
+
+    setGraphWidth(mounted.container, 1100);
+    await waitFor(() => {
+      const stage = liveGraph(mounted.container).querySelector(".worker-task-graph-stage");
+      return Boolean(stage) && !stage!.classList.contains("worker-task-graph-stage-vertical") &&
+        desktopTasks.every((task) =>
+          textOf(graphCard(mounted.container, task.taskId)
+            .querySelector(".worker-task-graph-node-id")!).includes(task.taskId) &&
+          textOf(graphRow(mounted.container, task.taskId)
+            .querySelector(".worker-task-graph-id")!).includes(task.taskId));
+    }, "1100px 桌面完整编号");
+    for (const task of desktopTasks) {
+      const shown = {
+        graph: textOf(graphCard(mounted.container, task.taskId)
+          .querySelector(".worker-task-graph-node-id")!),
+        table: textOf(graphRow(mounted.container, task.taskId)
+          .querySelector(".worker-task-graph-id")!),
+      };
+      assert.deepEqual(
+        shown,
+        { graph: task.taskId, table: task.taskId },
+        "桌面图和表保留完整 " + task.taskId,
+      );
+    }
+    const iosCandidate = desktopTasks[0]!;
+    const webCandidate = desktopTasks[1]!;
+    assert.notEqual(
+      textOf(graphCard(mounted.container, iosCandidate.taskId)
+        .querySelector(".worker-task-graph-node-id")!),
+      textOf(graphCard(mounted.container, webCandidate.taskId)
+        .querySelector(".worker-task-graph-node-id")!),
+      "同头同尾的桌面图卡仍可区分",
+    );
+
+    const unicodeId = buildIds[0]!;
+    const unicodePath = "/tasks/" + encodeURIComponent(unicodeId) +
+      "?projectId=project-a&parentSessionId=session-1";
+    graphCard(mounted.container, unicodeId).click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务详情 " + unicodeId)), "Unicode 编号任务页");
+    assert.equal(callsTo(mounted, unicodePath).length, 1, "Unicode 编号按完整任务与范围编码");
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("worker task graph: identical task ids stay scoped by parent session in both graph and table", async () => {
+  const a = graphTask({
+    projectId: "project-a", parentSessionId: "session-1", taskId: "T-1",
+    taskName: "会话甲任务", status: "review", workerId: null, runId: null,
+  });
+  const b = graphTask({
+    projectId: "project-b", parentSessionId: "session-2", taskId: "T-1",
+    taskName: "会话乙任务", status: "waiting", workerId: null, runId: null,
+  });
+  const mounted = await mountPlugin({
+    state: (path) => {
+      const params = new URLSearchParams(path.split("?")[1]);
+      if (params.get("parentSessionId") === "session-1")
+        return snapshot({ workers: [], liveTasks: [a] });
+      if (params.get("projectId") === "project-b")
+        return snapshot({ workers: [], liveTasks: [b] });
+      return snapshot({ workers: [], liveTasks: [a, b] });
+    },
+    task: (_id, path) => path.includes("session-2") ? ledgerDetail(b) : ledgerDetail(a),
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务列表")), "初始会话任务");
+    (byLabel(mounted.container, "范围：全部") as HTMLButtonElement).click();
+    await waitFor(() => {
+      const graph = byLabel(mounted.container, "运行中的任务");
+      return Boolean(graph) && textOf(graph).includes("会话甲任务") &&
+        textOf(graph).includes("会话乙任务");
+    }, "全部范围的两条同名任务");
+
+    graphNode(mounted.container, "会话甲任务").click();
+    await waitFor(() => Boolean(taskDetail(mounted.container)), "会话甲任务页");
+    assert.equal(taskTitle(taskDetail(mounted.container)!), "会话甲任务");
+    assert.ok(mounted.calls.some((call) =>
+      call.path === "/tasks/T-1?projectId=project-a&parentSessionId=session-1"));
+    button(mounted.container, "返回列表").click();
+    await waitFor(() => !taskDetail(mounted.container), "返回全部列表");
+
+    listRow(mounted.container, "会话乙任务").click();
+    await waitFor(() => Boolean(taskDetail(mounted.container)), "会话乙任务页");
+    assert.equal(taskTitle(taskDetail(mounted.container)!), "会话乙任务");
+    assert.ok(textOf(taskDetail(mounted.container)!).includes("project-b · 父会话 session-2"));
+    assert.ok(mounted.calls.some((call) =>
+      call.path === "/tasks/T-1?projectId=project-b&parentSessionId=session-2"));
+    button(mounted.container, "返回列表").click();
+    await waitFor(() => !taskDetail(mounted.container), "返回全部列表");
+    assert.equal((byLabel(mounted.container, "范围：全部") as HTMLButtonElement).getAttribute("aria-pressed"), "true",
+      "返回后范围选择仍可复查");
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("worker task graph: a scope switch drops an older graph response", async () => {
+  const current = graphTask({
+    projectId: "project-a", parentSessionId: "session-1", taskId: "T-1",
+    taskName: "当前项目任务", status: "review", workerId: null, runId: null,
+  });
+  const stale = graphTask({
+    projectId: "project-b", parentSessionId: "session-2", taskId: "T-9",
+    taskName: "旧范围任务", status: "waiting", workerId: null, runId: null,
+  });
+  let resolveAll: ((value: unknown) => void) | undefined;
+  const mounted = await mountPlugin({
+    state: (path) => {
+      const params = new URLSearchParams(path.split("?")[1]);
+      if (!params.has("projectId"))
+        return new Promise((resolve) => { resolveAll = resolve; });
+      return snapshot({ workers: [], liveTasks: [current] });
+    },
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "运行中的任务")), "当前会话任务图");
+    assert.ok(graphNode(mounted.container, "当前项目任务"));
+    (byLabel(mounted.container, "范围：全部") as HTMLButtonElement).click();
+    await waitFor(() => Boolean(resolveAll), "全部范围响应在途");
+    (byLabel(mounted.container, "范围：当前项目") as HTMLButtonElement).click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "运行中的任务")), "当前项目任务图");
+    assert.ok(graphNode(mounted.container, "当前项目任务"));
+    resolveAll!(snapshot({ workers: [], liveTasks: [stale] }));
+    await delay(60);
+    assert.equal(textOf(mounted.container).includes("旧范围任务"), false,
+      "旧范围的图响应不能覆盖当前范围");
+    assert.ok(textOf(mounted.container).includes("当前项目任务"));
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("worker task graph: an open task keeps one read for an unchanged overview, then follows same-version handoff and final acceptance", async () => {
+  const waiting = graphTask({
+    taskId: "T-20", taskName: "动态任务", status: "waiting", version: 4,
+    workerId: null, runId: null, engine: null, runStatus: null,
+    updatedAt: "2026-12-02T10:00:00.000Z",
+  });
+  const running: WorkerTaskGraphItem = {
+    ...waiting, status: "running", workerId: "worker-20", runId: "run-20",
+    engine: "pi", runStatus: "running", startedAt: "2026-12-02T10:00:30.000Z",
+    updatedAt: "2026-12-02T10:00:31.000Z",
+  };
+  const accepted: WorkerTaskGraphItem = {
+    ...waiting, status: "accepted", updatedAt: "2026-12-02T10:00:59.000Z",
+  };
+  const withReport = (task: WorkerTaskGraphItem, report: string, evidence: string[]) => {
+    const detail = ledgerDetail(task, { report, attempts: [] });
+    detail.task = {
+      ...detail.task,
+      conclusion: report,
+      verification: "动态验证",
+      evidence,
+    };
+    return detail;
+  };
+  const details = {
+    waiting: withReport(waiting, "初始报告", ["初始证据"]),
+    running: withReport(running, "补交报告", ["补交证据"]),
+    accepted: withReport(accepted, "最终报告", ["最终证据"]),
+  };
+  let phase: keyof typeof details = "waiting";
+  let detailReads = 0;
+  const detailPath = "/tasks/T-20?projectId=project-a&parentSessionId=session-1";
+  const mounted = await mountPlugin({
+    state: () => snapshot({
+      workers: [],
+      liveTasks: phase === "accepted" ? [] : [phase === "waiting" ? waiting : running],
+    }),
+    task: (id, path) => {
+      detailReads += 1;
+      assert.equal(id, "T-20");
+      assert.equal(path, detailPath);
+      return details[phase];
+    },
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "运行中的任务")), "动态任务图");
+    graphNode(mounted.container, "动态任务").click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务详情 T-20")) &&
+      textOf(taskDetail(mounted.container)).includes("初始报告"), "首次完整详情");
+    assert.equal(detailReads, 1);
+    assert.equal(callsTo(mounted, detailPath).length, 1);
+
+    // The same visible overview row (same scope, task, version, status, run and updatedAt)
+    // is a new poll response, not a new detail revision: the already-read report stays.
+    await waitFor(() => stateCalls(mounted).length >= 2, "同一概览再次轮询", 6000);
+    await delay(120);
+    assert.equal(detailReads, 1, "相同 updatedAt 不应重复读取详情");
+    assert.ok(textOf(taskDetail(mounted.container)).includes("初始报告"));
+
+    // A same-version resubmission changes only updatedAt; the page follows the new report.
+    phase = "running";
+    await waitFor(() => detailReads === 2, "同版本补交后读取新详情", 6000);
+    await waitFor(() => textOf(taskDetail(mounted.container)).includes("补交报告"), "补交报告");
+    assert.equal(textOf(taskDetail(mounted.container)!.querySelector(".worker-status")), "已派发");
+    assert.ok(textOf(taskDetail(mounted.container)).includes("补交证据"));
+    assert.equal(textOf(taskDetail(mounted.container)).includes("初始报告"), false);
+
+    // Acceptance closes the last live task. The open page must still read and show the
+    // accepted final result rather than staying on the last live running summary.
+    phase = "accepted";
+    await waitFor(() => detailReads === 3, "验收关闭后读取最终详情", 6000);
+    await waitFor(() => textOf(taskDetail(mounted.container)).includes("最终报告"), "最终报告");
+    assert.equal(textOf(taskDetail(mounted.container)!.querySelector(".worker-status")), "已验收");
+    assert.ok(textOf(taskDetail(mounted.container)).includes("最终证据"));
+    assert.equal(mounted.calls.filter((call) => call.path === detailPath).length, 3);
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("worker task graph: a real worker without a ledger row stays a graph node and row and opens its run", async () => {
+  const live = worker({
+    id: "worker-legacy", type: "codex", configId: "codex-default", configName: "Codex default",
+    taskName: "旧 Worker 运行", latestRun: run({
+      id: "run-legacy", workerId: "worker-legacy", taskName: "旧 Worker 运行", status: "running",
+    }),
+  });
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [live], liveTasks: [] }),
+    detail: () => ({ worker: live, runs: [live.latestRun] }),
+    logs: () => ({ text: "", nextCursor: null, done: true }),
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务列表")), "空账本的任务视图");
+    assert.ok(graphNode(mounted.container, "旧 Worker 运行"));
+    const row = listRow(mounted.container, "旧 Worker 运行");
+    assert.ok(textOf(row).includes("Codex"));
+    row.click();
+    await waitFor(() => mounted.calls.some((call) => call.path === "/workers/worker-legacy"), "Worker 详情");
+    await waitFor(() => mounted.calls.some((call) =>
+      call.path.includes("/logs?") && call.path.includes("runId=run-legacy")), "打开该 Worker 的真实运行");
+    assert.ok(textOf(mounted.container).includes("旧 Worker 运行"));
+    button(mounted.container, "返回列表").click();
+    await waitFor(() => Boolean(byLabel(mounted.container, "任务列表")), "返回任务图");
+
+    graphNode(mounted.container, "旧 Worker 运行").click();
+    await waitFor(() => mounted.calls.filter((call) =>
+      call.path === "/workers/worker-legacy").length === 2, "图节点打开同一个 Worker");
+    assert.ok(mounted.calls.some((call) =>
+      call.path.includes("/logs?") && call.path.includes("runId=run-legacy")));
+  } finally {
+    mounted.unmount();
+  }
+});
 
 test("DOM: switching context drops the old in-flight state response", async () => {
   const waiting = new Map<string, (value: unknown) => void>();
@@ -4907,8 +6176,11 @@ test("DOM: a transient log failure keeps retrying and resumes live updates", asy
       () => textOf(mounted.container).includes("恢复后的内容"),
       "重试恢复",
     );
+    // The detail surface is the one that retried; an overview card kept behind the detail
+    // view has its own first read and must not decide whether this retry cleared its error.
+    const detailSurface = mounted.container.querySelector(".worker-run-layout") ?? mounted.container;
     await waitFor(
-      () => !textOf(mounted.container).includes("读取失败"),
+      () => !textOf(detailSurface).includes("读取失败"),
       "错误清理",
     );
   } finally {
@@ -6159,6 +7431,8 @@ test("DOM: project blacklist saves the selected ids and echoes them after reopen
       blockedProjectIds: string[];
     };
     assert.deepEqual(body.blockedProjectIds, ["project-a"]);
+    // The response is what the reopened editor seeds from; return only after it has been applied.
+    await waitFor(() => textOf(mounted.container).includes("Worker 设置已保存"), "黑名单保存成功");
 
     button(mounted.container, "返回列表").click();
     await openSettings(mounted);

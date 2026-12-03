@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import type { WorkerApi, WorkerHost } from "./api.js";
 import { ConversationPane } from "./conversationPane.js";
+import { taskReasonLabel } from "./taskPanel.js";
 import {
   STATUS_LABELS,
   TASK_ROLE_LABELS,
@@ -553,6 +554,20 @@ export function WorkerHistory({
     request: (cursor) =>
       api.history<WorkerHistoryNotification>("notifications", cursor, query),
   });
+  const multiScopes = !(query.projectId && query.parentSessionId);
+  const workerScopes = useMemo(() => {
+    const scopes = new Map<string, { projectId: string; parentSessionId: string }>();
+    for (const worker of [
+      ...snapshot.workers,
+      ...snapshot.finished.items,
+      ...finished.items,
+    ])
+      scopes.set(worker.id, {
+        projectId: worker.projectId,
+        parentSessionId: worker.parentSessionId,
+      });
+    return scopes;
+  }, [snapshot.workers, snapshot.finished.items, finished.items]);
 
   const finishedScroll = useRef<HTMLDivElement | null>(null);
   const notificationScroll = useRef<HTMLDivElement | null>(null);
@@ -620,51 +635,71 @@ export function WorkerHistory({
           onScroll={requestNotifications}
         >
           {notifications.items.length ? (
-            notifications.items.map((item) => (
-              <div className="worker-notification" key={item.id}>
-                <div className="worker-notification-head">
-                  <StatusPill status={item.status as WorkerStatus} />
-                  {item.workerId ? (
-                    <button
-                      className="worker-link worker-notification-task"
-                      aria-label={"查看 " + item.taskName}
-                      onClick={() => onOpen(item.workerId!)}
-                    >
-                      {item.taskName}
-                    </button>
-                  ) : (
-                    <span className="worker-notification-task">
-                      {item.taskName}
-                    </span>
-                  )}
-                  <small>
-                    {clock(item.createdAt)} · {DELIVERY_LABELS[item.delivery]}
-                  </small>
-                  {canRetryNotification(item.delivery) ? (
-                    <button
-                      className="worker-link worker-notification-retry"
-                      aria-label={"重试通知 " + item.id}
-                      disabled={busy}
-                      onClick={() => {
-                        void onRetry([item.id]).then((retried) => {
-                          // Only a queued retry changes delivery; 0 or a failure stays retryable.
-                          // If polling already refreshed the row, keep that observed delivery.
-                          if (retried > 0)
-                            notifications.update(item.id, (current) =>
-                              canRetryNotification(current.delivery)
-                                ? { ...current, delivery: "pending" }
-                                : current,
-                            );
-                        });
-                      }}
-                    >
-                      <RefreshCw size={12} /> 重试
-                    </button>
+            notifications.items.map((item) => {
+              const known = workerScopes.get(item.workerId);
+              const projectId = item.projectId ?? known?.projectId;
+              const parentSessionId =
+                item.parentSessionId ?? known?.parentSessionId;
+              const scopeText = [
+                projectId ? "项目 " + projectId : "",
+                parentSessionId ? "父会话 " + parentSessionId : "",
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              const scope = scopeText ? " · " + scopeText : "";
+              return (
+                <div className="worker-notification" key={item.id}>
+                  <div className="worker-notification-head">
+                    <StatusPill status={item.status as WorkerStatus} />
+                    {item.workerId ? (
+                      <button
+                        className="worker-link worker-notification-task"
+                        aria-label={"查看 " + item.taskName + scope}
+                        onClick={() => onOpen(item.workerId!)}
+                      >
+                        {item.taskName}
+                      </button>
+                    ) : (
+                      <span className="worker-notification-task">
+                        {item.taskName}
+                      </span>
+                    )}
+                    <small>
+                      {clock(item.createdAt)} · {DELIVERY_LABELS[item.delivery]}
+                    </small>
+                    {canRetryNotification(item.delivery) ? (
+                      <button
+                        className="worker-link worker-notification-retry"
+                        aria-label={"重试通知 " + item.id}
+                        disabled={busy}
+                        onClick={() => {
+                          void onRetry([item.id]).then((retried) => {
+                            // Only a queued retry changes delivery; 0 or a failure stays retryable.
+                            // If polling already refreshed the row, keep that observed delivery.
+                            if (retried > 0)
+                              notifications.update(item.id, (current) =>
+                                canRetryNotification(current.delivery)
+                                  ? { ...current, delivery: "pending" }
+                                  : current,
+                              );
+                          });
+                        }}
+                      >
+                        <RefreshCw size={12} /> 重试
+                      </button>
+                    ) : null}
+                  </div>
+                  <p className="worker-notification-summary">{item.summary}</p>
+                  {item.taskId ? (
+                    <small>任务 {item.taskId}{item.version !== undefined ? " · 版本 " + item.version : ""}{scope}</small>
+                  ) : multiScopes && scopeText ? (
+                    <small>{scopeText}</small>
                   ) : null}
+                  {item.reason ? <small title={item.reason}>原因：{taskReasonLabel(item.reason)}</small> : null}
+                  {item.evidence?.length ? <small>证据：{item.evidence.join("、")}</small> : null}
                 </div>
-                <p className="worker-notification-summary">{item.summary}</p>
-              </div>
-            ))
+              );
+            })
           ) : (
             <p className="worker-muted worker-history-state">暂无通知。</p>
           )}
