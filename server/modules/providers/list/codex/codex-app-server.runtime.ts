@@ -1789,7 +1789,12 @@ export class CodexAppServerRuntime implements IProviderRuntime {
       await this.assertSelectionMatchesNative(sessionId,
         this.sessions.get(sessionId)?.threadId ?? context.resolveProviderSessionId(sessionId),
         { modelProvider: action.modelProvider, model: action.model ?? '' });
-      const catalog = await this.modelProviders.models(action.modelProvider);
+      // Switching services in an existing conversation must offer exactly what
+      // that service accepts: a configured gateway's own `/models` listing, not
+      // Codex's native catalog. A service without a gateway address keeps the
+      // native branch inside the service. The chosen id is stored verbatim and
+      // reused by later turns, including ids only the gateway advertises.
+      const catalog = await this.modelProviders.models(action.modelProvider, 'gateway');
       // Keep a shared model, otherwise require a new choice in the composer.
       // Never substitute the service's first model or the CLI default.
       const modelSelection: CodexModelSelection = { modelProvider: action.modelProvider,

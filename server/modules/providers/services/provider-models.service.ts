@@ -60,9 +60,9 @@ type ProviderModelsServiceDependencies = {
   catalog?: ProviderModelsCatalogStore;
   sessions?: ProviderModelsSessionStore;
   settings?: ProviderModelsSettingsStore;
-  /** Codex's native model directory; injectable so tests never start the real app-server. */
+  /** Codex's model-provider directory and catalogs; injectable so tests never start the real app-server. */
   codexModelProviders?: Pick<typeof codexModelProviderService, 'list' | 'models'>;
-  /** Deployment default runtime; a new Codex chat on the SDK never inherits the native directory. */
+  /** Deployment default runtime; a new Codex chat on the SDK never inherits the default service's catalog. */
   defaultCodexRuntime?: () => SessionRuntimeSettings['runtime'];
 };
 
@@ -548,11 +548,19 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
    * kept only when the catalog entry declares it; the permission mode does not
    * depend on the model and always stays. An unreadable directory or catalog
    * clears model and effort too, so the composer keeps its regular fallback
-   * instead of offering an unverified model.
+   * instead of offering an unverified model. The one exception is a configured
+   * gateway that could not return its listing (`CODEX_MODEL_CATALOG_UNAVAILABLE`):
+   * its catalog is unknown rather than known not to contain the model, so the
+   * inherited selection is kept as is instead of being downgraded.
+   *
+   * The catalog is the same one the composer and fork validation read:
+   * `source: 'gateway'` asks a configured gateway for its own `/models` listing,
+   * preserving the exact ids it advertises, and keeps the native listing when
+   * the service has no gateway address.
    *
    * Consumers: `resolveProjectSelection` for new Codex chats. Other providers,
    * the SDK runtime and projects without an inherited model never read the
-   * native directory.
+   * catalog.
    */
   const verifyCodexInheritance = async (selection: ProjectSelection): Promise<ProjectSelection> => {
     if (selection.provider !== 'codex' || !selection.model || defaultCodexRuntime() !== 'app-server') {
@@ -560,7 +568,7 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
     }
     try {
       const directory = await codexModelProviders.list();
-      const catalog = await codexModelProviders.models(directory.defaultProvider);
+      const catalog = await codexModelProviders.models(directory.defaultProvider, 'gateway');
       if (!catalog.models.includes(selection.model)) {
         return clearInheritedModel(selection);
       }
@@ -570,7 +578,13 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
         ...selection,
         effort: selection.effort && levels.includes(selection.effort) ? selection.effort : null,
       };
-    } catch {
+    } catch (error) {
+      // An unreachable gateway says nothing about whether it still lists the
+      // inherited model; clearing here would drop the user's project default
+      // whenever the gateway is temporarily unavailable.
+      if (error instanceof AppError && error.code === 'CODEX_MODEL_CATALOG_UNAVAILABLE') {
+        return selection;
+      }
       return clearInheritedModel(selection);
     }
   };
@@ -581,8 +595,8 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
    * and the composer keeps its per-provider default.
    *
    * For a new Codex app-server chat the inherited model is verified against the
-   * native catalog of the current default service first, because the runtime
-   * submits it unchanged on the new thread.
+   * catalog of the current default service first, because the runtime submits
+   * it unchanged on the new thread.
    */
   const resolveProjectSelection = async (
     provider: LLMProvider,

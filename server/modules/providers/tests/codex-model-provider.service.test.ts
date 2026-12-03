@@ -144,11 +144,25 @@ test('models() aggregates every native page and keeps hidden rows out of the pic
 });
 
 test('models(source gateway) reads the configured gateway catalog with its auth', async () => {
-  const seen: Array<{ url?: string; authorization?: string; header?: string }> = [];
+  const seen: Array<{
+    url?: string;
+    authorization?: string;
+    header?: string;
+    organization?: string;
+    staticHeader?: string;
+    emptyHeader?: string;
+    duplicateHeader?: string;
+    spaceHeader?: string;
+  }> = [];
   const gateway = createServer((req, res) => {
     seen.push({
       url: req.url,
       header: req.headers['x-gateway'] as string | undefined,
+      organization: req.headers['x-org'] as string | undefined,
+      staticHeader: req.headers['x-static-only'] as string | undefined,
+      emptyHeader: req.headers['x-empty'] as string | undefined,
+      duplicateHeader: req.headers['x-dup'] as string | undefined,
+      spaceHeader: req.headers['x-space'] as string | undefined,
       authorization: req.headers.authorization
     });
     res.setHeader('content-type', 'application/json');
@@ -167,7 +181,8 @@ test('models(source gateway) reads the configured gateway catalog with its auth'
           id: 'opencode-go/deepseek-v4-pro', display_name: 'DeepSeek V4 Pro',
           magpie_label: 'DeepSeek V4 Pro · OpenCode Go', reasoning_levels: ['low', 'high'],
         },
-        { id: 'opencode-go/glm-5.3', display_name: 'GLM 5.3' },
+        // An explicit empty list is the gateway's answer and stays unfilled.
+        { id: 'opencode-go/glm-5.3', display_name: 'GLM 5.3', reasoning_levels: [] },
       ],
       has_more: false,
     }));
@@ -181,15 +196,28 @@ test('models(source gateway) reads the configured gateway catalog with its auth'
       config: {
         model_providers: {
           magpie: {
-            base_url: `http://127.0.0.1:${port}/v1?region=eu`,
+            base_url: `http://127.0.0.1:${port}/v1?region=eu&api-version=base`,
             wire_api: 'responses',
             experimental_bearer_token: 'test-token',
-            http_headers: { 'X-Gateway': 'yes' },
+            http_headers: {
+              'X-Gateway': 'yes', 'X-Static-Only': 'static', 'X-Dup': 'first', 'x-dup': 'second',
+            },
+            env_http_headers: {
+              'X-Org': 'CLOUDCLI_TEST_GATEWAY_ORG',
+              'x-gateway': 'CLOUDCLI_TEST_GATEWAY_OVERRIDE',
+              'X-Empty': 'CLOUDCLI_TEST_GATEWAY_EMPTY',
+              'X-Space': 'CLOUDCLI_TEST_GATEWAY_SPACE',
+            },
+            query_params: { 'api-version': 'fixture-v1', tenant: 'local' },
           },
         },
       },
     };
   });
+  process.env.CLOUDCLI_TEST_GATEWAY_ORG = 'local-fixture';
+  process.env.CLOUDCLI_TEST_GATEWAY_OVERRIDE = 'from-env';
+  process.env.CLOUDCLI_TEST_GATEWAY_EMPTY = '';
+  process.env.CLOUDCLI_TEST_GATEWAY_SPACE = '   ';
   try {
     assert.deepEqual(await new CodexModelProviderService(client).models('magpie', 'gateway'), {
       modelProvider: 'magpie',
@@ -221,12 +249,67 @@ test('models(source gateway) reads the configured gateway catalog with its auth'
       ],
     });
   } finally {
+    delete process.env.CLOUDCLI_TEST_GATEWAY_ORG;
+    delete process.env.CLOUDCLI_TEST_GATEWAY_OVERRIDE;
+    delete process.env.CLOUDCLI_TEST_GATEWAY_EMPTY;
+    delete process.env.CLOUDCLI_TEST_GATEWAY_SPACE;
     await new Promise<void>((resolve) => gateway.close(() => resolve()));
   }
   assert.deepEqual(seen, [{
-    url: '/v1/models?region=eu', authorization: 'Bearer test-token', header: 'yes',
+    url: '/v1/models?region=eu&api-version=fixture-v1&tenant=local',
+    authorization: 'Bearer test-token',
+    // The env mapping overrides the same static header case-insensitively.
+    header: 'from-env',
+    organization: 'local-fixture',
+    staticHeader: 'static',
+    // Empty and whitespace-only environment variables contribute no header.
+    emptyHeader: undefined,
+    spaceHeader: undefined,
+    // Standard Headers.set keeps the last case-insensitive duplicate.
+    duplicateHeader: 'second',
   }]);
   assert.deepEqual(calls, [{ method: 'config/read', params: {} }]);
+});
+
+test('models(source gateway) keeps one authorization header and lets the env mapping override the bearer fallback', async () => {
+  const seen: Array<{ authorization?: string; caseHeader?: string }> = [];
+  const gateway = createServer((req, res) => {
+    seen.push({
+      authorization: req.headers.authorization,
+      caseHeader: req.headers['x-case'] as string | undefined,
+    });
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ data: [] }));
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  const { port } = gateway.address() as AddressInfo;
+  const { client } = scriptedClient(() => ({
+    config: {
+      model_providers: {
+        alpha: {
+          base_url: `http://127.0.0.1:${port}/v1`,
+          http_headers: { Authorization: 'Bearer static-fixture', 'X-Case': 'base-fixture' },
+          env_http_headers: {
+            authorization: 'CLOUDCLI_TEST_GATEWAY_AUTH',
+            'x-case': 'CLOUDCLI_TEST_GATEWAY_CASE',
+          },
+          experimental_bearer_token: 'bearer-fallback-fixture',
+        },
+      },
+    },
+  }));
+  process.env.CLOUDCLI_TEST_GATEWAY_AUTH = 'Bearer env-fixture';
+  process.env.CLOUDCLI_TEST_GATEWAY_CASE = 'env-fixture';
+  try {
+    await new CodexModelProviderService(client).models('alpha', 'gateway');
+  } finally {
+    delete process.env.CLOUDCLI_TEST_GATEWAY_AUTH;
+    delete process.env.CLOUDCLI_TEST_GATEWAY_CASE;
+    await new Promise<void>((resolve) => gateway.close(() => resolve()));
+  }
+  // The env mapping wins case-insensitively and suppresses the bearer fallback.
+  assert.deepEqual(seen, [{ authorization: 'Bearer env-fixture', caseHeader: 'env-fixture' }]);
 });
 
 test('models(source gateway) keeps a successful empty catalog empty', async () => {
@@ -283,6 +366,155 @@ test('models(source gateway) reports a gateway listing failure instead of the na
   }
   // A configured gateway never falls back to native model/list.
   assert.deepEqual(calls.map((call) => call.method), ['config/read']);
+});
+
+test('models(source gateway) falls back only when the catalog endpoint does not exist', async () => {
+  let status = 404;
+  const gateway = createServer((_req, res) => {
+    res.statusCode = status;
+    res.end('{}');
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  const { port } = gateway.address() as AddressInfo;
+  const { client, calls } = scriptedClient((method) => {
+    if (method === 'config/read') {
+      return { config: { model_providers: { alpha: { base_url: `http://127.0.0.1:${port}/v1` } } } };
+    }
+    assert.equal(method, 'model/list');
+    return { data: [nativeModel('native-model')], nextCursor: null };
+  });
+  const service = new CodexModelProviderService(client);
+  try {
+    for (const missing of [404, 405]) {
+      status = missing;
+      calls.length = 0;
+      assert.deepEqual((await service.models('alpha', 'gateway')).models, ['native-model']);
+      assert.deepEqual(calls.map((call) => call.method), ['config/read', 'model/list']);
+    }
+    // Authentication, rate-limit and server failures remain explicit errors.
+    for (const failing of [401, 403, 429, 503]) {
+      status = failing;
+      calls.length = 0;
+      await assert.rejects(service.models('alpha', 'gateway'), {
+        code: 'CODEX_MODEL_CATALOG_UNAVAILABLE', statusCode: 502,
+      });
+      assert.deepEqual(calls.map((call) => call.method), ['config/read']);
+    }
+  } finally {
+    await new Promise<void>((resolve) => gateway.close(() => resolve()));
+  }
+});
+
+test('models(source gateway) keeps native auth modes on the native catalog unless an Authorization is configured', async () => {
+  let gatewayRequests = 0;
+  const gateway = createServer((_req, res) => {
+    gatewayRequests += 1;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ data: [{ id: 'gateway-model', reasoning_levels: [] }] }));
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  const { port } = gateway.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}/v1`;
+  try {
+    for (const provider of [
+      { base_url: baseUrl, requires_openai_auth: true },
+      { base_url: baseUrl, auth: { command: ['fixture-command'] } },
+      { base_url: baseUrl, gateway_oauth: {} },
+      { base_url: baseUrl, model_catalog_url: `${baseUrl}/custom-catalog` },
+    ]) {
+      const { client, calls } = scriptedClient((method) => {
+        if (method === 'config/read') return { config: { model_providers: { probe: provider } } };
+        assert.equal(method, 'model/list');
+        return { data: [nativeModel('native-model')], nextCursor: null };
+      });
+      assert.deepEqual((await new CodexModelProviderService(client).models('probe', 'gateway')).models, [
+        'native-model',
+      ]);
+      assert.deepEqual(calls.map((call) => call.method), ['config/read', 'model/list']);
+    }
+    assert.equal(gatewayRequests, 0);
+
+    // A directly configured Authorization is enough to read the gateway listing.
+    const { client, calls } = scriptedClient(() => ({
+      config: {
+        model_providers: {
+          probe: {
+            base_url: baseUrl,
+            requires_openai_auth: true,
+            http_headers: { Authorization: 'Bearer local-fixture' },
+          },
+        },
+      },
+    }));
+    assert.deepEqual((await new CodexModelProviderService(client).models('probe', 'gateway')).models, [
+      'gateway-model',
+    ]);
+    assert.deepEqual(calls.map((call) => call.method), ['config/read']);
+    assert.equal(gatewayRequests, 1);
+  } finally {
+    await new Promise<void>((resolve) => gateway.close(() => resolve()));
+  }
+});
+
+test('models(source gateway) fills only omitted reasoning levels from one native read', async () => {
+  const gateway = createServer((_req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({
+      data: [
+        { id: 'gateway-omitted' },
+        { id: 'gateway-empty', reasoning_levels: [] },
+        { id: 'gateway-explicit', reasoning_levels: ['medium'] },
+      ],
+    }));
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  const { port } = gateway.address() as AddressInfo;
+  const config = { config: { model_providers: { alpha: { base_url: `http://127.0.0.1:${port}/v1` } } } };
+  const expectedItems = [
+    {
+      value: 'gateway-omitted', label: 'gateway-omitted',
+      effort: { default: 'low', values: [{ value: 'low' }, { value: 'high', description: 'Deep reasoning' }] },
+      isDefault: false, hidden: false,
+    },
+    { value: 'gateway-empty', label: 'gateway-empty', isDefault: false, hidden: false },
+    {
+      value: 'gateway-explicit', label: 'gateway-explicit',
+      effort: { values: [{ value: 'medium' }] }, isDefault: false, hidden: false,
+    },
+  ];
+  try {
+    const { client, calls } = scriptedClient((method) => {
+      if (method === 'config/read') return config;
+      assert.equal(method, 'model/list');
+      return {
+        data: [
+          nativeModel('gateway-omitted'),
+          nativeModel('gateway-empty'),
+          nativeModel('gateway-explicit'),
+          nativeModel('native-only'),
+        ],
+        nextCursor: null,
+      };
+    });
+    const catalog = await new CodexModelProviderService(client).models('alpha', 'gateway');
+    assert.deepEqual(catalog.models, ['gateway-omitted', 'gateway-empty', 'gateway-explicit']);
+    assert.deepEqual(catalog.items, expectedItems);
+    assert.deepEqual(calls.map((call) => call.method), ['config/read', 'model/list']);
+
+    // A failing native read leaves the real gateway result untouched.
+    const failing = scriptedClient((method) => {
+      if (method === 'config/read') return config;
+      throw new Error('native catalog unavailable');
+    });
+    const fallback = await new CodexModelProviderService(failing.client).models('alpha', 'gateway');
+    assert.deepEqual(fallback.models, ['gateway-omitted', 'gateway-empty', 'gateway-explicit']);
+    assert.deepEqual(fallback.items.map((item) => item.effort), [undefined, undefined, { values: [{ value: 'medium' }] }]);
+  } finally {
+    await new Promise<void>((resolve) => gateway.close(() => resolve()));
+  }
 });
 
 test('models(source gateway) rejects unreadable, unreachable and broken-config gateway reads', async () => {

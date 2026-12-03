@@ -335,5 +335,5 @@ test('a previewed service catalog is available without replacing the saved selec
 
   expect(view.result.current.modelOptionsFor('gateway')).toEqual([{ value: 'gateway-model', label: 'Gateway model' }]);
   expect(view.result.current.modelProvider).toBe('openai');
-  expect(load).toHaveBeenCalledWith('gateway');
+  expect(load).toHaveBeenCalledWith('gateway', 'gateway');
 });

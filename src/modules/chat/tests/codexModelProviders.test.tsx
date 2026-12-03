@@ -148,8 +148,24 @@ test('directory discovery is disabled outside native Codex while a default OpenA
   await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
   expect(view.result.current.available).toBe(false);
   // Extra services are hidden, but the built-in service still has a native catalog.
-  await waitFor(() => expect(load).toHaveBeenCalledWith('alpha'));
+  await waitFor(() => expect(load).toHaveBeenCalledWith('alpha', 'gateway'));
   await waitFor(() => expect(view.result.current.modelOptions).toHaveLength(1));
+});
+
+test('model catalogs are requested from the gateway so ids the native catalog omits stay selectable', async () => {
+  vi.spyOn(api.providers, 'codexModelProviders').mockImplementation(() => response(directory));
+  // The native catalog and the gateway's own listing disagree; only an explicit
+  // gateway read names every id the service accepts.
+  const load = vi.spyOn(api.providers, 'codexModelProviderModels').mockImplementation((_id: string, source?: 'gateway') =>
+    response(source === 'gateway'
+      ? catalog('alpha', ['shared-model', 'anthropic/claude-sonnet-4.5'])
+      : catalog('alpha', ['shared-model'])));
+  const controls: CodexControls = { ...nativeControls, state: null };
+  const view = renderHook(() => useCodexModelProviders({ enabled: true, controls, model: 'shared-model', knownModels: models, onSessionForked: () => {} }));
+
+  await waitFor(() => expect(view.result.current.modelOptions).toHaveLength(2));
+  expect(load).toHaveBeenCalledWith('alpha', 'gateway');
+  expect(view.result.current.modelOptions?.map((option) => option.value)).toEqual(['shared-model', 'anthropic/claude-sonnet-4.5']);
 });
 
 test('reopened sessions use their saved choice and service-specific model list instead of a global default', async () => {
@@ -161,7 +177,7 @@ test('reopened sessions use their saved choice and service-specific model list i
     pending: false, error: null, delivery: null, control, steer: vi.fn() };
   const view = renderHook(() => useCodexModelProviders({ enabled: true, controls, model: 'global-model', knownModels: models, onSessionForked: () => {} }));
   await waitFor(() => expect(view.result.current.modelOptions).toHaveLength(2));
-  expect(load).toHaveBeenCalledWith('beta');
+  expect(load).toHaveBeenCalledWith('beta', 'gateway');
   expect(view.result.current.model).toBe('unknown-model');
   expect(view.result.current.modelOptions?.find((option) => option.value === 'unknown-model')?.effort).toBeUndefined();
   await act(async () => { await view.result.current.select('beta', 'shared-model'); });
@@ -177,7 +193,7 @@ test('a saved target on another service is a branch form value, not the route th
   await waitFor(() => expect(view.result.current.modelOptions).toHaveLength(2));
 
   // The composer follows the native run; the saved target stays available for the branch form.
-  expect(load).toHaveBeenCalledWith('alpha');
+  expect(load).toHaveBeenCalledWith('alpha', 'gateway');
   expect(view.result.current.modelProvider).toBe('alpha');
   expect(view.result.current.model).toBe('a-model');
   expect(view.result.current.appliedSelection).toEqual({ modelProvider: 'alpha', model: 'a-model' });
@@ -304,7 +320,7 @@ test('a change announcement re-reads the edited service even when its id stayed 
   // An edited endpoint behind an unchanged id must not leave the old catalog in place.
   await waitFor(() => expect(view.result.current.modelOptions?.[0]?.value).toBe('edited-model'));
   expect(load).toHaveBeenCalledTimes(2);
-  expect(load).toHaveBeenLastCalledWith('alpha');
+  expect(load).toHaveBeenLastCalledWith('alpha', 'gateway');
   expect(read).toHaveBeenCalledTimes(2);
 });
 

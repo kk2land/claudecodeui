@@ -37,7 +37,13 @@ export class CodexForkProvider implements IProviderFork {
       // provider's catalog once, before any thread is created, so an unknown
       // service/model never leaves a fork behind. A plain fork inherits the
       // source's existing selection and is deliberately not re-validated.
-      const catalog = await codexModelProviderService.models(target.modelProvider);
+      //
+      // The target comes from the same picker the chat panel uses, so it is
+      // validated against the same catalog: `source: 'gateway'` reads the
+      // configured gateway's `/models` when it has an address and keeps the
+      // native listing otherwise. Validating natively would refuse ids the
+      // gateway advertises and the chat panel already offers.
+      const catalog = await codexModelProviderService.models(target.modelProvider, 'gateway');
       if (!catalog.models.includes(target.model)) {
         throw new AppError(`Model "${target.model}" is not available for "${target.modelProvider}".`, {
           code: 'CODEX_MODEL_NOT_AVAILABLE',

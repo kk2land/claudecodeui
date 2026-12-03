@@ -68,7 +68,11 @@ export function useCodexModelProviders({ enabled, controls, model, onSessionFork
     setLoadingProviders((old) => new Set(old).add(id));
     setErrors((old) => ({ ...old, [id]: null }));
     try {
-      const response = await api.providers.codexModelProviderModels(id);
+      // Ask for the configured gateway's own `/models` listing: the native
+      // model/list only knows Codex's catalog, so switching a chat to a gateway
+      // service would otherwise drop the ids only that gateway advertises. A
+      // service without a gateway address keeps the server's native fallback.
+      const response = await api.providers.codexModelProviderModels(id, 'gateway');
       const body = await response.json() as { success: boolean; data: CodexModelCatalog; error?: { message?: string } };
       if (!response.ok || !body.success) throw new Error(body.error?.message ?? 'Could not load this service’s models.');
       // A service with no models is a real, empty catalog: keep it so the menu

@@ -162,7 +162,7 @@ test('an explicit fork target overrides the source service and is persisted for 
   const { forkPath, sourceSettings } = await seedCodexSource();
   // The target must exist in the provider's own catalog; the fixture models
   // exactly that config so the real adapter path is exercised.
-  t.mock.method(codexModelProviderService, 'models', async (modelProvider: string) => ({
+  const catalog = t.mock.method(codexModelProviderService, 'models', async (modelProvider: string) => ({
     modelProvider, models: ['gateway/new-model'], items: [],
   }));
   const calls: Array<{ method: string; params: unknown }> = [];
@@ -177,6 +177,9 @@ test('an explicit fork target overrides the source service and is persisted for 
     codexModelSelection: { modelProvider: 'beta', model: 'gateway/new-model' },
   });
 
+  // The fork target names a model the chat panel's gateway picker offered, so
+  // it is checked against that same gateway catalog rather than the native one.
+  assert.deepEqual(catalog.mock.calls[0].arguments, ['beta', 'gateway']);
   assert.deepEqual(calls, [
     { method: 'thread/fork', params: {
       threadId: 'native-source', cwd: directory,
@@ -196,6 +199,27 @@ test('an explicit fork target overrides the source service and is persisted for 
   // Source settings and native thread mapping stay exactly as they were.
   assert.deepEqual(sessionRuntimeDb.get('source'), sourceSettings);
   assert.equal(sessionsDb.getSessionById('source')?.provider_session_id, 'native-source');
+});
+
+test('a fork target is refused when only the native catalog knows the model', async (t) => {
+  const { sourceSettings } = await seedCodexSource();
+  // A configured gateway advertises its own exact ids. A model that exists only
+  // in Codex's native catalog is not something the gateway picker offered, so
+  // forking onto it would move the branch somewhere the user never chose.
+  const catalog = t.mock.method(codexModelProviderService, 'models', async (
+    modelProvider: string, source?: 'gateway',
+  ) => ({
+    modelProvider,
+    models: source === 'gateway' ? ['gateway/new-model'] : ['native-only'],
+    items: [],
+  }));
+  const request = t.mock.method(codexAppServerTransport, 'request', async () => ({ thread: { id: 'native-fork' } }));
+  await assert.rejects(sessionsService.forkSessionById('source', {
+    codexModelSelection: { modelProvider: 'beta', model: 'native-only' },
+  }), { code: 'CODEX_MODEL_NOT_AVAILABLE', statusCode: 409 });
+  assert.deepEqual(catalog.mock.calls[0].arguments, ['beta', 'gateway']);
+  assert.equal(request.mock.callCount(), 0);
+  assert.deepEqual(sessionRuntimeDb.get('source'), sourceSettings);
 });
 
 test('a fork target is refused for a session that is not on the app-server runtime', async (t) => {

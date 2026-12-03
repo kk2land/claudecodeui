@@ -81,6 +81,20 @@ const gatewayUnavailable = (): AppError => new AppError(
   { code: 'CODEX_MODEL_CATALOG_UNAVAILABLE', statusCode: 502 },
 );
 
+/**
+ * Reads one configured string map, keeping only string entries. Used for the
+ * gateway's static headers, env-mapped header names and query parameters, where
+ * an entry of another type is ignored rather than stringified into the request.
+ */
+function readGatewayStrings(value: unknown): Record<string, string> {
+  const record = readObjectRecord(value);
+  const strings: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(record ?? {})) {
+    if (typeof entry === 'string') strings[key] = entry;
+  }
+  return strings;
+}
+
 /** Maps app-server's credential-free `ProviderSettings` union onto the safe DTO. */
 function normalizeSettings(value: unknown, providerId: string): CodexModelProviderSettings {
   const settings = readObjectRecord(value);
@@ -184,21 +198,31 @@ function normalizeModelItem(value: unknown): CodexModelCatalogItem {
  * Normalizes a configured gateway's OpenAI-compatible `/models` listing into the
  * same safe DTO the picker renders. Only the id, picker label and reasoning
  * levels leave this function; any other gateway field is dropped.
+ *
+ * `missingEffortIds` names entries that omitted `reasoning_levels` entirely. An
+ * explicit empty array stays authoritative for that gateway model and is not
+ * reported here, so only omitted metadata can be filled from the native catalog.
  */
-function normalizeGatewayCatalog(modelProvider: string, value: unknown): CodexModelCatalog {
+function normalizeGatewayCatalog(
+  modelProvider: string,
+  value: unknown,
+): { catalog: CodexModelCatalog; missingEffortIds: string[] } {
   const payload = readObjectRecord(value);
   if (!payload || !Array.isArray(payload.data)) throw gatewayUnavailable();
   const models: string[] = [];
   const items: CodexModelCatalogItem[] = [];
+  const missingEffortIds: string[] = [];
   const seen = new Set<string>();
   for (const entry of payload.data) {
     const model = readObjectRecord(entry);
     const id = readOptionalString(model?.id);
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    const levels = Array.isArray(model?.reasoning_levels)
-      ? model.reasoning_levels.filter((level): level is string => typeof level === 'string' && level.length > 0)
+    const rawLevels = model?.reasoning_levels;
+    const levels = Array.isArray(rawLevels)
+      ? rawLevels.filter((level): level is string => typeof level === 'string' && level.length > 0)
       : [];
+    if (!Array.isArray(rawLevels)) missingEffortIds.push(id);
     models.push(id);
     items.push({
       value: id,
@@ -211,14 +235,14 @@ function normalizeGatewayCatalog(modelProvider: string, value: unknown): CodexMo
     });
   }
   // A successful empty listing is an empty catalog, not a reason to fall back.
-  return { modelProvider, models, items };
+  return { catalog: { modelProvider, models, items }, missingEffortIds };
 }
 
 /**
  * Model-provider directory, default-service selection and model catalogs for
  * Codex. Directory reads/writes and the native catalog stay on the app-server
- * protocol; the Worker's opt-in gateway catalog additionally reads the
- * configured gateway's own HTTP `/models` listing.
+ * protocol; a `source: "gateway"` request additionally reads the configured
+ * gateway's own HTTP `/models` listing.
  *
  * `modelProvider/list`, `model/list`, `modelProvider/config/write` and
  * `config/value/write` run on the shared transport, so app-server's own
@@ -331,18 +355,24 @@ export class CodexModelProviderService {
    * surface as ordinary menu entries. app-server caches the underlying catalog,
    * so this service adds no cache of its own.
    *
-   * `source: "gateway"` is the Worker's opt-in to the configured gateway's own
-   * `/models` listing: that is where a multi-provider gateway advertises the
-   * exact model ids it accepts, including ids the native Codex catalog does not
-   * know. A service without a gateway address keeps the native branch, but a
-   * configured gateway that cannot be read or listed fails visibly: falling back
-   * would present native models as the gateway's verified catalog.
+   * `source: "gateway"` reads the configured gateway's own `/models` listing:
+   * that is where a multi-provider gateway advertises the exact model ids it
+   * accepts, including ids the native Codex catalog does not know. Omitting it
+   * reads the app-server native catalog. A service without a gateway address
+   * keeps the native branch, but a configured gateway that cannot be read or
+   * listed fails visibly: falling back would present native models as the
+   * gateway's verified catalog.
    */
   async models(modelProvider: string, source?: 'gateway'): Promise<CodexModelCatalog> {
     if (source === 'gateway') {
       const gateway = await this.gatewayModels(modelProvider);
       if (gateway) return gateway;
     }
+    return this.nativeModels(modelProvider);
+  }
+
+  /** Reads every page of Codex's own catalog and drops hidden rows from the picker list. */
+  private async nativeModels(modelProvider: string): Promise<CodexModelCatalog> {
     const items: CodexModelCatalogItem[] = [];
     let cursor: string | null = null;
     for (;;) {
@@ -363,6 +393,11 @@ export class CodexModelProviderService {
    * Reads the selected provider's effective gateway config and asks its
    * OpenAI-compatible `/models` endpoint for the catalog. Credentials stay in
    * this request only and never enter the returned DTO or an error message.
+   *
+   * A catalog endpoint that does not exist (404/405), an explicit native catalog
+   * URL, or a provider whose credentials only Codex can supply keeps the native
+   * branch instead of sending a credential-free request. Other failures stay
+   * visible so an unavailable gateway is never presented as its native catalog.
    */
   private async gatewayModels(modelProvider: string): Promise<CodexModelCatalog | null> {
     try {
@@ -380,35 +415,90 @@ export class CodexModelProviderService {
       const baseUrl = readOptionalString(provider?.base_url);
       // A readable config without a gateway address is Codex's built-in service.
       if (!baseUrl) return null;
+      // An explicit catalog URL belongs to app-server; this service must not
+      // replace it with `base_url + /models` or run login itself.
+      if (readOptionalString(provider?.model_catalog_url)) return null;
       const url = new URL(baseUrl);
       // A configured address this service cannot query is not native either.
       if (url.protocol !== 'http:' && url.protocol !== 'https:') throw gatewayUnavailable();
       // Append to the configured path instead of rebuilding it, so any query
       // already present on the gateway base URL reaches the same endpoint.
       url.pathname = url.pathname.replace(/\/+$/, '') + '/models';
-      const headers: Record<string, string> = {};
-      const configuredHeaders = readObjectRecord(provider?.http_headers);
-      for (const [name, value] of Object.entries(configuredHeaders ?? {})) {
-        if (typeof value === 'string' && value) headers[name] = value;
+      // Configured query parameters are explicit, so they replace a base-URL
+      // parameter with the same name while every other base query stays intact.
+      for (const [name, value] of Object.entries(readGatewayStrings(provider?.query_params))) {
+        url.searchParams.set(name, value);
+      }
+      const headers = new Headers();
+      // Static headers are applied first; env-mapped headers follow in config
+      // order and set() replaces a same-name header case-insensitively.
+      for (const [name, value] of Object.entries(readGatewayStrings(provider?.http_headers))) {
+        if (value) headers.set(name, value);
+      }
+      for (const [name, envName] of Object.entries(readGatewayStrings(provider?.env_http_headers))) {
+        const value = envName ? process.env[envName] : undefined;
+        // An unset, empty or whitespace-only variable contributes no header.
+        if (value?.trim()) headers.set(name, value);
       }
       const envKey = readOptionalString(provider?.env_key);
       const bearer = readOptionalString(provider?.experimental_bearer_token)
         ?? (envKey ? readOptionalString(process.env[envKey]) : undefined);
-      if (bearer && !Object.keys(headers).some((name) => name.toLowerCase() === 'authorization')) {
-        headers.Authorization = `Bearer ${bearer}`;
+      if (bearer && !headers.has('authorization')) {
+        headers.set('Authorization', `Bearer ${bearer}`);
       }
+      // Codex's own auth modes need native login or a credential command. Only a
+      // header already configured for this request can replace that safely.
+      const nativeAuthRequired = provider?.requires_openai_auth === true
+        || Boolean(readObjectRecord(provider?.auth)?.command)
+        || Boolean(readObjectRecord(provider?.gateway_oauth));
+      if (nativeAuthRequired && !headers.has('authorization')) return null;
       const response = await fetch(url, {
         headers,
         redirect: 'error',
         signal: AbortSignal.timeout(GATEWAY_CATALOG_TIMEOUT_MS),
       });
+      // A missing `/models` endpoint is not a broken gateway; keep the native catalog.
+      if (response.status === 404 || response.status === 405) return null;
       if (!response.ok) throw gatewayUnavailable();
-      return normalizeGatewayCatalog(modelProvider, await response.json());
+      return await this.fillMissingGatewayEfforts(
+        modelProvider,
+        normalizeGatewayCatalog(modelProvider, await response.json()),
+      );
     } catch {
       // One error boundary for the whole gateway read: a configured gateway that
       // cannot be read, parsed or listed never falls back to the native catalog.
       throw gatewayUnavailable();
     }
+  }
+
+  /**
+   * Fills reasoning levels that a gateway entry omitted from the native catalog
+   * with the same exact model id. The native read is attempted once and only
+   * when needed; a failed native read keeps the gateway's real result, and no
+   * native-only model is added to the gateway catalog.
+   */
+  private async fillMissingGatewayEfforts(
+    modelProvider: string,
+    normalized: { catalog: CodexModelCatalog; missingEffortIds: string[] },
+  ): Promise<CodexModelCatalog> {
+    const { catalog, missingEffortIds } = normalized;
+    if (missingEffortIds.length === 0) return catalog;
+    let native: CodexModelCatalog;
+    try {
+      native = await this.nativeModels(modelProvider);
+    } catch {
+      return catalog;
+    }
+    const nativeEfforts = new Map<string, NonNullable<ProviderModelOption['effort']>>();
+    for (const item of native.items) {
+      if (item.effort && item.effort.values.length > 0) nativeEfforts.set(item.value, item.effort);
+    }
+    const missing = new Set(missingEffortIds);
+    for (const item of catalog.items) {
+      const effort = missing.has(item.value) ? nativeEfforts.get(item.value) : undefined;
+      if (effort) item.effort = effort;
+    }
+    return catalog;
   }
 
   /** Creates a custom gateway. Only a caller-chosen built-in service has a patch id. */

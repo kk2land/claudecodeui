@@ -842,8 +842,8 @@ router.put('/codex/model-providers/default', asyncHandler(async (req: Request, r
 
 router.get('/codex/model-providers/:modelProvider/models', asyncHandler(async (req: Request, res: Response) => {
   const modelProvider = readPathParam(req.params.modelProvider, 'modelProvider').trim();
-  // The Worker opts in to the configured gateway's own catalog; every other caller keeps the
-  // native `model/list` behavior, including its hidden-row filtering.
+  // `source=gateway` reads the configured gateway's own catalog. Omitting `source` keeps the
+  // app-server native `model/list` catalog, including its hidden-row filtering.
   const source = readOptionalQueryString(req.query.source) === 'gateway' ? 'gateway' : undefined;
   res.json(createApiSuccessResponse(await codexModelProviderService.models(modelProvider, source)));
 }));

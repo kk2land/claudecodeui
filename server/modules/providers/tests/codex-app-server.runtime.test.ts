@@ -16,10 +16,11 @@ afterEach(() => {
 
 function harness(
   timeout = 100,
-  overrides: { defaultProvider?: () => string; directoryReads?: string[] } = {},
+  overrides: { defaultProvider?: () => string; directoryReads?: string[]; models?: () => string[] } = {},
 ) {
   const calls: Array<{ method: string; params: AnyRecord }> = [];
   const directoryReads = overrides.directoryReads ?? [];
+  const modelSources: Array<'gateway' | undefined> = [];
   let notify: (frame: CodexRpcFrame) => void = () => {};
   let request: (frame: CodexRpcFrame) => Promise<unknown> = async () => ({});
   let exit: Parameters<CodexRpcClient['onExit']>[0] = () => {};
@@ -70,7 +71,7 @@ function harness(
       directoryReads.push(defaultProvider);
       return { defaultProvider, hasCustomProviders: false, canChangeDefault: true, providers: [{ id: 'openai', name: 'OpenAI', baseUrl: null, canEdit: true, settings: { type: 'openai' as const } }] };
     },
-    models: async (modelProvider) => ({ modelProvider, models: ['test-model', 'second-model'], items: [] }),
+    models: async (modelProvider, source) => { modelSources.push(source); return { modelProvider, models: overrides.models?.() ?? ['test-model', 'second-model'], items: [] }; },
   } });
   const events: AnyRecord[] = [];
   let writerNumber = 1;
@@ -83,7 +84,7 @@ function harness(
   const event = (method: string, params: AnyRecord = {}) => notify({ method, params: { threadId: 'native-thread', ...params } });
   const finish = (id = 'turn-1', status = 'completed') => event('turn/completed', { turn: { id, status } });
   return { runtime, rpc, calls, handlers, events, event, finish, request: (frame: CodexRpcFrame) => request(frame), exit: (...args: Parameters<typeof exit>) => exit(...args), accepted,
-    options, writer, context, settingsDb, storedMessages, historyReads, directoryReads, settings: () => settingsDb.get('app-session'),
+    options, writer, context, settingsDb, storedMessages, historyReads, directoryReads, modelSources, settings: () => settingsDb.get('app-session'),
     control: (action: Parameters<CodexAppServerRuntime['control']>[1]) => runtime.control('app-session', action, options, writer, context),
     run: (text = 'hello', extra: AnyRecord = {}) => runtime.run(text, { ...options, ...extra }, writer, context) };
 }
@@ -309,6 +310,20 @@ test('unavailable models clear the selection and failed resumes hold the queue b
   assert.equal(h.settingsDb.get('cold-session').queueHeld, true);
   assert.equal(h.runtime.getState('cold-session').phase, 'failed');
   assert.deepEqual(h.settingsDb.get('cold-session').modelSelection, { modelProvider: 'alpha', model: 'test-model' });
+  await h.runtime.close();
+});
+
+test('switching services reads the gateway catalog and keeps a gateway-only model id verbatim', async () => {
+  // Regression: the switch used the native `model/list`, so a Magpie gateway's
+  // own ids were missing from the catalog and the current model was cleared.
+  const h = harness(100, { models: () => ['test-model', 'auto/deepseek-v4.1-flash'] });
+  await h.control({ action: 'model-provider', modelProvider: 'magpie', model: 'auto/deepseek-v4.1-flash' });
+  assert.deepEqual(h.modelSources, ['gateway'], 'the switch asks the service for its gateway catalog');
+  assert.deepEqual(h.settings().modelSelection, { modelProvider: 'magpie', model: 'auto/deepseek-v4.1-flash' });
+  // Missing ids still clear the choice instead of substituting another model.
+  await h.control({ action: 'model-provider', modelProvider: 'magpie', model: 'native-only-model' });
+  assert.deepEqual(h.settings().modelSelection, { modelProvider: 'magpie', model: null });
+  assert.deepEqual(h.modelSources, ['gateway', 'gateway']);
   await h.runtime.close();
 });
 

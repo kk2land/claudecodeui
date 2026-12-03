@@ -30,7 +30,9 @@ test('a new magpie conversation sends and resumes independently of the OpenAI de
   const server = createServer(async (request, response) => {
     if (request.url?.endsWith('/models')) {
       response.writeHead(200, { 'Content-Type': 'application/json' });
-      response.end(JSON.stringify({ data: [{ id: CODEX_TEST_MODEL }] }));
+      // A gateway-only id is absent from Codex's native catalog; the switch must
+      // still offer and keep it exactly as configured.
+      response.end(JSON.stringify({ data: [{ id: CODEX_TEST_MODEL }, { id: 'magpie-gateway-only' }] }));
       return;
     }
     // A default OpenAI thread may warm up a WebSocket on creation. No OpenAI
@@ -108,6 +110,8 @@ test('a new magpie conversation sends and resumes independently of the OpenAI de
     await rm(root, { recursive: true, force: true });
   });
 
+  await runtime.control('magpie', { action: 'model-provider', modelProvider: 'magpie', model: 'magpie-gateway-only' }, options('magpie'), writer('magpie'), context);
+  assert.equal(runtime.getState('magpie').modelSelection?.model, 'magpie-gateway-only');
   await runtime.control('magpie', { action: 'model-provider', modelProvider: 'magpie', model: CODEX_TEST_MODEL }, options('magpie'), writer('magpie'), context);
   await runtime.run('first-magpie-message', options('magpie'), writer('magpie'), context);
   const magpieThread = bindings.get('magpie');
@@ -191,7 +195,7 @@ test('pinned Codex preserves model services across switching, forking, and indep
   t.mock.method(codexAppServerTransport, 'onNotification', (listener: Parameters<typeof transport.onNotification>[0]) => transport.onNotification(listener));
   const modelProviders = new CodexModelProviderService(transport);
   // The fork adapter validates its target against this same isolated config.
-  t.mock.method(codexModelProviderService, 'models', (modelProvider: string) => modelProviders.models(modelProvider));
+  t.mock.method(codexModelProviderService, 'models', (modelProvider: string, source?: 'gateway') => modelProviders.models(modelProvider, source));
   const runtime = new CodexAppServerRuntime(transport, sessionRuntimeDb, 10_000, () => {}, async () => [], 30_000,
     { modelProviders });
   const bindings = new Map<string, string>();

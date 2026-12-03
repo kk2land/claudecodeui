@@ -133,10 +133,11 @@ const createSettingsStore = () => {
   };
 };
 
-/** In-memory stand-in for Codex's native model-provider directory and catalogs. */
+/** In-memory stand-in for Codex's model-provider directory and catalogs. */
 const createCodexModelDirectory = (
   catalogs: Record<string, Array<{ value: string; efforts?: string[] }>>,
   defaultProvider = 'gateway',
+  nativeCatalogs?: Record<string, Array<{ value: string; efforts?: string[] }>>,
 ) => {
   const calls: string[] = [];
   return {
@@ -156,9 +157,9 @@ const createCodexModelDirectory = (
         }],
       };
     },
-    models: async (modelProvider: string): Promise<CodexModelCatalog> => {
-      calls.push(`models:${modelProvider}`);
-      const rows = catalogs[modelProvider] ?? [];
+    models: async (modelProvider: string, source?: 'gateway'): Promise<CodexModelCatalog> => {
+      calls.push(`models:${modelProvider}:${source ?? 'native'}`);
+      const rows = (source === 'gateway' ? catalogs : nativeCatalogs ?? {})[modelProvider] ?? [];
       return {
         modelProvider,
         models: rows.map((row) => row.value),
@@ -747,8 +748,30 @@ test('a new Codex app-server chat keeps a model the default service still lists'
     effort: 'high',
     permissionMode: 'acceptEdits',
   });
-  // Read the real default service, then that service's catalog — nothing else.
-  assert.deepEqual(directory.calls, ['list', 'models:gateway']);
+  // Read the real default service, then that service's gateway catalog — nothing else.
+  assert.deepEqual(directory.calls, ['list', 'models:gateway:gateway']);
+});
+
+test('an inherited gateway-only model id keeps the exact service listing', async () => {
+  // Magpie advertises ids the native Codex catalog does not know. Verification
+  // must read the listing the composer shows, otherwise the inherited id would
+  // be cleared and the new chat would silently drop to the default model.
+  const directory = createCodexModelDirectory(
+    { gateway: [{ value: 'magpie-sonnet-4.5', efforts: ['low', 'high'] }] },
+    'gateway',
+    { gateway: [{ value: 'gpt-5.4', efforts: ['low', 'high'] }] },
+  );
+  const sessions = createSessionStore({ 'codex-1': 'magpie-sonnet-4.5' }, { 'codex-1': 'high' });
+  const { service } = createTestService({ sessions, codexModelProviders: directory });
+
+  assert.deepEqual(await service.resolveProjectSelection('codex', '/repo'), {
+    provider: 'codex',
+    model: 'magpie-sonnet-4.5',
+    effort: 'high',
+    permissionMode: null,
+  });
+  // The default service's gateway listing is read, not its native catalog.
+  assert.deepEqual(directory.calls, ['list', 'models:gateway:gateway']);
 });
 
 test('an inherited model the default service no longer lists falls back to the composer default', async () => {
@@ -780,6 +803,31 @@ test('an inherited effort the catalog does not declare is dropped while the mode
     model: 'gpt-5.4',
     effort: null,
     permissionMode: null,
+  });
+});
+
+test('an unavailable gateway catalog keeps the inherited selection instead of downgrading it', async () => {
+  // The gateway is configured but did not return its listing, so verification
+  // cannot say the inherited model is gone. Clearing it here would silently
+  // reset the project default even though the model still exists.
+  const directory: ReturnType<typeof createCodexModelDirectory> = {
+    calls: [],
+    list: async () => createCodexModelDirectory({}).list(),
+    models: async () => {
+      throw new AppError('The configured gateway did not return its model catalog.', {
+        code: 'CODEX_MODEL_CATALOG_UNAVAILABLE', statusCode: 502,
+      });
+    },
+  };
+  const sessions = createSessionStore({ 'codex-1': 'magpie-sonnet-4.5' }, { 'codex-1': 'high' });
+  const { service } = createTestService({ sessions, codexModelProviders: directory });
+  service.setSessionPermissionMode('codex', 'codex-1', 'acceptEdits');
+
+  assert.deepEqual(await service.resolveProjectSelection('codex', '/repo'), {
+    provider: 'codex',
+    model: 'magpie-sonnet-4.5',
+    effort: 'high',
+    permissionMode: 'acceptEdits',
   });
 });
 
