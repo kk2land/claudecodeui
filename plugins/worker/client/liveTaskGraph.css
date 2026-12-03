@@ -158,7 +158,29 @@
   -webkit-line-clamp: 2;
 }
 
+.worker-task-graph-node-status-row {
+  display: flex;
+  max-width: 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.worker-task-graph-node-status-row .worker-role {
+  padding-inline: 4px;
+}
+
+.worker-task-graph-node-duration {
+  color: var(--worker-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
 .worker-task-graph-node-meta {
+  flex: 0 0 auto;
   max-width: 100%;
   overflow: hidden;
   color: var(--worker-muted);
@@ -213,6 +235,7 @@
   }
   .worker-task-graph-node-title { font-size: 17px; line-height: 1.2; }
   .worker-task-graph-node-meta { font-size: 13px; }
+  .worker-task-graph-node-duration { font-size: 12px; }
   .worker-task-graph-view .worker-badge { font-size: 13px; line-height: 1.3; }
   .worker-task-graph-view .worker-badge svg { width: 14px; height: 14px; }
 }
@@ -259,13 +282,16 @@
   line-height: 1.1;
 }
 
+.worker-task-graph-stage-vertical .worker-task-graph-node-duration {
+  font-size: 10px;
+}
+
 .worker-task-graph-stage-vertical .worker-task-graph-status-long svg {
   display: none;
 }
 
 .worker-task-graph-stage-vertical .worker-task-graph-node-meta {
   display: flex;
-  flex: 0 0 auto;
   flex-wrap: wrap;
   width: 100%;
   align-items: center;

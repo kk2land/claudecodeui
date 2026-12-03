@@ -1326,6 +1326,7 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
                 workers={liveOverview ? liveOverview.workers : []}
                 onOpen={openTarget}
                 currentProject={context.project}
+                now={now}
               />
             ) : liveOverview ? (
               <WorkerLive

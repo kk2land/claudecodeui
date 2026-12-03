@@ -5,10 +5,11 @@ import type {
   WorkerRecord,
   WorkerStatus,
   WorkerTaskGraphItem,
+  WorkerTaskRole,
   WorkerTaskSummary,
   WorkerType,
 } from "../shared/contracts.js";
-import { STATUS_LABELS, TYPE_LABELS, shortId } from "./format.js";
+import { STATUS_LABELS, TASK_ROLE_LABELS, TYPE_LABELS, elapsedSeconds, formatDuration, shortId } from "./format.js";
 import { layoutLiveTasks, type LiveTaskLayoutMode } from "./liveTaskGraphLayout.js";
 import { displayTaskName, isActiveWorker } from "./overview.js";
 import { taskStatus as ledgerTaskStatus } from "./taskPanel.js";
@@ -25,7 +26,10 @@ type Node = {
   id: string;
   name: string;
   engine: WorkerType | null;
+  taskRole?: WorkerTaskRole;
   status: Status;
+  running: boolean;
+  startedAt: string | null;
   dependsOn: string[];
   target: LiveTaskTarget;
 };
@@ -128,13 +132,17 @@ function graphData(
       if (task.runStatus) runStatuses.set(key, task.runStatus);
     }
     const group = groupFor(task.projectId, task.parentSessionId);
+    const actualStatus = worker?.latestRun?.status ?? task.runStatus;
     group.plans.add(task.planId);
     group.nodes.push({
       key: taskKey(task.projectId, task.parentSessionId, task.taskId),
       id: task.taskId,
       name: task.taskName,
       engine: task.engine ?? worker?.type ?? null,
-      status: taskStatus(task, worker?.latestRun?.status ?? task.runStatus),
+      taskRole: worker?.taskRole,
+      status: taskStatus(task, actualStatus),
+      running: task.status === "running" && actualStatus === "running",
+      startedAt: worker?.latestRun?.startedAt ?? task.startedAt,
       dependsOn: task.dependsOn,
       target: { kind: "task", task },
     });
@@ -149,7 +157,10 @@ function graphData(
       id: worker.id,
       name: displayTaskName(worker, run),
       engine: worker.type,
+      taskRole: worker.taskRole,
       status: runStatus(run.status),
+      running: run.status === "running",
+      startedAt: run.startedAt,
       dependsOn: [],
       target: { kind: "worker", workerId: worker.id, runId: run.id },
     });
@@ -175,11 +186,12 @@ function graphData(
   return { layouts, running };
 }
 
-export function LiveTaskGraph({ tasks, workers, onOpen, currentProject }: {
+export function LiveTaskGraph({ tasks, workers, onOpen, currentProject, now }: {
   tasks: WorkerTaskGraphItem[];
   workers: WorkerRecord[];
   onOpen: (target: LiveTaskTarget) => void;
   currentProject?: { name: string; path: string } | null;
+  now: number;
 }) {
   const graphContainer = useRef<HTMLDivElement>(null);
   const graphHeading = useRef<HTMLElement>(null);
@@ -282,6 +294,9 @@ export function LiveTaskGraph({ tasks, workers, onOpen, currentProject }: {
                       const repeated = repeatedNames.has(node.name);
                       const engine = node.engine ? TYPE_LABELS[node.engine]
                         : node.target.kind === "task" && !node.target.task.workerId ? "待分配" : "—";
+                      const roleLabel = node.taskRole ? TASK_ROLE_LABELS[node.taskRole] : null;
+                      const elapsed = node.running && node.startedAt
+                        ? elapsedSeconds(node.startedAt, null, now) : null;
                       return (
                         <button
                           type="button"
@@ -290,12 +305,18 @@ export function LiveTaskGraph({ tasks, workers, onOpen, currentProject }: {
                           key={key}
                           data-graph-key={key}
                           aria-label={"查看任务 " + node.name + (multipleScopes ? " · 项目 " + group.projectId + " · 会话 " + group.parentSessionId : "")}
-                          aria-description={"任务编号 " + node.id + " · 执行引擎 " + engine}
+                          aria-description={"任务编号 " + node.id + " · 执行引擎 " + engine + (roleLabel ? " · 任务角色 " + roleLabel : "")}
                           title={node.name + (multipleScopes ? " · 项目 " + group.projectId + " · 会话 " + group.parentSessionId : "")}
                           onClick={() => onOpen(node.target)}
                         >
                           <span className="worker-task-graph-node-title">{node.name}</span>
-                          <StatusPill status={node.status} />
+                          <span className="worker-task-graph-node-status-row">
+                            <StatusPill status={node.status} />
+                            {elapsed === null ? null : (
+                              <span className="worker-task-graph-node-duration">{formatDuration(elapsed)}</span>
+                            )}
+                            {roleLabel ? <span className="worker-role">{roleLabel}</span> : null}
+                          </span>
                           <span className={"worker-task-graph-node-meta" + (repeated ? " worker-task-graph-node-meta-repeated" : "")} title={node.id}>
                             <span className="worker-task-graph-node-id">
                               {vertical || repeated ? node.id : shortId(node.id)}

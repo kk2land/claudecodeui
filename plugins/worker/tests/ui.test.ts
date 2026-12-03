@@ -1220,6 +1220,76 @@ test("worker task graph: the live ledger renders its dependency graph and a wait
   }
 });
 
+test("worker task graph: running cards show roles and update elapsed time every tick", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const realNow = Date.now;
+  const base = realNow();
+  const linked = graphTask({
+    taskId: "T-20", taskName: "关联运行", status: "running",
+    workerId: "worker-20", runId: "run-20", engine: "pi", runStatus: "running",
+    startedAt: new Date(base - 10_000).toISOString(),
+  });
+  const fallback = graphTask({
+    taskId: "T-21", taskName: "账本回落", status: "running",
+    workerId: null, runId: null, engine: null, runStatus: "running",
+    startedAt: new Date(base - 65_000).toISOString(),
+  });
+  const queued = graphTask({
+    taskId: "T-22", taskName: "排队任务", status: "running",
+    workerId: null, runId: null, engine: null, runStatus: "queued",
+    startedAt: new Date(base - 20_000).toISOString(),
+  });
+  const missingStart = graphTask({
+    taskId: "T-23", taskName: "缺少开始时间", status: "running",
+    workerId: null, runId: null, engine: null, runStatus: "running",
+    startedAt: null,
+  });
+  const linkedWorker = worker({
+    id: "worker-20", type: "pi", configId: "pi-default", configName: "Pi default",
+    taskRole: "development",
+    taskName: linked.taskName, latestRun: run({
+      id: "run-20", workerId: "worker-20", taskName: linked.taskName, status: "running",
+      startedAt: new Date(base - 130_000).toISOString(),
+    }),
+  });
+  const standaloneWorker = worker({
+    id: "worker-21", type: "pi", configId: "pi-default", configName: "Pi default",
+    taskRole: "testing",
+    taskName: "独立运行", latestRun: run({
+      id: "run-21", workerId: "worker-21", taskName: "独立运行", status: "running",
+      startedAt: new Date(base - 30_000).toISOString(),
+    }),
+  });
+  const mounted = await mountPlugin({
+    state: () => snapshot({
+      workers: [linkedWorker, standaloneWorker],
+      liveTasks: [linked, fallback, queued, missingStart],
+    }),
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "运行中的任务")), "任务图");
+    const duration = (id: string) =>
+      textOf(graphCard(mounted.container, id).querySelector(".worker-task-graph-node-duration"));
+
+    assert.match(duration(linked.taskId), /^2分1\d秒$/, "优先使用匹配运行的实际开始时间");
+    assert.match(duration(fallback.taskId), /^1分\d+秒$/, "没有 Worker 时回落账本时间");
+    assert.match(duration(standaloneWorker.id), /^\d+秒$/, "独立运行也显示时长");
+    assert.equal(duration(queued.taskId), "", "排队任务不显示时长");
+    assert.equal(duration(missingStart.taskId), "", "缺少开始时间不显示时长");
+    assert.equal(textOf(graphCard(mounted.container, linked.taskId).querySelector(".worker-role")), "开发");
+    assert.equal(textOf(graphCard(mounted.container, standaloneWorker.id).querySelector(".worker-role")), "测试");
+    assert.equal(graphCard(mounted.container, fallback.taskId).querySelector(".worker-role"), null);
+
+    Date.now = () => base + 60_000;
+    t.mock.timers.tick(1000);
+    Date.now = realNow;
+    await waitFor(() => duration(linked.taskId) === "3分10秒", "时长随每秒 tick 更新");
+  } finally {
+    Date.now = realNow;
+    mounted.unmount();
+  }
+});
+
 test("worker task graph: returning from a task restores focus and scroll", async () => {
   const task = graphTask({
     taskId: "T-10", taskName: "同一任务", status: "running",
@@ -3642,6 +3712,10 @@ test("DOM: overview cards, queued rows and finished history use the engine label
     await waitFor(
       () => textOf(mounted.container).includes("Antigravity 任务"),
       "活跃卡片",
+    );
+    await waitFor(
+      () => textOf(mounted.container).includes("Codex 任务"),
+      "已结束历史",
     );
     const text = textOf(mounted.container);
     assert.equal(text.includes("DSH 任务"), false, "no legacy DSH row is rendered");
