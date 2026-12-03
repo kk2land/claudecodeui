@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   workerApi,
+  type WorkerApi,
   type WorkerDetail,
   type WorkerHost,
   type WorkerPluginContext,
@@ -28,7 +29,12 @@ import {
   type WorkerOverviewSnapshot,
 } from "./overview.js";
 import { SettingsView } from "./settings.js";
-import { TaskDetailLoader, TaskPanel, taskStatus } from "./taskPanel.js";
+import {
+  TaskAcceptance,
+  TaskDetailBody,
+  TaskDetailLoader,
+  taskStatus,
+} from "./taskPanel.js";
 import {
   STATUS_LABELS,
   TYPE_LABELS,
@@ -41,6 +47,7 @@ import {
   effectiveScope,
   formatDuration,
   formatTokens,
+  matchesScope,
   scopeQuery,
   type WorkerScope,
 } from "./format.js";
@@ -429,7 +436,7 @@ function RecoverForm({
   );
 }
 
-function DetailView({
+function RunDetailView({
   api,
   host,
   detail,
@@ -442,16 +449,13 @@ function DetailView({
   onNotice,
   busy,
   initialRunId,
-  backLabel,
 }: {
   api: ReturnType<typeof workerApi>;
   host: WorkerHost;
   detail: WorkerDetail;
   settings: WorkerSettings;
   now: number;
-  onBack(): void;
-  /** Opened from a task page: the same button returns to that task, so it says so. */
-  backLabel: string;
+  onBack?: () => void;
   onCancel(): void;
   onCleanup(): void;
   onError(message: string): void;
@@ -469,20 +473,30 @@ function DetailView({
     : (runs.find((item) => item.id === worker.latestRun?.id) ??
       runs[runs.length - 1] ??
       null);
+  if (!onBack && !run)
+    return <p className="worker-muted">该次运行已不可用。</p>;
   const status = run?.status ?? "queued";
+  const Heading = onBack ? "header" : "div";
   return (
     <>
-      <button className="worker-back" onClick={onBack}>
-        <ArrowLeft size={14} /> {backLabel}
-      </button>
-      <header className="worker-heading">
-        <div>
-          <h2>{displayTaskName(worker, run)}</h2>
-          <p>
-            {worker.projectId} · 父会话 {worker.parentSessionId}
-          </p>
-        </div>
+      {onBack ? (
+        <button className="worker-back" onClick={onBack}>
+          <ArrowLeft size={14} /> 返回列表
+        </button>
+      ) : null}
+      <Heading className={onBack ? "worker-heading" : undefined}>
+        {onBack ? (
+          <div>
+            <h2>{displayTaskName(worker, run)}</h2>
+            <p>
+              {worker.projectId} · 父会话 {worker.parentSessionId}
+            </p>
+          </div>
+        ) : null}
         <div className="worker-actions">
+          {!onBack && run ? (
+            <span className="worker-muted">正在查看运行 {run.id} · 负责人 {worker.id}</span>
+          ) : null}
           <StatusBadge status={status} />
           <button
             className="worker-danger"
@@ -501,7 +515,7 @@ function DetailView({
             </button>
           ) : null}
         </div>
-      </header>
+      </Heading>
       <details className="worker-detail-info">
         <summary>
           <span className="worker-detail-info-title">任务与本次运行</span>
@@ -647,29 +661,124 @@ function DetailView({
   );
 }
 
+type RunDetailControls = {
+  api: WorkerApi;
+  host: WorkerHost;
+  settings: WorkerSettings | null;
+  now: number;
+  busy: boolean;
+  onCancel(worker: WorkerRecord, refresh: () => Promise<void>): void;
+  onCleanup(workerId: string, refresh: () => Promise<void>): void;
+  onError(message: string): void;
+  onNotice(message: string): void;
+};
+
+function RunDetail({
+  workerId,
+  runId,
+  opening,
+  taskScope,
+  onBack,
+  ...controls
+}: RunDetailControls & {
+  workerId: string;
+  runId: string | null;
+  opening?: number;
+  taskScope?: Pick<WorkerTaskSummary, "projectId" | "parentSessionId">;
+  onBack?: () => void;
+}) {
+  const { api, settings, onCancel, onCleanup } = controls;
+  const { projectId, parentSessionId } = taskScope ?? {};
+  const [detail, setDetail] = useState<WorkerDetail | null>(null);
+  const [error, setError] = useState("");
+  const refresh = useRef(() => Promise.resolve());
+
+  useEffect(() => {
+    let live = true;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const load = async () => {
+      if (!live || inFlight) return;
+      inFlight = true;
+      try {
+        const data = await api.worker(workerId);
+        if (!live) return;
+        if (data.worker.id !== workerId || !matchesScope(data.worker, { projectId, parentSessionId }))
+          throw new Error("返回的 Worker 与所选任务不匹配。");
+        setDetail(data);
+        setError("");
+      } catch (caught) {
+        if (live) {
+          if (projectId !== undefined) setDetail(null);
+          setError(String(caught));
+        }
+      } finally {
+        inFlight = false;
+        if (live && document.visibilityState !== "hidden")
+          timer = setTimeout(() => void load(), 2000);
+      }
+    };
+    const reload = () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+      return load();
+    };
+    refresh.current = reload;
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void reload();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    void load();
+    return () => {
+      live = false;
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [api, workerId, projectId, parentSessionId]);
+
+  if (!detail || !settings)
+    return (
+      <p className="worker-muted">
+        {error && taskScope ? "无法读取该次运行：" + error : error || "正在读取运行详情…"}
+      </p>
+    );
+
+  return (
+    <RunDetailView
+      {...controls}
+      key={JSON.stringify([runId, opening])}
+      detail={detail}
+      settings={settings}
+      initialRunId={runId}
+      onBack={onBack}
+      onCancel={() => onCancel(detail.worker, refresh.current)}
+      onCleanup={() => onCleanup(detail.worker.id, refresh.current)}
+    />
+  );
+}
+
 /**
- * One ledger task on its own page, reachable from both the graph/table and the paged ledger.
+ * Shows a task graph entry and its linked run on the same page.
  * The task identity comes from the opened row; the live graph row supplies the scalars that can
  * change without a version bump, and the loader's verified response feeds the header and body.
  */
 function TaskDetailView({
-  api,
   task,
   live,
   workers,
   onBack,
-  onOpenRun,
+  runControls,
 }: {
-  api: ReturnType<typeof workerApi>;
   task: WorkerTaskSummary;
   live: WorkerTaskGraphItem | null;
   workers: WorkerRecord[];
   onBack(): void;
-  onOpenRun(workerId: string, runId: string): void;
+  runControls: RunDetailControls;
 }) {
-  const [loaded, setLoaded] = useState<{
-    revision: string;
-    summary: WorkerTaskSummary;
+  const [attempt, setAttempt] = useState<{
+    workerId: string;
+    runId: string;
+    opening: number;
   } | null>(null);
   const revision = JSON.stringify([
     live ? "open" : "closed",
@@ -682,74 +791,82 @@ function TaskDetailView({
     live?.dependsOn.join(",") ?? "",
     live?.runStatus ?? "",
   ]);
-  // A loaded summary belongs to the revision it answered: once the live row moves on, the header
-  // reads the fresh live scalars instead of the previous version or run while the next detail
-  // request is in flight. When acceptance/abandon/retention removes the live row, keep the last
-  // summary loaded for this same task, never one from another scope, until the final read lands.
-  const loadedForTask =
-    loaded &&
-    loaded.summary.projectId === task.projectId &&
-    loaded.summary.parentSessionId === task.parentSessionId &&
-    loaded.summary.planId === task.planId &&
-    loaded.summary.taskId === task.taskId
-      ? loaded
-      : null;
-  const summary =
-    loadedForTask?.revision === revision
-      ? loadedForTask.summary
-      : (live ?? loadedForTask?.summary ?? task);
-  const status = taskStatus(summary);
-  const worker = summary.workerId
-    ? workers.find(
-        (item) =>
-          item.id === summary.workerId &&
-          item.projectId === summary.projectId &&
-          item.parentSessionId === summary.parentSessionId,
-      )
-    : undefined;
 
   return (
-    <section
-      className="worker-task-page"
-      aria-label={"任务详情 " + summary.taskId}
-    >
-      <button className="worker-back" onClick={onBack}>
-        <ArrowLeft size={14} /> 返回列表
-      </button>
-      <header className="worker-heading">
-        <div>
-          <h2>{summary.taskName}</h2>
-          <p>
-            {summary.projectId} · 父会话 {summary.parentSessionId}
-          </p>
-        </div>
-        <div className="worker-actions">
-          <span className={"worker-status worker-tone-" + status.tone}>
-            {status.label}
-          </span>
-        </div>
-      </header>
-      <p className="worker-task-meta">
-        <span>任务 {summary.taskId}</span>
-        <span>版本 {summary.version}</span>
-        <span>计划 {summary.planId}</span>
-        {summary.workerId ? <span>负责人 {summary.workerId}</span> : null}
-        {summary.runId ? <span>运行 {summary.runId}</span> : null}
-        {live?.runStatus ? (
-          <span>运行状态 {STATUS_LABELS[live.runStatus]}</span>
-        ) : null}
-      </p>
-      <TaskDetailLoader
-        api={api}
-        task={live ?? task}
-        revision={revision}
-        worker={worker}
-        onDetail={(value, answeredRevision) =>
-          setLoaded({ revision: answeredRevision, summary: value.summary })
-        }
-        onOpenRun={onOpenRun}
-      />
-    </section>
+    <TaskDetailLoader api={runControls.api} task={live ?? task} revision={revision}>
+      {({ detail, lastDetail, feedback }) => {
+        const verified = lastDetail?.summary;
+        const summary = detail?.summary ?? live ?? verified ?? task;
+        const status = taskStatus(summary);
+        const current = verified && verified.workerId === summary.workerId && verified.runId === summary.runId
+          ? verified : null;
+        const selected = attempt && lastDetail?.attempts.some(
+          (item) => item.workerId === attempt.workerId && item.runId === attempt.runId,
+        ) ? attempt : null;
+        const target = selected ?? current;
+        const runStatus = live && live.workerId === summary.workerId && live.runId === summary.runId
+          ? live.runStatus : null;
+        const worker = workers.find((item) => item.id === summary.workerId && matchesScope(item, summary));
+        return (
+          <section className="worker-task-page" aria-label={"任务详情 " + summary.taskId}>
+            <button className="worker-back" onClick={onBack}>
+              <ArrowLeft size={14} /> 返回列表
+            </button>
+            <header className="worker-heading">
+              <div>
+                <h2>{summary.taskName}</h2>
+                <p>{summary.projectId} · 父会话 {summary.parentSessionId}</p>
+              </div>
+              <span className={"worker-status worker-tone-" + status.tone}>
+                {status.label}
+              </span>
+            </header>
+            <p className="worker-task-meta">
+              <span>任务 {summary.taskId}</span>
+              <span>版本 {summary.version}</span>
+              <span>计划 {summary.planId}</span>
+              {summary.workerId ? <span>负责人 {summary.workerId}</span> : null}
+              {summary.runId ? <span>运行 {summary.runId}</span> : null}
+              {runStatus ? <span>运行状态 {STATUS_LABELS[runStatus]}</span> : null}
+            </p>
+            {detail ? <TaskAcceptance detail={detail} /> : feedback}
+            {lastDetail ? (
+              <details className="worker-task-report" open={!current?.workerId || !current.runId}>
+                <summary>任务记录与历史尝试</summary>
+                {detail ? (
+                  <TaskDetailBody
+                    detail={detail}
+                    worker={worker}
+                    onOpenRun={(workerId, runId) => setAttempt((previous) => ({
+                      workerId,
+                      runId,
+                      opening: (previous?.opening ?? 0) + 1,
+                    }))}
+                  />
+                ) : null}
+              </details>
+            ) : null}
+            {selected ? (
+              <div className="worker-actions">
+                <button className="worker-link" onClick={() => setAttempt(null)}>
+                  {current?.workerId && current.runId ? "查看当前运行" : "仅查看任务信息"}
+                </button>
+              </div>
+            ) : null}
+            {target?.workerId && target.runId ? (
+              <RunDetail
+                {...runControls}
+                key={target.workerId}
+                workerId={target.workerId}
+                runId={target.runId}
+                opening={selected?.opening}
+                taskScope={summary}
+              />
+            ) : null}
+          </section>
+        );
+      }}
+    </TaskDetailLoader>
   );
 }
 
@@ -776,16 +893,11 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectionContext, setSelectionContext] = useState("");
   const [task, setTask] = useState<WorkerTaskSummary | null>(null);
-  // A worker opened from a task page returns to that task, not to the list.
-  const [detailOrigin, setDetailOrigin] = useState<"list" | "task">("list");
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollMemory = useRef<Record<string, number>>({});
   const pendingScroll = useRef<number | null>(null);
-  // The graph node or ledger row that opened the task page, so returning by its
-  // explicit button restores keyboard focus to that same entry instead of dropping it on body.
+  // Restore focus to the graph entry that opened the task page.
   const listFocus = useRef<HTMLElement | null>(null);
-  const [detail, setDetail] = useState<WorkerDetail | null>(null);
-  const [detailError, setDetailError] = useState("");
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
   const signature = contextSignature(context);
@@ -806,9 +918,6 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
     setSelectedId(null);
     setSelectedRunId(null);
     setTask(null);
-    setDetailOrigin("list");
-    setDetail(null);
-    setDetailError("");
     setView("list");
     scrollMemory.current = {};
     pendingScroll.current = null;
@@ -906,43 +1015,6 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, queryKey]);
 
-  useEffect(() => {
-    if (!selectedId || selectionContext !== signature) return;
-    let live = true;
-    let inFlight = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const load = async () => {
-      if (!live || inFlight) return;
-      inFlight = true;
-      try {
-        const data = await api.worker(selectedId);
-        if (live) {
-          setDetail(data);
-          setDetailError("");
-        }
-      } catch (caught) {
-        if (live) setDetailError(String(caught));
-      } finally {
-        inFlight = false;
-        if (live && document.visibilityState !== "hidden")
-          timer = setTimeout(() => void load(), 2000);
-      }
-    };
-    const onVisibility = () => {
-      if (document.visibilityState !== "visible") return;
-      if (timer) clearTimeout(timer);
-      timer = null;
-      void load();
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    void load();
-    return () => {
-      live = false;
-      if (timer) clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [api, selectedId, selectionContext, signature]);
-
   const liveOverview = snapshotKey === queryKey ? overview : null;
   const settings = liveOverview?.settings ?? null;
   const loading = !liveOverview && !error;
@@ -965,24 +1037,10 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
     }
   };
 
-  const refreshDetail = async (workerId: string) => {
-    try {
-      setDetail(await api.worker(workerId));
-    } catch (caught) {
-      setDetailError(String(caught));
-    }
-  };
-
-  const openWorker = (
-    workerId: string,
-    runId: string | null,
-    origin: "list" | "task" = "list",
-  ) => {
+  const openWorker = (workerId: string, runId: string | null) => {
     setSelectedId(workerId);
     setSelectedRunId(runId);
     setSelectionContext(signature);
-    setDetail(null);
-    setDetailOrigin(origin);
     go("detail");
   };
 
@@ -991,24 +1049,38 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
     listFocus.current =
       active && rootRef.current?.contains(active) ? active : null;
     setTask(task);
+    setSelectionContext(signature);
     go("task");
   };
 
-  // The graph and its table share this entry point; a worker target keeps the existing detail
-  // and log views, while a ledger task opens its own page even with no worker/run at all.
   const openTarget = (target: LiveTaskTarget) => {
     if (target.kind === "worker") openWorker(target.workerId, target.runId);
     else openTask(target.task);
   };
 
-  const cancelWorker = (worker: WorkerRecord) =>
+  const cancelWorker = (worker: WorkerRecord, refresh?: () => Promise<void>) =>
     void operate(
       async () => {
         await api.cancel({ workerIds: [worker.id] });
-        if (selectedId === worker.id) await refreshDetail(worker.id);
+        await refresh?.();
       },
       "已请求取消 " + displayTaskName(worker, worker.latestRun),
     );
+
+  const runControls: RunDetailControls = {
+    api,
+    host,
+    settings,
+    now,
+    busy,
+    onCancel: cancelWorker,
+    onCleanup: (workerId, refresh) => void operate(async () => {
+      await api.cleanup(workerId);
+      await refresh();
+    }, "worktree 已清理；分支、会话与日志保留"),
+    onError: setError,
+    onNotice: setMessage,
+  };
 
   const stopSession = () => {
     if (!context.session || !context.project) return;
@@ -1118,71 +1190,47 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
         )
       ) : null}
       {view === "detail" && selectedId && selectionContext === signature ? (
-        detail && detail.worker.id === selectedId && settings ? (
-          <DetailView
-            key={selectedId + ":" + (selectedRunId ?? "")}
-            api={api}
-            host={host}
-            detail={detail}
-            settings={settings!}
-            now={now}
-            busy={busy}
-            initialRunId={selectedRunId}
-            backLabel={detailOrigin === "task" ? "返回任务" : "返回列表"}
-            onBack={() => {
-              const toTask = detailOrigin === "task" && task;
-              setSelectedId(null);
-              setSelectedRunId(null);
-              setDetail(null);
-              setDetailOrigin("list");
-              go(toTask ? "task" : "list");
-            }}
-            onCancel={() => cancelWorker(detail.worker)}
-            onCleanup={() =>
-              void operate(async () => {
-                await api.cleanup(detail.worker.id);
-                await refreshDetail(detail.worker.id);
-              }, "worktree 已清理；分支、会话与日志保留")
-            }
-            onError={setError}
-            onNotice={setMessage}
-          />
-        ) : (
-          <p className="worker-muted">{detailError || "正在读取任务详情…"}</p>
-        )
+        <RunDetail
+          {...runControls}
+          key={selectedId}
+          workerId={selectedId}
+          runId={selectedRunId}
+          onBack={() => {
+            setSelectedId(null);
+            setSelectedRunId(null);
+            go("list");
+          }}
+        />
       ) : null}
-      {view === "task" ? (
-        task ? (
-          <TaskDetailView
-            key={JSON.stringify([
-              task.projectId,
-              task.parentSessionId,
-              task.taskId,
-            ])}
-            api={api}
-            task={task}
-            live={
-              liveOverview?.liveTasks?.find(
-                (item) =>
-                  item.projectId === task.projectId &&
-                  item.parentSessionId === task.parentSessionId &&
-                  item.taskId === task.taskId,
-              ) ?? null
-            }
-            workers={
-              liveOverview
-                ? [
-                    ...liveOverview.workers,
-                    ...(liveOverview.finished?.items ?? []),
-                  ]
-                : []
-            }
-            onBack={() => go("list")}
-            onOpenRun={(workerId, runId) => openWorker(workerId, runId, "task")}
-          />
-        ) : (
-          <p className="worker-muted">未选择任务。</p>
-        )
+      {view === "task" && task && selectionContext === signature ? (
+        <TaskDetailView
+          key={JSON.stringify([
+            task.projectId,
+            task.parentSessionId,
+            task.planId,
+            task.taskId,
+          ])}
+          task={task}
+          live={
+            liveOverview?.liveTasks?.find(
+              (item) =>
+                item.projectId === task.projectId &&
+                item.parentSessionId === task.parentSessionId &&
+                item.planId === task.planId &&
+                item.taskId === task.taskId,
+            ) ?? null
+          }
+          workers={
+            liveOverview
+              ? [
+                  ...liveOverview.workers,
+                  ...(liveOverview.finished?.items ?? []),
+                ]
+              : []
+          }
+          onBack={() => go("list")}
+          runControls={runControls}
+        />
       ) : null}
       <div className="worker-list-view" hidden={view !== "list"}>
         <>
@@ -1265,9 +1313,6 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
               <span className="worker-muted">
                 {loading ? "正在读取…" : "每 2 秒刷新"}
               </span>
-              <a className="worker-link" href="#worker-task-ledger">
-                查看持久化任务
-              </a>
             </div>
             {!context.project ? (
               <p className="worker-hint">
@@ -1322,26 +1367,6 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
               }}
             />
           ) : null}
-          <TaskPanel
-            key={JSON.stringify([
-              signature,
-              query.projectId,
-              query.parentSessionId,
-            ])}
-            api={api}
-            query={query}
-            workers={
-              liveOverview
-                ? [
-                    ...liveOverview.workers,
-                    ...(liveOverview.finished?.items ?? []),
-                  ]
-                : []
-            }
-            onOpenRun={(workerId, runId) => openWorker(workerId, runId)}
-            onOpenTask={taskLayout ? openTask : undefined}
-            active={view === "list"}
-          />
           <footer className="worker-footer">
             <span>
               <PlugZap size={13} /> 并发键 (父会话, 项目, 配置)：

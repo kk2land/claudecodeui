@@ -581,6 +581,10 @@
   overflow: auto;
   overflow-anchor: none;
 }
+.worker-console .worker-conv-host > *,
+.worker-console .worker-conv-scroll > * {
+  zoom: 0.8;
+}
 .worker-conv-list {
   display: flex;
   flex-direction: column;
@@ -1593,21 +1597,6 @@
   margin: 0;
   padding: 10px 12px;
 }
-.worker-tasks-scroll {
-  max-height: 440px;
-}
-.worker-task-table {
-  min-width: 720px;
-}
-.worker-task-table th {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-}
-.worker-task-detail-row td {
-  max-width: none;
-  background: var(--worker-softer);
-}
 .worker-task-detail {
   display: grid;
   gap: 8px;
@@ -1634,11 +1623,6 @@
   border-radius: 8px;
   background: var(--worker-bg);
   overflow-wrap: anywhere;
-}
-.worker-task-more {
-  display: flex;
-  gap: 8px;
-  padding: 10px 12px;
 }
 .worker-task-report summary {
   color: var(--worker-blue);
@@ -1753,7 +1737,9 @@
 .worker-task-page {
   display: flex;
   flex-direction: column;
+  flex: 1;
   gap: 12px;
+  min-height: 0;
   min-width: 0;
 }
 .worker-task-meta {
@@ -1769,16 +1755,6 @@
   color: var(--worker-muted);
   font-size: 12px;
   overflow-wrap: anywhere;
-}
-.worker-task-row {
-  cursor: pointer;
-}
-.worker-task-row:hover td {
-  background: var(--worker-softer);
-}
-.worker-task-row:focus-visible {
-  outline: 2px solid var(--worker-blue);
-  outline-offset: -2px;
 }
 .worker-breadcrumb {
   display: flex;
@@ -1798,12 +1774,6 @@
   color: var(--worker-ink);
   font-weight: 500;
 }
-.worker-task-open {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-
 /* The graph-first task page follows the design's compact scope bar: the active scope is a solid
    cobalt chip, not the neutral white pill used by the older overview page. */
 .worker-task-screen .worker-segment {

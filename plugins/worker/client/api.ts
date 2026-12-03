@@ -17,7 +17,6 @@ import type {
   WorkerCancelInput,
   WorkerStateQuery,
   WorkerTaskDetail,
-  WorkerTaskPage,
   WorkerTaskSummary,
 } from "../shared/contracts.js";
 import type {
@@ -74,13 +73,6 @@ export type WorkerDetail = {
   runs: WorkerRun[];
 };
 
-function taskScope(query: WorkerStateQuery): URLSearchParams {
-  const params = new URLSearchParams();
-  if (query.projectId) params.set("projectId", query.projectId);
-  if (query.parentSessionId) params.set("parentSessionId", query.parentSessionId);
-  return params;
-}
-
 function statePath(query: WorkerStateQuery, view: "overview"): string {
   const params = new URLSearchParams({ view });
   if (query.projectId) params.set("projectId", query.projectId);
@@ -123,17 +115,11 @@ export function workerApi(host: WorkerHost) {
         "GET",
         historyPath(kind, cursor, query),
       ),
-    tasks: (query: WorkerStateQuery, cursor: string | null = null) => {
-      const params = taskScope(query);
-      if (cursor) params.set("cursor", cursor);
-      params.set("limit", "25");
-      return request<WorkerTaskPage<WorkerTaskSummary>>(
-        "GET", "/tasks?" + params.toString(),
-      );
-    },
     task: (task: Pick<WorkerTaskSummary, "projectId" | "parentSessionId" | "taskId">) => {
       // An all/project view may contain the same taskId in several parent sessions.
-      const params = taskScope(task);
+      const params = new URLSearchParams();
+      if (task.projectId) params.set("projectId", task.projectId);
+      if (task.parentSessionId) params.set("parentSessionId", task.parentSessionId);
       return request<WorkerTaskDetail>(
         "GET",
         "/tasks/" + encodeURIComponent(task.taskId) + "?" + params.toString(),
