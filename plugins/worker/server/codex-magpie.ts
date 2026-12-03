@@ -18,9 +18,6 @@ import { StringDecoder } from "node:string_decoder";
 
 /** Thread source claimed by worker-created threads; any other source is rejected. */
 const THREAD_SOURCE = "cloudcli_worker_codex_magpie";
-/** Fresh and resumed threads get identical permission boundaries; never host defaults. */
-const THREAD_SANDBOX = "workspace-write";
-const THREAD_APPROVAL_POLICY = "never";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_TURN_START_TIMEOUT_MS = 120_000;
@@ -859,8 +856,6 @@ export class CodexMagpieProcess {
         cwd: input.cwd,
         threadSource: THREAD_SOURCE,
         ephemeral: false,
-        sandbox: THREAD_SANDBOX,
-        approvalPolicy: THREAD_APPROVAL_POLICY,
         ...(input.model ? { model: input.model } : {}),
       }),
     );
@@ -875,8 +870,6 @@ export class CodexMagpieProcess {
     const params = {
       threadId: sessionId,
       cwd: input.cwd,
-      sandbox: THREAD_SANDBOX,
-      approvalPolicy: THREAD_APPROVAL_POLICY,
       ...(input.model ? { model: input.model } : {}),
     };
     // A just-unsubscribed thread answers "still closing"; retry briefly instead of failing.

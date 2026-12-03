@@ -177,8 +177,11 @@ test("新线程校验 threadSource 后执行一轮并回报累计 usage", async 
   assert.deepEqual(order.slice(0, 2), ["initialize", "initialized"]);
   assert.equal(order.indexOf("thread/start") < order.indexOf("turn/start"), true);
   const start = requests.find((request) => request.method === "thread/start");
-  assert.equal(paramsOf(start).threadSource, "cloudcli_worker_codex_magpie");
-  assert.equal(paramsOf(start).ephemeral, false);
+  const startParams = paramsOf(start);
+  assert.equal(startParams.threadSource, "cloudcli_worker_codex_magpie");
+  assert.equal(startParams.ephemeral, false);
+  assert.equal(startParams.sandbox, undefined);
+  assert.equal(startParams.approvalPolicy, undefined);
   const turnStart = requests.find((request) => request.method === "turn/start");
   const turnParams = paramsOf(turnStart);
   assert.equal(turnParams.threadId, "thread-1");
@@ -216,10 +219,10 @@ test("续接线程沿用原 ID 并回报会话累计 usage", async (t) => {
   const names = methods(requests);
   assert.equal(names.includes("thread/start"), false);
   const resume = requests.find((request) => request.method === "thread/resume");
-  assert.equal(paramsOf(resume).threadId, "thread-existing");
-  // A cold resume falling back to host defaults could demand interactive approval.
-  assert.equal(paramsOf(resume).sandbox, "workspace-write");
-  assert.equal(paramsOf(resume).approvalPolicy, "never");
+  const resumeParams = paramsOf(resume);
+  assert.equal(resumeParams.threadId, "thread-existing");
+  assert.equal(resumeParams.sandbox, undefined);
+  assert.equal(resumeParams.approvalPolicy, undefined);
   const turnStart = requests.find((request) => request.method === "turn/start");
   assert.equal(paramsOf(turnStart).threadId, "thread-existing");
 
