@@ -4,6 +4,10 @@ import type { Request, Response } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { WorkerService } from "./service.js";
 import { createWorkerMcpServer, uiError } from "./mcp.js";
+import {
+  parseTaskDetailQuery,
+  parseTaskPanelQuery,
+} from "./tasks.js";
 import type {
   WorkerIpcAction,
   WorkerIpcRequest,
@@ -59,6 +63,24 @@ const route =
       res.status(failure.status).json(failure.body);
     }
   };
+
+// Task-graph panel routes share the WorkerService ledger with the MCP task tools but stay
+// UI-only and are scoped by the explicit project/session query parameters.
+app.get(
+  "/tasks",
+  uiOnly,
+  route((req) => service.taskPanel(parseTaskPanelQuery(req.query))),
+);
+app.get(
+  "/tasks/:taskId",
+  uiOnly,
+  route((req) =>
+    service.taskPanelResult(
+      parseTaskDetailQuery(req.query),
+      String(req.params.taskId),
+    ),
+  ),
+);
 
 app.get(
   "/state",

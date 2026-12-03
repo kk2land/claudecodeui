@@ -33,7 +33,12 @@ type WorkerRow = { body: string; cleaned_at: string | null };
 type RunRow = { body: string };
 type OwnerRow = { body: string };
 type HistoryRow = { worker_body: string; run_body: string };
-type NotificationHistoryRow = { body: string; task_name: string };
+type NotificationHistoryRow = {
+  body: string;
+  task_name: string;
+  project_id: string | null;
+  parent_session_id: string | null;
+};
 type ActiveWorkerRow = { worker_body: string; run_body: string };
 type ConfigUsageRow = {
   configId: string;
@@ -110,6 +115,69 @@ export class WorkerStore {
         updated_at TEXT NOT NULL,
         PRIMARY KEY(parent_session_id, project_id)
       );
+      -- Task-ledger tables are additive and owned by server/task-ledger.ts. Rows keep the full
+      -- typed record in 'body'; only ordering/filter columns are projected for queries, matching
+      -- the existing plans/runs storage style. No foreign keys: attempts and original task text
+      -- must survive run-log retention. Every key starts with the owner scope.
+      CREATE TABLE IF NOT EXISTS task_ledger_plans (
+        parent_session_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        plan_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY(parent_session_id, project_id, plan_id)
+      );
+      CREATE TABLE IF NOT EXISTS task_ledger_tasks (
+        parent_session_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        plan_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        verification_key TEXT,
+        input_version TEXT,
+        run_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY(parent_session_id, project_id, task_id)
+      );
+      CREATE INDEX IF NOT EXISTS task_ledger_tasks_page
+        ON task_ledger_tasks(parent_session_id, project_id, status, created_at, task_id);
+      CREATE INDEX IF NOT EXISTS task_ledger_tasks_panel
+        ON task_ledger_tasks(parent_session_id, project_id, updated_at, task_id);
+      -- Panel pages order by the immutable creation time, globally and inside one owner scope, so
+      -- the keyset reads rows in page order instead of sorting every page. The older updated_at
+      -- and status/created_at indexes below stay for databases that already created them; the
+      -- panel reads the two indexes added here.
+      CREATE INDEX IF NOT EXISTS task_ledger_tasks_panel_scope
+        ON task_ledger_tasks(parent_session_id, project_id, created_at, task_id);
+      CREATE INDEX IF NOT EXISTS task_ledger_tasks_panel_created
+        ON task_ledger_tasks(created_at, parent_session_id, project_id, task_id);
+      CREATE INDEX IF NOT EXISTS task_ledger_tasks_verify
+        ON task_ledger_tasks(parent_session_id, project_id, plan_id, verification_key, input_version, status);
+      CREATE TABLE IF NOT EXISTS task_ledger_attempts (
+        parent_session_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        run_id TEXT,
+        status TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY(parent_session_id, project_id, task_id, version)
+      );
+      CREATE INDEX IF NOT EXISTS task_ledger_attempts_run
+        ON task_ledger_attempts(parent_session_id, project_id, run_id, updated_at);
+      CREATE TABLE IF NOT EXISTS task_ledger_submissions (
+        parent_session_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        result TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(parent_session_id, project_id, fingerprint)
+      );
       CREATE TABLE IF NOT EXISTS cooldowns (
         engine TEXT PRIMARY KEY,
         until INTEGER NOT NULL
@@ -138,6 +206,14 @@ export class WorkerStore {
 
   transaction<T>(work: () => T): T {
     return this.db.transaction(work)();
+  }
+
+  /**
+   * Private handle used by `server/task-ledger.ts`, which owns the ledger tables and statements.
+   * Callers must wrap multi-statement writes in `transaction` so a batch or CAS update is atomic.
+   */
+  taskDatabase(): Database.Database {
+    return this.db;
   }
 
   /** Reads the logical session's plan for WorkerService.context, independently of run history. */
@@ -524,7 +600,9 @@ export class WorkerStore {
             json_extract(r.body,'$.taskName'),
             json_extract(w.body,'$.taskName'),
             ''
-          ) AS task_name
+          ) AS task_name,
+          w.project_id AS project_id,
+          w.parent_session_id AS parent_session_id
         FROM notifications n
         LEFT JOIN workers w ON w.id = n.worker_id
         LEFT JOIN runs r ON r.id = n.run_id
@@ -535,7 +613,14 @@ export class WorkerStore {
       .all(...values) as NotificationHistoryRow[];
     const items = rows.slice(0, limit).map((row) => {
       const notification = JSON.parse(row.body) as WorkerHistoryNotification;
-      return { ...notification, taskName: row.task_name };
+      return {
+        ...notification,
+        taskName: row.task_name,
+        ...(row.project_id ? { projectId: row.project_id } : {}),
+        ...(row.parent_session_id
+          ? { parentSessionId: row.parent_session_id }
+          : {}),
+      };
     });
     return { items, hasMore: rows.length > limit };
   }

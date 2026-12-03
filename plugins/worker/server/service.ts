@@ -128,6 +128,35 @@ import type {
 import { WorkerFailure } from "./shared/index.js";
 import { WORKER_TASK_ROLES } from "../shared/task-roles.js";
 import type { WorkerTaskRole } from "../shared/task-roles.js";
+import { TaskLedger, TaskLedgerError } from "./task-ledger.js";
+import {
+  REPORT_FIELDS,
+  TaskDispatcher,
+  clipReport,
+  nextReportStart,
+  scopeOf as taskScopeOf,
+} from "./task-dispatch.js";
+import type {
+  TaskActiveWrite,
+  TaskStartBinding,
+  TaskStartSpec,
+} from "./task-dispatch.js";
+import type {
+  WorkerTaskDetail,
+  WorkerTaskPage,
+  WorkerTaskPanelQuery,
+  WorkerTaskResultQuery,
+  WorkerTaskResultSummary,
+  WorkerTaskScope,
+  WorkerTaskSnapshot,
+  WorkerTaskSnapshotQuery,
+  WorkerTaskSubmitInput,
+  WorkerTaskSubmitResult,
+  WorkerTaskSummary,
+  WorkerTaskUpdateInput,
+  WorkerTaskUpdateResult,
+} from "../shared/tasks.js";
+import type { WorkerTaskPanelFilter } from "./tasks.js";
 import {
   agyEffortConflict,
   agyIsClaudeModel,
@@ -247,6 +276,9 @@ export type WorkerServiceOptions = {
 export class WorkerService {
   readonly store: WorkerStore;
   readonly workspace: WorkspaceManager;
+  /** Task graph runtime shared by the MCP task tools and the UI panel. */
+  private readonly taskLedger: TaskLedger;
+  private readonly tasks: TaskDispatcher;
   private readonly environment: NodeJS.ProcessEnv;
   private readonly now: () => number;
   private readonly owners = new Map<string, RegisteredOwner>();
@@ -311,6 +343,34 @@ export class WorkerService {
       this.store.settings().acpIdleTimeoutSeconds;
     this.workspace = new WorkspaceManager(options.dataDirectory);
     this.now = options.now ?? Date.now;
+    // The ledger lives in the same SQLite database as workers/runs; the dispatcher only turns
+    // ledger decisions into Worker admissions and never writes task state itself.
+    this.taskLedger = new TaskLedger(this.store, { now: this.now });
+    this.tasks = new TaskDispatcher({
+      ledger: this.taskLedger,
+      now: this.now,
+      ownerFor: (scope) => this.taskOwner(scope),
+      workerFor: (workerId) => this.store.worker(workerId),
+      // Occupying runs are the existing record of who is writing where; a verification run
+      // consults it at admission so it never stamps an input a live writer is changing.
+      activeWrites: () => {
+        const writes: TaskActiveWrite[] = [];
+        for (const run of this.store.occupyingRuns()) {
+          const worker = this.store.worker(run.workerId);
+          if (!worker || worker.type === "dsh") continue;
+          writes.push({
+            runId: run.id,
+            projectId: worker.projectId,
+            cwd: worker.cwd,
+            paths: this.tasks.writeScope(worker),
+          });
+        }
+        return writes;
+      },
+      start: (owner, spec) => this.startTaskRun(owner, spec),
+      cancel: (runId, reason) => this.cancelTaskRun(runId, reason),
+      dispatch: () => void this.dispatch(),
+    });
     // Pi and AGY own lazy ACP processes; Codex Magpie owns a lazy app-server. None spawn here.
     this.reminderTimer = setInterval(() => this.checkReminders(), 1000);
     this.reminderTimer.unref?.();
@@ -357,6 +417,8 @@ export class WorkerService {
     this.tokens.set(token, stored.id);
     this.store.saveOwner(stored);
     if (stored.paused) this.holdPendingNotifications(stored.id);
+    // A new owner generation takes over waiting tasks of the same session/project.
+    void this.tasks.pumpOwner(stored);
     return stored;
   }
 
@@ -1001,6 +1063,19 @@ export class WorkerService {
     ownerId: string,
     input: WorkerStartInput,
   ): Promise<{ worker: WorkerRecord; run: WorkerRun }> {
+    return this.startInternal(ownerId, input, null);
+  }
+
+  /**
+   * Shared admission for direct `worker_start` and task dispatch. A task admission binds the new
+   * run to its ledger task version inside the same store transaction, so a task can never be
+   * marked running without a real run or vice versa.
+   */
+  private async startInternal(
+    ownerId: string,
+    input: WorkerStartInput,
+    binding: TaskStartBinding | null,
+  ): Promise<{ worker: WorkerRecord; run: WorkerRun }> {
     const owner = this.requireOwner(ownerId);
     if (owner.paused)
       throw new WorkerFailure("OWNER_PAUSED", "owner 已暂停，不接受新任务");
@@ -1011,6 +1086,9 @@ export class WorkerService {
     const existing = this.store.request(requestKey, requestId);
     if (existing) {
       this.assertReplay(existing, "start", fingerprint);
+      // The original admission already bound (or never bound) this run; only repair a binding
+      // that is missing because the request predates the task ledger.
+      if (binding) this.associateTaskRun(binding, existing.runId, existing.workerId);
       return this.resultOf(existing.workerId, existing.runId);
     }
     // Resolve mutable settings only after replay lookup: an omitted config must not reinterpret a
@@ -1093,14 +1171,19 @@ export class WorkerService {
       latestRun: null,
     };
     // Admission is synchronous so a concurrent duplicate cannot observe a half-created worker.
-    this.store.createWorker(
-      worker,
-      run,
-      requestKey,
-      requestId,
-      "start",
-      fingerprint,
-    );
+    // A task binding joins the same transaction: the ledger associates this exact run/version or
+    // neither row is written, so a restart can never re-launch an already-bound task version.
+    this.store.transaction(() => {
+      this.store.createWorker(
+        worker,
+        run,
+        requestKey,
+        requestId,
+        "start",
+        fingerprint,
+      );
+      if (binding) this.associateTaskRun(binding, runId, id);
+    });
     this.prompts.set(
       runId,
       // Computed only after the replay check above, so an accepted request always launches with
@@ -1125,8 +1208,87 @@ export class WorkerService {
     } finally {
       this.pendingAdmissions.delete(runId);
     }
+    // A task start that lost its ledger race (reworked before admission) is cancelled by the
+    // dispatcher preflight, so it must still enter the queue to be resolved there.
     void this.dispatch();
     return this.resultOf(id, runId);
+  }
+
+  /**
+   * Associates a run with its task version idempotently. A stale/closed task rolls the caller's
+   * transaction back instead of leaving an unowned run behind.
+   */
+  private associateTaskRun(binding: TaskStartBinding, runId: string, workerId: string): void {
+    try {
+      this.taskLedger.associateRun(binding.scope, {
+        taskId: binding.taskId,
+        version: binding.version,
+        runId,
+        workerId,
+        inputVersion: binding.inputVersion,
+      });
+    } catch (error) {
+      throw workerTaskFailure(error);
+    }
+  }
+
+  /** Task admission: composes the stored task into a normal Worker start request. */
+  private startTaskRun(
+    owner: WorkerOwner,
+    spec: TaskStartSpec,
+  ): Promise<{ worker: WorkerRecord; run: WorkerRun }> {
+    const { binding, launch, prompt } = spec;
+    // A deterministic request id makes a retried admission of the same task version idempotent.
+    // Plain identifiers keep the historical `task:<plan>:<task>:v<n>` form so existing receipts
+    // still replay. An identifier containing the separator moves to the disjoint `task-v2:`
+    // namespace with a JSON tuple, because any `task:`-shaped escape can collide with an old key
+    // such as `task:3:a:b:1:c:v1` built from `plan=3:a:b:1`, `task=c`.
+    const ambiguous = [launch.planId, launch.taskId].some((part) =>
+      part.includes(":"),
+    );
+    const requestId = ambiguous
+      ? `task-v2:${JSON.stringify([launch.planId, launch.taskId, launch.version])}`
+      : `task:${launch.planId}:${launch.taskId}:v${launch.version}`;
+    return this.startInternal(
+      owner.id,
+      {
+        taskName: launch.taskName,
+        prompt,
+        requestId,
+        workspace: launch.workspace,
+        writePaths: launch.writePaths,
+        ...(launch.taskRole ? { taskRole: launch.taskRole } : {}),
+        ...(launch.configId ? { configId: launch.configId } : {}),
+      },
+      binding,
+    );
+  }
+
+  /**
+   * Cancels a run the ledger has superseded (rework/handoff/abandon). A confirmed stop lands as a
+   * cancelled run; its late `finishRun` is rejected by CAS and only re-checked, never forced back.
+   */
+  private cancelTaskRun(runId: string, reason: string): void {
+    const run = this.store.run(runId);
+    if (!run || TERMINAL.includes(run.status)) return;
+    const worker = this.store.worker(run.workerId);
+    if (!worker || worker.type === "dsh") return;
+    if (run.status === "queued") {
+      this.finalizeQueued(run, true, {
+        code: "TASK_SUPERSEDED",
+        message: reason,
+      });
+      return;
+    }
+    const handle = this.handles.get(runId);
+    if (!handle) return;
+    handle.holdNotification = true;
+    handle.stopRequested = true;
+    run.status = "stopping";
+    run.progress.phase = "stopping";
+    this.store.saveRun(run);
+    this.emitChanged(worker.id);
+    handle.requestStop("cancelled");
   }
 
   async resume(
@@ -1685,10 +1847,27 @@ export class WorkerService {
         for (const run of occupied) {
           const worker = this.store.worker(run.workerId);
           if (!worker) continue;
+          // Retired DSH rows stay readable but never consume capacity of live engines.
+          if (worker.type === "dsh") continue;
           const key = [worker.parentSessionId, worker.projectId, worker.configId].join("\u0000");
           counts.set(key, (counts.get(key) ?? 0) + 1);
         }
         let selected: WorkerRun | null = null;
+        // Actual write scopes of everything already occupying admission. Unknown and unconfirmed
+        // stops keep occupying, while read-only runs and disjoint worktrees never conflict.
+        const heldScopes: { runId: string; projectId: string; paths: string[] }[] = [];
+        for (const active of occupied) {
+          const activeWorker = this.store.worker(active.workerId);
+          if (!activeWorker) continue;
+          // A retired DSH unknown/stopping run keeps its stored paths but must not block a live
+          // Worker that legitimately reuses the same project directories.
+          if (activeWorker.type === "dsh") continue;
+          heldScopes.push({
+            runId: active.id,
+            projectId: activeWorker.projectId,
+            paths: this.tasks.writeScope(activeWorker),
+          });
+        }
         for (const run of queued) {
           // Worktree admission is still resolving; never spawn from a placeholder cwd.
           if (this.pendingAdmissions.has(run.id)) continue;
@@ -1739,6 +1918,17 @@ export class WorkerService {
           const key = [worker.parentSessionId, worker.projectId, worker.configId].join("\u0000");
           const limit = configs.get(worker.configId)?.concurrency ?? 1;
           if ((counts.get(key) ?? 0) >= limit) continue;
+          // Cross-session mutual exclusion inside one project: a run may not start while another
+          // conflicted run (legacy or task) still holds an overlapping write path. Admission is
+          // FIFO inside the project, so an earlier admitted run whose workspace is still resolving
+          // reserves its declared paths and a later overlapping run cannot overtake it. Other
+          // projects, disjoint paths, and read-only runs stay parallel; waiting costs no slot.
+          const writeScope = this.tasks.writeScope(worker);
+          if (
+            writeScope.length &&
+            this.writeScopeBlocked(worker, run, writeScope, queued, skipped, heldScopes)
+          )
+            continue;
           selected = run;
           break;
         }
@@ -1747,6 +1937,39 @@ export class WorkerService {
         const owner = worker ? this.owners.get(worker.ownerId)?.owner : null;
         if (!worker || !owner) {
           skipped.add(selected.id);
+          continue;
+        }
+        // A crash between admission and `workspace.resolve` leaves the placeholder row in the
+        // project root. Re-resolve the ledger's requested workspace before any launch so the run
+        // never starts in the wrong checkout; its role prompt is rebuilt from the ledger as well.
+        const workspaceRequest = this.tasks.workspaceRequest(worker, selected.id);
+        if (workspaceRequest) {
+          try {
+            const resolved = await this.workspace.resolve(
+              worker.id,
+              owner.projectPath,
+              workspaceRequest,
+            );
+            worker.workspace = resolved;
+            worker.cwd = resolved.path;
+            this.store.replaceWorkspace(worker.id, resolved);
+          } catch (error) {
+            this.finishAdmissionFailure(selected, error);
+            continue;
+          }
+        }
+        // Task preflight runs before any launch state changes: a superseded version is cancelled,
+        // while dependency artifacts that are not readable yet leave the run queued.
+        const preflight = this.tasks.preflight(worker, selected);
+        if (!preflight.ok) {
+          if (preflight.wait) {
+            skipped.add(selected.id);
+            continue;
+          }
+          this.finalizeQueued(selected, true, {
+            code: preflight.code,
+            message: preflight.message,
+          });
           continue;
         }
         // Queued Pi runs created by an older plugin also launch through the CLI.
@@ -1768,10 +1991,49 @@ export class WorkerService {
     }
   }
 
+  /** True when an occupying run or an earlier same-project admission already holds these paths. */
+  private writeScopeBlocked(
+    worker: WorkerRecord,
+    run: WorkerRun,
+    writeScope: string[],
+    queued: WorkerRun[],
+    skipped: Set<string>,
+    heldScopes: { runId: string; projectId: string; paths: string[] }[],
+  ): boolean {
+    const conflict = (other: { projectId: string; paths: string[] }): boolean =>
+      other.projectId === worker.projectId &&
+      other.paths.length > 0 &&
+      TaskDispatcher.overlaps(writeScope, other.paths);
+    if (heldScopes.some((held) => held.runId !== run.id && conflict(held))) return true;
+    for (const earlier of queued) {
+      if (earlier.id === run.id) break;
+      if (skipped.has(earlier.id)) continue;
+      const earlierWorker = this.store.worker(earlier.workerId);
+      if (!earlierWorker) continue;
+      if (
+        conflict({
+          projectId: earlierWorker.projectId,
+          paths: this.tasks.writeScope(earlierWorker),
+        })
+      )
+        return true;
+    }
+    return false;
+  }
+
   private launch(worker: WorkerRecord, owner: WorkerOwner, run: WorkerRun): void {
     const runDirectory = this.runDirectory(worker.id, run.id);
     fs.mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
-    const prompt = this.prompts.get(run.id) ?? "";
+    let prompt = this.prompts.get(run.id) ?? "";
+    // The prompt cache is in-memory only; a run admitted before a restart must rebuild its task
+    // prompt from the ledger instead of launching with an empty prompt.
+    if (!prompt) {
+      const body = this.tasks.promptForRun(worker, run.id);
+      if (body)
+        prompt = worker.taskRole
+          ? `${TASK_ROLE_PROMPTS[worker.taskRole]}\n${TASK_ROLE_REPORT}\n\n${body}`
+          : body;
+    }
     if (!prompt) throw new WorkerFailure("PROMPT_MISSING", "运行 prompt 已丢失");
     fs.writeFileSync(path.join(runDirectory, "prompt.md"), prompt, { mode: 0o600 });
     // Admission snapshots the native identity so queued resumes survive history expiration.
@@ -3142,6 +3404,9 @@ export class WorkerService {
       this.prompts.delete(runId);
       handle.resolveEnded();
     }
+    // Record the original report/verification/evidence before notifying; a stale task version is
+    // re-checked and dropped instead of advancing the task.
+    this.tasks.finish(worker, run, status, parsed?.finalText ?? null);
     if (status !== "unknown")
       this.notify(worker, run, status, hold);
     this.emitChanged(worker.id);
@@ -3217,6 +3482,7 @@ export class WorkerService {
     this.store.saveRun(current);
     const worker = this.store.worker(current.workerId);
     if (worker) {
+      this.tasks.finish(worker, current, "failed", null);
       this.notify(worker, current, "failed", false);
       this.emitChanged(worker.id);
     }
@@ -3264,9 +3530,129 @@ export class WorkerService {
       createdAt: new Date(this.now()).toISOString(),
       delivery: hold ? "held" : "pending",
       batchId: null,
+      ...this.tasks.notificationFields(worker, run),
     };
     this.store.saveNotification(notification);
     this.emitNotification(notification);
+  }
+
+  //------------------ TASK GRAPH --------------
+
+  private taskScope(owner: WorkerOwner): WorkerTaskScope {
+    return taskScopeOf(owner);
+  }
+
+  /** Newest registered owner generation for a task scope; waiting work follows the live owner. */
+  private taskOwner(scope: WorkerTaskScope): WorkerOwner | null {
+    let found: WorkerOwner | null = null;
+    for (const registered of this.owners.values())
+      if (
+        registered.owner.parentSessionId === scope.parentSessionId &&
+        registered.owner.projectId === scope.projectId
+      )
+        found = registered.owner;
+    return found;
+  }
+
+  async submitTasks(
+    ownerId: string,
+    input: WorkerTaskSubmitInput,
+  ): Promise<WorkerTaskSubmitResult> {
+    const owner = this.requireOwner(ownerId);
+    if (owner.paused)
+      throw new WorkerFailure("OWNER_PAUSED", "owner 已暂停，不接受新任务");
+    this.assertProjectWorkersAllowed(owner, this.store.settings());
+    try {
+      return await this.tasks.submit(this.taskScope(owner), input);
+    } catch (error) {
+      throw workerTaskFailure(error);
+    }
+  }
+
+  updateTask(ownerId: string, input: WorkerTaskUpdateInput): WorkerTaskUpdateResult {
+    const owner = this.requireOwner(ownerId);
+    const scope = this.taskScope(owner);
+    const detail = this.taskLedger.panelResult(scope, input.taskId);
+    const before = detail?.summary ?? null;
+    // Rework creates a new run immediately. A previous run that still occupies its paths without
+    // a confirmed stop (unknown after restart, or stopping with no live handle) must not be
+    // bypassed by a second Worker: refuse until recover()/stop confirmation releases it.
+    if (input.action === "rework" && before?.runId) {
+      const previous = this.store.run(before.runId);
+      if (
+        previous &&
+        (previous.status === "unknown" ||
+          (previous.status === "stopping" && !this.handles.has(previous.id)))
+      )
+        throw new WorkerFailure(
+          "TASK_RUN_UNCONFIRMED",
+          "上一次运行尚未确认停止，需先完成恢复或确认停止后再重做",
+        );
+    }
+    let result: WorkerTaskUpdateResult;
+    try {
+      result = this.taskLedger.update(scope, input);
+    } catch (error) {
+      throw workerTaskFailure(error);
+    }
+    // Rework/abandon supersede the attempt behind the current runId. Abandon keeps that runId in
+    // its history, so the same-version attempt — not a changed runId — decides whether a run is
+    // this task's own: a reused attempt borrows the producing task's run, which must keep running
+    // for that task. Handoff only appends confirmed artifacts, so it neither cancels the run nor
+    // creates a new ready version.
+    const previousRunId = before?.runId ?? null;
+    const attempt = previousRunId
+      ? detail?.attempts.find(
+          (candidate) =>
+            candidate.taskId === input.taskId &&
+            candidate.version === before?.version &&
+            candidate.runId === previousRunId,
+        )
+      : null;
+    if (
+      previousRunId &&
+      attempt?.kind === "run" &&
+      (input.action === "rework" || input.action === "abandon")
+    )
+      this.cancelTaskRun(previousRunId, "TASK_SUPERSEDED");
+    // Any decision may unblock dependents: accept/handoff supply reviewed artifacts and rework
+    // publishes the next version. The pump only launches tasks the ledger marks ready.
+    void this.tasks.pump(scope);
+    void this.dispatch();
+    return result;
+  }
+
+  taskSnapshot(ownerId: string, query: WorkerTaskSnapshotQuery): WorkerTaskSnapshot {
+    const scope = this.taskScope(this.requireOwner(ownerId));
+    return this.taskLedger.snapshot(scope, query);
+  }
+
+  taskResult(ownerId: string, query: WorkerTaskResultQuery): WorkerTaskResultSummary {
+    const scope = this.taskScope(this.requireOwner(ownerId));
+    const result = this.taskLedger.result(scope, query);
+    if (!result) throw new WorkerFailure("TASK_NOT_FOUND", "任务不存在或尝试已过期");
+    return result;
+  }
+
+  /**
+   * UI panel over one ledger: global, project, or parent-session scope, settled tasks included.
+   * Every row carries its own scope, so a cross-project list never borrows another task's reason.
+   */
+  taskPanel(query: WorkerTaskPanelQuery): WorkerTaskPage<WorkerTaskSummary> {
+    return this.taskLedger.panel(query);
+  }
+
+  taskPanelResult(query: WorkerTaskPanelFilter, taskId: string): WorkerTaskDetail {
+    const { projectId, parentSessionId } = query;
+    if (!projectId || !parentSessionId)
+      throw new WorkerFailure(
+        "TASK_SCOPE_REQUIRED",
+        "任务详情需要 projectId 与 parentSessionId",
+      );
+    const scope: WorkerTaskScope = { projectId, parentSessionId };
+    const detail = this.taskLedger.panelResult(scope, taskId);
+    if (!detail) throw new WorkerFailure("TASK_NOT_FOUND", "任务不存在");
+    return detail;
   }
 
   //------------------ QUERIES ----------------
@@ -3306,7 +3692,8 @@ export class WorkerService {
   /**
    * Active overview: occupied and queued workers plus the first page of terminal history and
    * notifications. Terminal workers move out of `workers` so callers never have to filter the
-   * two lists themselves.
+   * two lists themselves. `liveTasks` is the same scope's full open-task graph, unpaged and
+   * accompanied by real run evidence; it is read-only and never starts or changes a task.
    */
   overview(query: WorkerStateQuery = {}): WorkerOverviewSnapshot {
     const workers = this.store.activeWorkers(query);
@@ -3318,6 +3705,7 @@ export class WorkerService {
       agyCooldowns: this.agyCooldowns(),
       finished: this.finishedHistory(query),
       notifications: this.notificationHistory(query),
+      liveTasks: this.taskLedger.liveGraph(query),
     };
   }
 
@@ -3788,6 +4176,7 @@ export class WorkerService {
     this.handles.delete(run.id);
     queuedHandle?.resolveEnded();
     if (worker) {
+      this.tasks.finish(worker, run, "cancelled", null);
       this.notify(worker, run, "cancelled", hold);
       this.emitChanged(worker.id);
     }
@@ -3979,6 +4368,7 @@ export class WorkerService {
     };
     run.progress.phase = "interrupted";
     this.store.saveRun(run);
+    this.tasks.finish(worker, run, "interrupted", run.finalText ?? null);
     this.notify(worker, run, "interrupted", true);
     this.emitChanged(worker.id);
     void this.dispatch();
@@ -4156,6 +4546,9 @@ export class WorkerService {
         // Retired DSH rows are never recovered, finalized, or rewritten.
         if (!activeWorker || activeWorker.type === "dsh") continue;
         if (run.status === "queued") {
+          // A task run admitted before the restart never launched. Keep it queued: its prompt is
+          // rebuilt from the ledger and preflight re-checks the task version before spawning.
+          if (this.tasks.bindingForRun(activeWorker, run.id)) continue;
           // An unstarted agy run waits for its persisted cooldown instead of being cancelled.
           if (activeWorker.type === "agy") continue;
           this.finalizeQueued(run, true);
@@ -4180,6 +4573,10 @@ export class WorkerService {
         };
         run.progress.phase = "unknown";
         this.store.saveRun(run);
+        // A task attempt interrupted by the restart is recorded with its unconfirmed result and
+        // the raw error, so the task becomes reviewable. The run itself stays unknown and keeps
+        // occupying its write paths until an explicit stop is confirmed.
+        this.tasks.finish(worker, run, "unknown", null);
         this.emitChanged(worker.id);
       }
       // Historical pending/claimed events for a paused owner stay held across restart.
@@ -4606,30 +5003,6 @@ function runTaskName(worker: WorkerRecord, run: WorkerRun): string {
   return run.taskName ?? worker.taskName;
 }
 
-function clipSummary(text: string, limit: number): string {
-  const chars = Array.from(text);
-  return chars.length <= limit ? text : chars.slice(0, limit - 1).join("").trimEnd() + "…";
-}
-
-/** One complete structured report: 结论 and 验证 fields, then the evidence text. */
-const REPORT_FIELDS =
-  /^结论\s+([^|\s][^|]*?)\s*\|\s*验证\s+([^|\s][^|]*?)\s*\|\s*证据\s+(\S.*?)$/;
-
-/**
- * Offset of the next complete report at or after `from`, else -1. The whole field shape must match
- * from that offset, so a bare 结论 inside ordinary evidence does not split the report there.
- */
-function nextReportStart(text: string, from: number): number {
-  for (
-    let index = text.indexOf("结论", from);
-    index >= 0;
-    index = text.indexOf("结论", index + 1)
-  ) {
-    if (REPORT_FIELDS.test(text.slice(index))) return index;
-  }
-  return -1;
-}
-
 function completedSummary(run: WorkerRun, type: WorkerType): string {
   // Only the first non-blank line is the report; a later format example or decoy must not replace it.
   const text = (run.finalText ?? "").trimStart();
@@ -4655,15 +5028,15 @@ function completedSummary(run: WorkerRun, type: WorkerType): string {
   }
   if (!matched) {
     const line = lines[0] ?? "";
-    const conclusion = line ? clipSummary(line, 200) : "无最终回复（仅运行结束）";
+    const conclusion = line ? clipReport(line, 200) : "无最终回复（仅运行结束）";
     return `结论 ${conclusion} | 验证 未提供 | 证据 未提供`;
   }
   const structured = `结论 ${matched[1]!} | 验证 ${matched[2]!} | 证据 ${matched[3]!}`;
   if (Array.from(structured).length <= 240) return structured;
-  const evidence = clipSummary(matched[3]!, 90);
+  const evidence = clipReport(matched[3]!, 90);
   const rest = 225 - Array.from(evidence).length;
   const conclusionCap = Math.ceil(rest / 2);
-  return `结论 ${clipSummary(matched[1]!, conclusionCap)} | 验证 ${clipSummary(matched[2]!, rest - conclusionCap)} | 证据 ${evidence}`;
+  return `结论 ${clipReport(matched[1]!, conclusionCap)} | 验证 ${clipReport(matched[2]!, rest - conclusionCap)} | 证据 ${evidence}`;
 }
 
 /**
@@ -4781,4 +5154,15 @@ function replacePlanTaskSection(existing: string, taskId: string, body: string):
   const suffix = existing.slice(suffixStart);
   const trailingEol = suffix.length > 0 || /[\r\n]$/.test(existing) ? eol : "";
   return prefix + normalizedBody + trailingEol + suffix;
+}
+
+/** Keeps ledger error codes stable across MCP/HTTP boundaries. */
+function workerTaskFailure(error: unknown): WorkerFailure {
+  if (error instanceof WorkerFailure) return error;
+  if (error instanceof TaskLedgerError)
+    return new WorkerFailure(error.code, error.message);
+  return new WorkerFailure(
+    "TASK_FAILED",
+    error instanceof Error ? error.message : String(error),
+  );
 }

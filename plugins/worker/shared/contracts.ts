@@ -8,9 +8,15 @@
  */
 
 import type { WorkerTaskRole } from "./task-roles.js";
+import type { WorkerTaskSummary } from "./tasks.js";
 import type { AgyQuotaGroupKind } from "./agy.js";
 
 export type { WorkerTaskRole };
+
+// The task ledger owns its own contract module; re-export it here so MCP, IPC, the panel API,
+// and the client keep importing one shared surface. `export *` (not only types) also exposes the
+// stable status/action arrays used for runtime validation.
+export * from "./tasks.js";
 
 /** Environment variable that seeds the ACP idle window when no UI value was saved. */
 export const ACP_IDLE_TIMEOUT_ENV = "CLOUDCLI_WORKER_ACP_IDLE_TIMEOUT_SECONDS";
@@ -493,6 +499,14 @@ export type WorkerNotification = {
   delivery: WorkerNotificationDelivery;
   /** Set when the host claims the notification in a batch; null before claiming. */
   batchId: string | null;
+  /** Task-ledger id when this notification belongs to a submitted task; absent on legacy rows. */
+  taskId?: string;
+  /** Task version that produced the result; absent on legacy rows. */
+  version?: number;
+  /** Stable failure/blocking reason supplied by the ledger, when any. */
+  reason?: string;
+  /** Short verification evidence lines; never the full run log. */
+  evidence?: string[];
 };
 
 //----------------- WORKER CONFIGS, SETTINGS, COUNTS, AND UI SNAPSHOTS ------------
@@ -921,9 +935,14 @@ export type WorkerHistoryKind = "finished" | "notifications";
 
 /**
  * A notification row with its run's task title resolved for the same page, falling back to the
- * owning worker's original task name for older runs.
+ * owning worker's original task name for older runs. The owning worker's scope lets the UI tell
+ * equal task numbers in different projects or parent sessions apart.
  */
-export type WorkerHistoryNotification = WorkerNotification & { taskName: string };
+export type WorkerHistoryNotification = WorkerNotification & {
+  taskName: string;
+  projectId?: string;
+  parentSessionId?: string;
+};
 
 /** Active cooldown of one AGY quota pool, reported to the UI as an ISO deadline. */
 export type AgyQuotaCooldown = {
@@ -938,11 +957,33 @@ export type AgyQuotaCooldown = {
 };
 
 /**
+ * One lightweight row of the live task graph. It is the same summary the task panel returns plus
+ * the real evidence of the referenced Worker run. `engine` is read from the worker record that
+ * belongs to this task's project and parent session; `runStatus`/`startedAt`/`finishedAt` come
+ * from that same worker's run. The run fields are null while the task has no run, after retention
+ * cleared it, when the worker row is missing, or when the run belongs to another worker, while
+ * `engine` may still be known. A task whose recorded worker is a retired DSH worker is omitted
+ * like every other DSH view, while a worker row cleared by retention only nulls the evidence.
+ * `updatedAt` is the ledger row's own change time, so an open task page can notice a same-version
+ * handoff, terminal result, or rework without fetching a full report; hosts and fixtures that
+ * predate it may omit it. Only summary fields are carried: no prompt, report, or log.
+ */
+export type WorkerTaskGraphItem = WorkerTaskSummary & {
+  engine: WorkerType | null;
+  runStatus: WorkerStatus | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  updatedAt?: string;
+};
+
+/**
  * `GET /state?view=overview` payload. `workers` are the occupied and queued workers; terminal
  * history is paged separately. `agyCooldownUntil` is the earliest active ISO deadline for new
  * agy starts, or null when no cooldown is active; `agyCooldowns` lists each active pool deadline
  * so the UI can report the Gemini and Claude/GPT pools separately. A host that predates
  * `agyCooldowns` leaves it absent, and the legacy single deadline still applies to every pool.
+ * `liveTasks` is every open task in the same scope plus its recursive upstream rows, unpaged; a
+ * host that predates the live graph leaves it absent while a current host always sends an array.
  */
 export type WorkerOverviewSnapshot = {
   workers: WorkerRecord[];
@@ -952,6 +993,7 @@ export type WorkerOverviewSnapshot = {
   agyCooldowns?: AgyQuotaCooldown[];
   finished: WorkerHistoryPage<WorkerRecord>;
   notifications: WorkerHistoryPage<WorkerHistoryNotification>;
+  liveTasks?: WorkerTaskGraphItem[];
 };
 
 /** Minimal active-worker row used by the existing UI activity check. */

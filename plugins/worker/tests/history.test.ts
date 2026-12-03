@@ -171,6 +171,8 @@ test("notification history pages with task names and keeps legacy rows readable"
   assert.equal(first.items.length, 20);
   assert.equal(first.items[0]!.id, "n-21");
   assert.equal(first.items[0]!.taskName, record.taskName);
+  assert.equal(first.items[0]!.projectId, record.projectId);
+  assert.equal(first.items[0]!.parentSessionId, record.parentSessionId);
   const second = service.history({ kind: "notifications", cursor: first.nextCursor! });
   assert.deepEqual(
     second.items.map((item) => item.id),
@@ -193,6 +195,7 @@ test("overview reports active workers, settings, usage, cooldown and both histor
     "agyCooldowns",
     "configUsage",
     "finished",
+    "liveTasks",
     "notifications",
     "settings",
     "workers",
@@ -202,6 +205,8 @@ test("overview reports active workers, settings, usage, cooldown and both histor
   assert.equal(snapshot.agyCooldownUntil, null);
   assert.deepEqual(snapshot.agyCooldowns, []);
   assert.deepEqual(snapshot.finished.items.map((item) => item.id), [done.id]);
+  // Only legacy worker runs are seeded here; no ledger task exists, so the live graph is empty.
+  assert.deepEqual(snapshot.liveTasks, []);
   assert.deepEqual(snapshot.notifications, { items: [], nextCursor: null });
   assert.deepEqual(service.activity().workers, [
     {

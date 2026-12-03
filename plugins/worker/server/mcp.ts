@@ -11,39 +11,46 @@ import type {
 import { WorkerFailure } from "./shared/index.js";
 import { WORKER_TASK_ROLES } from "../shared/task-roles.js";
 import type { WorkerTaskRole } from "../shared/task-roles.js";
+import { registerWorkerTaskTools } from "./tasks.js";
 
 const timeoutSeconds = z.number().int().positive().nullable().optional().describe(
-  "start/resume 默认省略，使用所选配置的硬超时。仅当用户明确指定本轮硬超时时传秒数。用户明确要求本轮取消硬超时时传 null",
+  "Omit for the config hard timeout; pass seconds only when this turn's hard timeout is explicit; null removes it",
 );
 const providerField = z
   .string()
   .optional()
   .describe(
-    "普通 codex 的可选独立模型服务；codex-magpie 固定为 magpie 不可覆盖，Pi/agy 请使用完整 model",
+    "Optional model service for codex; codex-magpie is fixed to magpie; Pi/agy use full model",
   );
 const viewField = z
   .enum(["compact"])
   .optional()
-  .describe('省略返回完整形状；"compact" 只返回定位与验收所需字段');
+  .describe("Omit for full; compact returns locating and acceptance fields only");
+const contextViewField = z
+  .enum(["compact", "capabilities"])
+  .optional()
+  .describe(
+    "Omit for full; compact returns locating/acceptance fields; capabilities returns projectWorkers and capabilities only",
+  );
 const taskRoleValues = WORKER_TASK_ROLES.map((role) => role.value) as [
   WorkerTaskRole,
   ...WorkerTaskRole[],
 ];
 
 const startShape = {
-  taskName: z.string().describe("本轮的简短任务标题，用于列表与运行卡片"),
+  taskName: z.string().describe("Short task title for lists and run cards"),
   // Omitted routes among enabled configs: a role takes the first match in list order with a free
   // concurrency slot for this owner, then the next match (any engine); when every match is full it
   // queues on the first match. A candidate whose AGY quota pool is known to be exhausted is skipped.
   configId: z
     .string()
     .optional()
-    .describe("指定配置 id，须存在且启用。故障后为同一任务回退默认配置时，传完整 worker_context 的 settings.defaultConfigId、原 taskRole 和新 requestId。省略 configId 时按已启用配置路由：角色匹配项按配置顺序取第一个尚有并发空位的匹配配置（可跨引擎），都满时在第一个匹配配置排队，不会为了容量改用不含该角色的配置；无角色匹配时默认配置优先。AGY 配置在 Gemini 额度耗尽时按其 Claude 备用模型派发，两个额度组都耗尽时跳过该配置，无可选配置时返回 AGY_QUOTA_REACHED"),
+    .describe("Config id; omit to route by taskRole, free capacity, and quota. Failure fallback: routing.md"),
   type: z.enum(["pi", "codex", "codex-magpie", "agy"]).optional(),
   taskRole: z
     .enum(taskRoleValues)
     .optional()
-    .describe("按主要交付物选一个角色；用于配置路由（优先选尚有并发空位的匹配配置），并在新建时前置内置职责与回报要求"),
+    .describe("Role by main deliverable; affects config routing and built-in duties"),
   prompt: z.string(),
   workspace: z.object({
     mode: z.enum(["worktree", "existing"]),
@@ -68,8 +75,16 @@ function result(value: unknown) {
 
 function failure(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
+  const code =
+    error instanceof WorkerFailure
+      ? error.code
+      : typeof (error as { code?: unknown } | null)?.code === "string"
+        ? (error as { code: string }).code
+        : null;
   return {
     content: [{ type: "text" as const, text: message }],
+    // Yield is the one legacy refusal callers must branch on; keep every other old shape intact.
+    ...(code?.startsWith("YIELD_") ? { structuredContent: { code } } : {}),
     isError: true,
   };
 }
@@ -144,7 +159,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_yield",
     {
-      description: "请求宿主在本次响应后结束当前回合：仅在没有独立工作、只剩等待 Worker 通知时作为最后一次工具调用。请求被接受后不再发最终回复，通知到达时自动唤醒下一轮；宿主不支持、当前暂不能交接（如用户插话尚未落定）或当前没有可唤醒的通知时明确返回未接受，此时先处理用户插话；若只剩等待则按原方式简短结束回合",
+      description: "With no independent work left and only Worker notifications to await, request handoff as the last call; on acceptance the host ends the turn and wakes on a notification. Codes: YIELD_DEFERRED/YIELD_UNSUPPORTED/YIELD_IDLE",
       inputSchema: {},
     },
     async () => {
@@ -169,13 +184,17 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_context",
     {
-      description: "获取 owner、计划、项目 Worker 可用性、配置与并发设置、活动任务与待确认通知；配置不含凭据。项目关闭 Worker 时会明确返回 projectWorkers，此时不要派发，自行完成原任务。计划须结合实际 Worker 状态核对，派发后由提醒或终态唤醒再检查进展或验收",
-      inputSchema: { view: viewField },
+      description: "Read owner, plan, configs/concurrency, active tasks, and pending notifications; do not dispatch when projectWorkers is off. view=compact returns locators/acceptance; capabilities returns projectWorkers+capabilities only",
+      inputSchema: { view: contextViewField },
     },
     async ({ view }) => {
       try {
         const context = service.context(ownerId);
-        if (view !== "compact") return result(context);
+        const capabilities = { taskGraph: true } as const;
+        if (view === "capabilities")
+          return result({ projectWorkers: context.projectWorkers, capabilities });
+        if (view !== "compact")
+          return result({ ...context, capabilities });
         return result({
           owner: context.owner,
           projectWorkers: context.projectWorkers,
@@ -193,13 +212,13 @@ export function createWorkerMcpServer(
     "worker_plan_save",
     {
       description:
-        "保存当前父会话与项目的 Markdown 计划。整份替换传 {content,view?}；按任务增量更新传 {task:{id,content},view?}（与顶层 content 互斥，严格匹配对应 ## 任务标题并仅替换其正文、保留标题与其他内容，正文不含 #/## 标题且围栏须闭合，回包默认仅 updatedAt）；只记录，不派发任务或自动验收",
+        "Save the current parent session/project Markdown plan; full replace with content, per-task update with task:{id,content}; record only, no dispatch. Error: INVALID_PLAN",
       inputSchema: {
         content: z
           .string()
           .refine((value) => value.trim().length > 0, "计划内容不能为空")
           .optional()
-          .describe("完整 Markdown 计划（与 task 互斥）"),
+          .describe("Full Markdown plan (mutually exclusive with task)"),
         task: z
           .object({
             id: z
@@ -211,14 +230,14 @@ export function createWorkerMcpServer(
                 },
                 "task.id 不能为空且不能包含空白字符",
               )
-              .describe("唯一任务 ID（如 W1）"),
+              .describe("Unique task id (e.g. W1)"),
             content: z
               .string()
               .refine((value) => value.trim().length > 0, "任务正文不能为空")
-              .describe("替换对应 ## 任务标题下的正文，不能包含 #/## 标题（最低用 ###）或未闭合代码围栏"),
+              .describe("Replace that ## task body; no #/## headings or unclosed fences"),
           })
           .optional()
-          .describe("按任务增量更新（与顶层 content 互斥）"),
+          .describe("Incremental task update (mutually exclusive with top-level content)"),
         view: viewField,
       },
     },
@@ -246,7 +265,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_list",
     {
-      description: "列出当前 owner 的 worker 与待确认通知，可按状态过滤；这不是等待或保活机制，不要用它反复轮询",
+      description: "List this owner's workers and pending notifications, optionally by status; do not poll for liveness",
       inputSchema: {
         status: z
           .enum([
@@ -294,7 +313,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_start",
     {
-      description: "异步启动一个 Pi、Codex、Codex Magpie (codex-magpie) 或 Antigravity (agy) 子任务，必须显式选择 worktree 或 existing 工作区。接受后立即返回（可能仍在排队），运行提醒与终态通过 Worker outbox 自动通知父会话，不要轮询保活",
+      description: "Start a Pi, Codex, Codex Magpie, or Antigravity subtask asynchronously; explicitly choose worktree or existing. Returns immediately; notifications wake. Routing: configId/taskRole; code: AGY_QUOTA_REACHED",
       inputSchema: startShape,
     },
     async ({ view, ...input }) => {
@@ -312,14 +331,14 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_resume",
     {
-      description: "异步续接已确认停止的 worker 原生会话，cwd、home 和原生身份保持不变；纠偏时用同一 workerId 和说明具体偏差、下一步交付物的新 prompt。接受后立即返回，运行提醒和终态自动通知，交还父回合而非轮询",
+      description: "Resume a confirmed-stopped Worker native session asynchronously; cwd/home/identity stay. For correction, use the same workerId and a new prompt. Returns immediately; notifications wake",
       inputSchema: {
         workerId: z.string(),
         prompt: z.string(),
         taskName: z
           .string()
           .optional()
-          .describe("本轮需求的简短标题；省略时取 prompt 首个非空行。不会重命名历史运行"),
+          .describe("Short title for this turn; defaults to the first non-empty prompt line; does not rename past runs"),
         model: z.string().optional(),
         provider: providerField,
         effort: z.string().optional(),
@@ -343,7 +362,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_logs",
     {
-      description: "分页读取一次运行的原始事件或 stderr；无 cursor 时可传 tail 读末尾小窗口，用返回的 nextCursor 继续",
+      description: "Page a run's raw events or stderr; without cursor, tail reads the end; continue with nextCursor",
       inputSchema: {
         workerId: z.string(),
         runId: z.string().optional(),
@@ -353,7 +372,7 @@ export function createWorkerMcpServer(
         tail: z
           .boolean()
           .optional()
-          .describe("无 cursor 时从末尾读取小窗口；省略时从头读取，cursor 优先"),
+          .describe("Without cursor, read a small window from the end; omitted reads from the start; cursor wins"),
       },
     },
     async ({ workerId, runId, stream, cursor, limit, tail }) => {
@@ -374,7 +393,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_wait",
     {
-      description: "等待 Worker 进入终态，最长 25 秒。只在用户明确要求当前回合同步等待时调用一次。",
+      description: "Wait up to 25s for a Worker terminal state; call once only when the user asks for synchronous waiting this turn",
       inputSchema: {
         workerId: z.string(),
         timeoutSeconds: z.number().int().positive().max(25).optional(),
@@ -395,7 +414,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_ack",
     {
-      description: "确认已收到运行提醒或终态通知；仅表示收到，不代表验收",
+      description: "Acknowledge a run reminder or terminal notification; not acceptance",
       inputSchema: { eventIds: z.array(z.string()) },
     },
     async ({ eventIds }) => {
@@ -410,7 +429,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_cancel",
     {
-      description: "取消当前 owner 的排队或活动运行并等待停止确认；纠偏时指定 workerIds、pause: false，确认停止后再用新提示词 resume。pause: true 会暂停 owner 的新任务与自动唤醒",
+      description: "Cancel this owner's queued/active runs and await stop; for correction pass workerIds and pause:false, then resume. pause:true pauses new tasks and auto-wake",
       inputSchema: {
         workerIds: z.array(z.string()).optional(),
         all: z.boolean().optional(),
@@ -435,7 +454,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_recover",
     {
-      description: "在已核实原生会话停止后，将 unknown 运行恢复为 interrupted",
+      description: "After confirming the native session stopped, mark an unknown run interrupted",
       inputSchema: {
         workerId: z.string(),
         notes: z.string(),
@@ -455,7 +474,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_cleanup",
     {
-      description: "清理插件创建、干净且已停止的 worktree；保留分支、会话和日志",
+      description: "Remove plugin-created, clean, stopped worktrees; keep branches, sessions, and logs",
       inputSchema: { workerId: z.string() },
     },
     async ({ workerId }) => {
@@ -467,6 +486,8 @@ export function createWorkerMcpServer(
       }
     },
   );
+
+  registerWorkerTaskTools(server, service, ownerId);
 
   return server;
 }

@@ -20,6 +20,10 @@ function text(result: unknown): unknown {
   return JSON.parse(raw(result));
 }
 
+function code(result: unknown): unknown {
+  return (result as { structuredContent?: { code?: unknown } }).structuredContent?.code;
+}
+
 async function mcpServer(
   service: WorkerService,
   token: string,
@@ -66,7 +70,7 @@ async function mcpServer(
   };
 }
 
-test("real MCP handshake exposes 12 tools and executes worker tools", async (t) => {
+test("real MCP handshake exposes 16 tools and executes worker tools", async (t) => {
   const { service, project } = createService(t, temporaryRoot("worker-mcp-"));
   const owner = service.registerOwner(
     {
@@ -102,6 +106,10 @@ test("real MCP handshake exposes 12 tools and executes worker tools", async (t) 
       "worker_recover",
       "worker_resume",
       "worker_start",
+      "worker_task_result",
+      "worker_task_snapshot",
+      "worker_task_submit",
+      "worker_task_update",
       "worker_wait",
       "worker_yield",
     ],
@@ -112,6 +120,11 @@ test("real MCP handshake exposes 12 tools and executes worker tools", async (t) 
     ?.inputSchema as { properties?: { type?: { enum?: string[] } } } | undefined;
   assert.ok(startSchema?.properties?.type?.enum?.includes("agy"));
   assert.ok(startSchema?.properties?.type?.enum?.includes("codex-magpie"));
+  const submitDescription = tools.tools.find((tool) => tool.name === "worker_task_submit")?.description ?? "";
+  const updateDescription = tools.tools.find((tool) => tool.name === "worker_task_update")?.description ?? "";
+  assert.match(submitDescription, /TASK_CONTENT_CONFLICT/);
+  assert.match(updateDescription, /TASK_STALE/);
+  assert.doesNotMatch(`${submitDescription} ${updateDescription}`, /TASK_VERSION_CONFLICT|INVALID_TASK_ACTION/);
   const toolsJson = JSON.stringify(tools);
   t.diagnostic(`tools/list json: ${Buffer.byteLength(toolsJson, "utf8")}B`);
   const codexEnvSecret = "{{SECRET_xk2p9vqa}}";
@@ -133,6 +146,24 @@ test("real MCP handshake exposes 12 tools and executes worker tools", async (t) 
   const context = text(await client.callTool({ name: "worker_context", arguments: {} }));
   assert.equal((context as { owner: { id: string } }).owner.id, "mcp-owner");
   assert.equal((context as { plan: WorkerPlan | null }).plan, null);
+  assert.deepEqual((context as { capabilities?: unknown }).capabilities, {
+    taskGraph: true,
+  });
+  const capabilitiesView = text(
+    await client.callTool({
+      name: "worker_context",
+      arguments: { view: "capabilities" },
+    }),
+  ) as {
+    capabilities: unknown;
+    projectWorkers: { enabled: boolean };
+  };
+  assert.deepEqual(Object.keys(capabilitiesView).sort(), [
+    "capabilities",
+    "projectWorkers",
+  ]);
+  assert.deepEqual(capabilitiesView.capabilities, { taskGraph: true });
+  assert.equal(capabilitiesView.projectWorkers.enabled, true);
   const content = "# 协作计划\n\n- W1：执行后待主会话验收\n- W2：依赖 W1，等待产物交接\n";
   const plan = text(await client.callTool({ name: "worker_plan_save", arguments: { content } })) as WorkerPlan;
   assert.equal(plan.content, content);
@@ -1200,6 +1231,7 @@ test("worker_yield reports an actual refusal and only succeeds when the host can
   const unsupported = await plainClient.callTool({ name: "worker_yield", arguments: {} });
   assert.equal(unsupported.isError, true);
   assert.match(raw(unsupported), /宿主不支持回合交接/);
+  assert.equal(code(unsupported), "YIELD_UNSUPPORTED");
 
   let yields = 0;
   // A deferred host knows this owner but cannot hand the turn back yet: a distinct, temporary
@@ -1218,6 +1250,7 @@ test("worker_yield reports an actual refusal and only succeeds when the host can
   assert.equal(pending.isError, true);
   assert.match(raw(pending), /暂不能交接/);
   assert.doesNotMatch(raw(pending), /宿主不支持回合交接/);
+  assert.equal(code(pending), "YIELD_DEFERRED");
   assert.equal(yields, 0);
 
   const capable = await mcpServer(service, "owner-token", {
@@ -1235,6 +1268,7 @@ test("worker_yield reports an actual refusal and only succeeds when the host can
   const idle = await client.callTool({ name: "worker_yield", arguments: {} });
   assert.equal(idle.isError, true);
   assert.match(raw(idle), /当前没有可自动唤醒的 Worker 运行或待领取通知/);
+  assert.equal(code(idle), "YIELD_IDLE");
   assert.equal(yields, 0);
 
   // A completed run with a pending notification can wake the next turn.
