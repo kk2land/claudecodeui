@@ -43,6 +43,7 @@ import {
   readCodexProviderModels,
   readCodexProviders,
   readHostModels,
+  resolveMagpieSelection,
   type ModelSelectOption,
 } from "./catalog.js";
 import { TASK_ROLE_LABELS, TYPE_LABELS } from "./format.js";
@@ -723,6 +724,15 @@ export function SettingsView({
       };
     });
 
+  const catalogModelsFor = (config: WorkerConfig): ModelSelectOption[] =>
+    modelOptionsFor(config, {
+      agy: catalogView.agy,
+      codex: catalogView.codex,
+      pi: catalogView.pi,
+      codexProviderModels:
+        catalogView.codexModels[effectiveCodexProvider(config) ?? ""]?.value ?? null,
+    });
+
   const setModel = (config: WorkerConfig, value: string) => {
     if (config.type === "codex-magpie") refreshMagpieCatalog();
     // agy models carry their own effort, so the editor never keeps an explicit level for them.
@@ -731,16 +741,7 @@ export function SettingsView({
       return;
     }
     // A model change drops an effort the newly selected model does not support.
-    const models = modelOptionsFor(
-      { ...config, model: value || null },
-      {
-        agy: catalogView.agy,
-        codex: catalogView.codex,
-        pi: catalogView.pi,
-        codexProviderModels:
-          catalogView.codexModels[effectiveCodexProvider(config) ?? ""]?.value ?? null,
-      },
-    );
+    const models = catalogModelsFor({ ...config, model: value || null });
     const supported = effortOptionsFor(models, value || null, null).map(
       (option) => option.value,
     );
@@ -776,6 +777,16 @@ export function SettingsView({
         // agy effort always follows the selected model; a stale saved level is dropped here.
         if (config.type === "agy")
           return { ...config, name, roles: [...config.roles], effort: null };
+        // The same resolution the select renders, so a direct save after catalog load persists
+        // the first model and effort instead of relying on the browser's implicit fallback.
+        if (config.type === "codex-magpie") {
+          const selection = resolveMagpieSelection(
+            catalogModelsFor(config),
+            config.model,
+            config.effort,
+          );
+          return { ...config, name, roles: [...config.roles], ...selection };
+        }
         if (config.type !== "codex" || !config.codex)
           return { ...config, name, roles: [...config.roles] };
         return {
@@ -939,13 +950,17 @@ export function SettingsView({
               modelsEntry?.status === "loading" ||
               catalogView.loading.codexDirectory;
           }
-          const models: ModelSelectOption[] = modelOptionsFor(config, {
-            agy: catalogView.agy,
-            codex: catalogView.codex,
-            pi: catalogView.pi,
-            codexProviderModels: modelsEntry?.value ?? null,
-          });
-          const efforts = effortOptionsFor(models, config.model, config.effort);
+          const models = catalogModelsFor(config);
+          // Magpie has no default rows, so render and save share this resolved selection.
+          const selection =
+            config.type === "codex-magpie"
+              ? resolveMagpieSelection(models, config.model, config.effort)
+              : { model: config.model, effort: config.effort };
+          const efforts = effortOptionsFor(
+            models,
+            selection.model,
+            selection.effort,
+          );
           const isDefault = draft.defaultConfigId === config.id;
           // Highlight this card as soon as a drag enters it (dragenter fires before the first
           // dragover); dragover then keeps the highlight and allows the drop.
@@ -1054,8 +1069,11 @@ export function SettingsView({
                   </span>
                 </span>
                 <span className="worker-type-overview">
-                  <span className="worker-type-model" title={config.model ?? "沿用执行器模型"}>
-                    {config.model ?? "沿用执行器模型"}
+                  <span
+                    className="worker-type-model"
+                    title={selection.model ?? "沿用执行器模型"}
+                  >
+                    {selection.model ?? "沿用执行器模型"}
                   </span>
                   <span>并发 {config.concurrency}</span>
                   <span>硬超时 {config.hardTimeoutSeconds === null ? "不限时" : `${config.hardTimeoutSeconds} 秒`}</span>
@@ -1197,7 +1215,7 @@ export function SettingsView({
                   模型
                   <select
                     aria-label={"配置 " + position + " 模型"}
-                    value={config.model ?? ""}
+                    value={selection.model ?? ""}
                     onFocus={
                       config.type === "codex-magpie"
                         ? refreshMagpieCatalog
@@ -1263,7 +1281,7 @@ export function SettingsView({
                   ) : (
                     <select
                       aria-label={"配置 " + position + " reasoning"}
-                      value={config.effort ?? ""}
+                      value={selection.effort ?? ""}
                       onChange={(event) =>
                         update(config.id, { effort: event.target.value || null })
                       }

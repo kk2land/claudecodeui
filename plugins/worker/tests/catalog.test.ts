@@ -9,6 +9,7 @@ import {
   effortOptionsFor,
   piModelOptions,
   providerCatalogFresh,
+  resolveMagpieSelection,
 } from "../client/catalog.js";
 import {
   agyEffortConflict,
@@ -279,12 +280,11 @@ test("Codex Magpie trusts only its gateway item effort, never host metadata", ()
   };
   const fixed = codexModelOptions(metadata, service, null, null, true);
   assert.deepEqual(fixed, [
-    { value: "", label: "使用默认值", effort: [] },
     { value: "magpie-1", label: "Gateway Magpie", effort: [] },
   ]);
   assert.deepEqual(
     effortOptionsFor(fixed, "magpie-1", null).map((option) => option.value),
-    [""],
+    [],
   );
   // A saved effort stays visible and selectable, but colliding host metadata adds no new options.
   assert.deepEqual(
@@ -293,11 +293,84 @@ test("Codex Magpie trusts only its gateway item effort, never host metadata", ()
       "magpie-1",
       "max",
     ).map((option) => option.value),
-    ["", "max"],
+    ["max"],
   );
   // Normal Codex still supplements the same ids from host metadata.
   assert.deepEqual(
     codexModelOptions(metadata, service, null, null).at(-1),
     { value: "magpie-1", label: "Gateway Magpie", effort: ["high", "max"] },
   );
+});
+
+test("Codex Magpie drops default rows and resolves the first gateway model and effort", () => {
+  const service = {
+    modelProvider: "magpie",
+    models: ["magpie-first", "magpie-second"],
+    items: [
+      {
+        value: "magpie-first",
+        label: "First",
+        effort: { values: [{ value: "medium" }, { value: "high" }] },
+      },
+      {
+        value: "magpie-second",
+        label: "Second",
+        effort: { values: [{ value: "low" }] },
+      },
+    ],
+  };
+  const models = codexModelOptions(null, service, null, null, true);
+  assert.deepEqual(
+    models.map((option) => option.value),
+    ["magpie-first", "magpie-second"],
+  );
+  // An unset selection uses the gateway's own list order, then that model's first effort.
+  assert.deepEqual(resolveMagpieSelection(models, null, null), {
+    model: "magpie-first",
+    effort: "medium",
+  });
+  // An explicit model and its supported effort stay as they are.
+  assert.deepEqual(resolveMagpieSelection(models, "magpie-second", "low"), {
+    model: "magpie-second",
+    effort: "low",
+  });
+  // An explicit saved level stays untouched even when the catalog reports other levels for the
+  // same model. Only an actual model switch clears an unsupported draft effort.
+  assert.deepEqual(resolveMagpieSelection(models, "magpie-second", "high"), {
+    model: "magpie-second",
+    effort: "high",
+  });
+  const configured = [
+    { value: "configured", label: "Configured", effort: ["low"] },
+  ];
+  assert.deepEqual(resolveMagpieSelection(configured, "configured", "high"), {
+    model: "configured",
+    effort: "high",
+  });
+  assert.deepEqual(
+    effortOptionsFor(configured, "configured", "high").map(
+      (option) => option.value,
+    ),
+    ["low", "high"],
+  );
+  // A saved out-of-catalog model/effort remains selectable and resolves to itself.
+  const saved = codexModelOptions(null, service, "vendor/custom", "max", true);
+  assert.deepEqual(saved.at(-1), {
+    value: "vendor/custom",
+    label: "vendor/custom（当前已保存）",
+    effort: ["max"],
+  });
+  assert.deepEqual(resolveMagpieSelection(saved, "vendor/custom", "max"), {
+    model: "vendor/custom",
+    effort: "max",
+  });
+  // Without a catalog there is no first row, so existing (including unset) values stay put.
+  assert.deepEqual(resolveMagpieSelection([], null, null), {
+    model: null,
+    effort: null,
+  });
+  assert.deepEqual(resolveMagpieSelection([], "saved", "high"), {
+    model: "saved",
+    effort: "high",
+  });
 });

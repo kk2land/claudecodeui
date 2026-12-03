@@ -2472,7 +2472,7 @@ test("DOM: Codex Magpie is manually selectable, uses the fixed gateway catalog a
       if (failing) throw new Error("magpie gateway down");
       return {
         modelProvider: id,
-        models: ["magpie-1"],
+        models: ["magpie-1", "magpie-keep", "magpie-2", "magpie-bare"],
         items: [
           {
             value: "magpie-1",
@@ -2484,6 +2484,24 @@ test("DOM: Codex Magpie is manually selectable, uses the fixed gateway catalog a
               ],
             },
           },
+          {
+            value: "magpie-2",
+            label: "Magpie 2",
+            effort: {
+              values: [{ value: "medium", label: "Medium" }],
+            },
+          },
+          {
+            value: "magpie-keep",
+            label: "Magpie keep",
+            effort: {
+              values: [
+                { value: "medium", label: "Medium" },
+                { value: "high", label: "High" },
+              ],
+            },
+          },
+          { value: "magpie-bare", label: "Magpie bare" },
         ],
       };
     },
@@ -2537,8 +2555,12 @@ test("DOM: Codex Magpie is manually selectable, uses the fixed gateway catalog a
 
     const model = byLabel(mounted.container, "配置 1 模型") as HTMLSelectElement;
     await waitFor(() => optionValues(model).includes("magpie-1"), "magpie 模型");
-    assert.deepEqual(optionValues(model), ["", "magpie-1"]);
-    await typeInto(model, "magpie-1");
+    assert.deepEqual(optionValues(model), [
+      "magpie-1",
+      "magpie-keep",
+      "magpie-2",
+      "magpie-bare",
+    ]);
     const reasoning = byLabel(
       mounted.container,
       "配置 1 reasoning",
@@ -2547,19 +2569,83 @@ test("DOM: Codex Magpie is manually selectable, uses the fixed gateway catalog a
       () => optionValues(reasoning).includes("high"),
       "magpie effort",
     );
-    assert.deepEqual(optionValues(reasoning), ["", "low", "high"]);
-    await typeInto(reasoning, "high");
+    assert.deepEqual(optionValues(reasoning), ["low", "high"]);
+    // The select and a plain save both resolve the first gateway model and effort.
+    assert.equal(model.value, "magpie-1");
+    assert.equal(reasoning.value, "low");
 
     await waitFor(() => !button(mounted.container, "保存设置").disabled, "可保存");
     button(mounted.container, "保存设置").click();
-    await waitFor(() => callsTo(mounted, "/settings").length === 1, "保存 Magpie");
-    const body = callsTo(mounted, "/settings")[0]!.body as {
+    await waitFor(
+      () => callsTo(mounted, "/settings").length === 1,
+      "直接保存 Magpie 首选",
+    );
+    const firstBody = callsTo(mounted, "/settings")[0]!.body as {
       configs: Array<Record<string, any>>;
     };
-    assert.equal(body.configs[0]!.type, "codex-magpie");
+    assert.equal(firstBody.configs[0]!.type, "codex-magpie");
+    assert.equal(firstBody.configs[0]!.model, "magpie-1");
+    assert.equal(firstBody.configs[0]!.effort, "low");
+    assert.equal("codex" in firstBody.configs[0]!, false);
+
+    // An explicit effort remains selectable and is saved as-is.
+    await typeInto(reasoning, "high");
+    button(mounted.container, "保存设置").click();
+    await waitFor(
+      () => callsTo(mounted, "/settings").length === 2,
+      "保存 Magpie 显式 effort",
+    );
+    const body = callsTo(mounted, "/settings")[1]!.body as {
+      configs: Array<Record<string, any>>;
+    };
     assert.equal(body.configs[0]!.model, "magpie-1");
     assert.equal(body.configs[0]!.effort, "high");
-    assert.equal("codex" in body.configs[0]!, false);
+
+    // Switching models keeps an effort the new model supports.
+    await typeInto(model, "magpie-keep");
+    await waitFor(() => reasoning.value === "high", "切换模型保留支持的档位");
+    assert.deepEqual(optionValues(reasoning), ["medium", "high"]);
+    button(mounted.container, "保存设置").click();
+    await waitFor(
+      () => callsTo(mounted, "/settings").length === 3,
+      "保存切换后保留的 effort",
+    );
+    const kept = callsTo(mounted, "/settings")[2]!.body as {
+      configs: Array<Record<string, any>>;
+    };
+    assert.equal(kept.configs[0]!.model, "magpie-keep");
+    assert.equal(kept.configs[0]!.effort, "high");
+
+    // An unsupported effort clears from the draft, so the new model's first level is shown and
+    // saved.
+    await typeInto(model, "magpie-2");
+    await waitFor(() => reasoning.value === "medium", "切换模型后使用首档");
+    assert.deepEqual(optionValues(reasoning), ["medium"]);
+    button(mounted.container, "保存设置").click();
+    await waitFor(
+      () => callsTo(mounted, "/settings").length === 4,
+      "保存切换模型后的首选 effort",
+    );
+    const switched = callsTo(mounted, "/settings")[3]!.body as {
+      configs: Array<Record<string, any>>;
+    };
+    assert.equal(switched.configs[0]!.model, "magpie-2");
+    assert.equal(switched.configs[0]!.effort, "medium");
+
+    // A model with no effort levels leaves the draft null instead of reusing the old level.
+    await typeInto(model, "magpie-bare");
+    await waitFor(() => optionValues(reasoning).length === 0, "无档位模型");
+    assert.equal(reasoning.value, "");
+    button(mounted.container, "保存设置").click();
+    await waitFor(
+      () => callsTo(mounted, "/settings").length === 5,
+      "保存无档位模型",
+    );
+    const bare = callsTo(mounted, "/settings")[4]!.body as {
+      configs: Array<Record<string, any>>;
+    };
+    assert.equal(bare.configs[0]!.model, "magpie-bare");
+    assert.equal(bare.configs[0]!.effort, null);
     assert.equal(calls, 2);
   } finally {
     mounted.unmount();
@@ -2656,7 +2742,7 @@ test("DOM: Magpie catalogs are reused across settings reopen and reread only by 
     await waitFor(() => magpieRequests.length === 2, "Magpie 过期后按需重读");
     assert.deepEqual(
       optionValues(reused),
-      ["", "magpie-1"],
+      ["magpie-1"],
       "重读期间保留旧模型行",
     );
 
@@ -2902,6 +2988,7 @@ test("DOM: fixed Codex Magpie effort ignores host metadata and hides unrelated c
     ...magpie,
     id: "magpie-bare",
     name: "Magpie bare",
+    model: "magpie-no-effort",
     effort: null,
   };
   const mounted = await mountPlugin({
@@ -2921,16 +3008,23 @@ test("DOM: fixed Codex Magpie effort ignores host metadata and hides unrelated c
     },
     codexProviderModels: async (id) => ({
       modelProvider: id,
-      models: ["magpie-1"],
-      // Same id as a host codex model, but with no effort metadata of its own.
-      items: [{ value: "magpie-1", label: "Gateway Magpie" }],
+      // Same id as a host codex model; only the gateway's own effort rows are trusted.
+      models: ["magpie-1", "magpie-no-effort"],
+      items: [
+        {
+          value: "magpie-1",
+          label: "Gateway Magpie",
+          effort: { values: [{ value: "low" }] },
+        },
+        { value: "magpie-no-effort", label: "No effort" },
+      ],
     }),
   });
   try {
     await openSettings(mounted);
     const model = byLabel(mounted.container, "配置 1 模型") as HTMLSelectElement;
     await waitFor(() => optionValues(model).includes("magpie-1"), "网关模型");
-    assert.equal(optionLabels(model)[1], "Gateway Magpie");
+    assert.equal(optionLabels(model)[0], "Gateway Magpie");
 
     const reasoning = byLabel(
       mounted.container,
@@ -2938,16 +3032,17 @@ test("DOM: fixed Codex Magpie effort ignores host metadata and hides unrelated c
     ) as HTMLSelectElement;
     assert.deepEqual(
       optionValues(reasoning),
-      ["", "max"],
-      "已保存的目录外 effort 仍显示并可原样保存",
+      ["low", "max"],
+      "目录仍有其它档位时，已保存的目录外 effort 仍显示并可原样保存",
     );
+    assert.equal(reasoning.value, "max");
     const bareReasoning = byLabel(
       mounted.container,
       "配置 2 reasoning",
     ) as HTMLSelectElement;
     assert.deepEqual(
       optionValues(bareReasoning),
-      [""],
+      [],
       "缺少网关 effort 时不从宿主元数据新增选项",
     );
     const text = textOf(mounted.container);
@@ -2962,6 +3057,7 @@ test("DOM: fixed Codex Magpie effort ignores host metadata and hides unrelated c
     };
     assert.equal(body.configs[0]!.effort, "max");
     assert.equal(body.configs[0]!.model, "magpie-1");
+    assert.equal(body.configs[1]!.model, "magpie-no-effort");
     assert.equal(body.configs[1]!.effort, null);
     assert.equal("codex" in body.configs[0]!, false);
   } finally {
@@ -3011,7 +3107,7 @@ test("DOM: saving a Codex Magpie card preserves stored model and effort while it
         "配置 1 reasoning",
       ) as HTMLSelectElement;
       assert.equal(reasoning.value, "high");
-      assert.deepEqual(optionValues(reasoning), ["", "high"]);
+      assert.deepEqual(optionValues(reasoning), ["high"]);
 
       await waitFor(
         () => !button(mounted.container, "保存设置").disabled,

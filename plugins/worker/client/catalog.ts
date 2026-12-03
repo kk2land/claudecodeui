@@ -119,8 +119,8 @@ function withSavedModel(
  * default service) accepts; `items` only supplies metadata for those same ids, and the host
  * `models('codex')` catalog supplements older responses that carry no items. Hidden native
  * rows stay out because they are absent from `models`; while the directory or its models are
- * unavailable `providerModels` is null and only the null default plus any already stored
- * model/effort stay selectable.
+ * unavailable `providerModels` is null and only the null default (unless `fixedProvider`) plus
+ * any already stored model/effort stay selectable.
  */
 export function codexModelOptions(
   metadata: WorkerModelCatalog | null,
@@ -157,10 +157,32 @@ export function codexModelOptions(
     };
   });
   return withSavedModel(
-    [{ value: "", label: DEFAULT_MODEL_LABEL, effort: [] }, ...options],
+    fixedProvider
+      ? options
+      : [{ value: "", label: DEFAULT_MODEL_LABEL, effort: [] }, ...options],
     model,
     effort,
   );
+}
+
+/**
+ * Codex Magpie has no runner-default row: an unset selection resolves to the first gateway model
+ * and that model's first effort level, and both the select and the save payload use this same
+ * result. Only unset values fall back; explicit selections (including saved values the current
+ * catalog no longer reports) stay exactly as stored. Without a catalog, a model, or any effort
+ * level, the existing values are left untouched.
+ */
+export function resolveMagpieSelection(
+  models: ModelSelectOption[],
+  model: string | null,
+  effort: string | null,
+): { model: string | null; effort: string | null } {
+  const resolvedModel = model ?? models[0]?.value ?? null;
+  const resolvedEffort =
+    effort ??
+    models.find((option) => option.value === resolvedModel)?.effort[0] ??
+    null;
+  return { model: resolvedModel, effort: resolvedEffort };
 }
 
 /**
@@ -241,7 +263,7 @@ export function agyFallbackModelOptions(
   return agyModelOptions(catalog, model, "claude-gpt", AGY_NO_FALLBACK_LABEL);
 }
 
-/** Model rows for a draft config of any engine; unavailable catalogs yield only the default. */
+/** Model rows for a draft config, including saved values missing from its catalog. */
 export function modelOptionsFor(
   config: {
     type: SupportedWorkerType;
@@ -268,7 +290,10 @@ export function modelOptionsFor(
   );
 }
 
-/** Effort rows for the selected model; an unsupported stored effort stays selectable. */
+/**
+ * Effort rows for the selected model; an unsupported stored effort stays selectable. The empty
+ * runner-default row follows the model list, so Codex Magpie never offers it.
+ */
 export function effortOptionsFor(
   models: ModelSelectOption[],
   model: string | null,
@@ -276,8 +301,9 @@ export function effortOptionsFor(
 ): SelectOption[] {
   const selected = models.find((option) => option.value === (model ?? ""));
   const levels = selected?.effort ?? [];
+  const hasDefault = models.some((option) => option.value === "");
   const options: SelectOption[] = [
-    { value: "", label: DEFAULT_EFFORT_LABEL },
+    ...(hasDefault ? [{ value: "", label: DEFAULT_EFFORT_LABEL }] : []),
     ...levels.map((level) => ({ value: level, label: level })),
   ];
   if (effort && !levels.includes(effort))
