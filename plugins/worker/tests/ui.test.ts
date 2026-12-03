@@ -1413,8 +1413,12 @@ test("worker task graph: final acceptance keeps the last loaded header while its
     await waitFor(() => Boolean(byLabel(mounted.container, "任务详情 T-90")), "任务页");
     phase = "running";
     await waitFor(
-      () => textOf(taskDetail(mounted.container)?.querySelector(".worker-status")) === "已派发",
-      "运行中的页首",
+      () => {
+        const page = taskDetail(mounted.container);
+        return textOf(page?.querySelector(".worker-status")) === "已派发" &&
+          Boolean(page?.querySelector(".worker-task-detail"));
+      },
+      "运行详情已加载",
       6000,
     );
     phase = "accepted";
