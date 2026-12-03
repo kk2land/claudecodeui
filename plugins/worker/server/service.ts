@@ -279,6 +279,8 @@ export class WorkerService {
   private agyQuotaTimer: NodeJS.Timeout | null = null;
   private agyQuotaAbort: AbortController | null = null;
   private agyQuotaFetch: Promise<AgyQuotaSnapshot> | null = null;
+  /** Last successful `agy models` directory, reused for a minute from that successful read. */
+  private agyCatalogCache: { catalog: AgyModelCatalog; expiresAt: number } | null = null;
   private agyQuotaState: AgyQuotaSnapshot = {
     status: "loading",
     groups: [],
@@ -382,11 +384,20 @@ export class WorkerService {
   /**
    * Reads the local Antigravity CLI's model directory. `agy models` is network-backed, so the
    * settings page only calls this route when an agy config exists; the executable is resolved
-   * exactly like a Worker run's and inherits the same stripped environment.
+   * exactly like a Worker run's and inherits the same stripped environment. Only a successful
+   * read is cached, for one minute from its completion; failures are never cached and retry at once.
    */
   async agyCatalog(): Promise<AgyModelCatalog> {
+    if (this.agyCatalogCache && this.now() < this.agyCatalogCache.expiresAt) {
+      return this.agyCatalogCache.catalog;
+    }
     const environment = this.guardianEnvironment(this.environment);
-    return readAgyCatalog(this.executable("agy", environment), environment);
+    const catalog = await readAgyCatalog(
+      this.executable("agy", environment),
+      environment,
+    );
+    this.agyCatalogCache = { catalog, expiresAt: this.now() + 60_000 };
+    return catalog;
   }
 
   /**

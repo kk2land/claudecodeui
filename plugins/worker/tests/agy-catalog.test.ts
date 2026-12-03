@@ -133,6 +133,37 @@ test("agy catalog reports a failing or unreadable CLI instead of an empty direct
   await assert.rejects(() => third.service.agyCatalog(), /执行失败/);
 });
 
+test("agy catalog caches a successful minute and retries failures immediately", async (t) => {
+  const root = temporaryRoot("worker-agy-catalog-cache-");
+  const output = path.join(root, "agy-models.txt");
+  fs.writeFileSync(output, REAL_OUTPUT);
+  const { executable } = fakeAgy(
+    root,
+    "process.stdout.write(fs.readFileSync(" + JSON.stringify(output) + ", 'utf8'));\n",
+  );
+  let clock = 1_000_000;
+  const { service } = createService(t, root, {}, {
+    executablePaths: { agy: executable },
+    now: () => clock,
+  });
+  const first = parseAgyCatalog(REAL_OUTPUT);
+
+  assert.deepEqual(await service.agyCatalog(), first);
+  // Changing the CLI output under a live cache must not be observed before the minute elapses.
+  fs.writeFileSync(output, "no rows here\n");
+  clock += 59_999;
+  assert.deepEqual(await service.agyCatalog(), first);
+  // Exactly one minute after the successful read the next call reads again and surfaces the
+  // now-unparseable output instead of serving the stale directory.
+  clock += 1;
+  await assert.rejects(() => service.agyCatalog(), /无法解析/);
+  // A failed read is not cached: the same instant retries and picks up the new directory.
+  fs.writeFileSync(output, "gemini-5-neon-high\tGemini 5 Neon (High)\n");
+  assert.deepEqual(await service.agyCatalog(), {
+    models: [{ id: "gemini-5-neon-high", label: "Gemini 5 Neon (High)" }],
+  });
+});
+
 test("readAgyCatalog keeps stderr out of its error", async () => {
   const root = temporaryRoot("worker-agy-catalog-stderr-");
   const { executable } = fakeAgy(
