@@ -59,16 +59,16 @@ Build signed Android release APKs for `arm64-v8a` only.
 
 ## Local manual testing
 
-Use this flow when a change needs to be verified in a real browser:
+Use this flow when a change needs to be verified in a real browser. When project Workers are enabled, assign the entire checklist to one testing Worker, which runs build, dev startup and browser validation. The main session's role is accepting based on the Worker's evidence from the build, startup and browser validation. When project Workers are explicitly disabled or the environment has no configured Worker workflow, Codex runs the same steps directly.
 
-1. Codex runs `npm run build` from this repository and checks that it succeeds.
-2. Codex runs these commands directly, in order, without asking the user to run them or confirm:
+1. Run `npm run build` from this repository and check that it succeeds.
+2. Run these commands directly, in order, without asking the user to run them or confirm:
    - `/Users/agent/Projects/ops/cloudcli_init.sh 1`
    - `/Users/agent/Projects/ops/cloudcli.sh dev`
-3. Codex confirms `http://localhost:3000` is ready and checks `/Users/agent/workspaces/tap/dev/cloudcli.log` for startup and plugin errors, then uses `$ego-browser` to open `http://localhost:3000` and verify the affected frontend functionality.
+3. Confirm `http://localhost:3000` is ready and check `/Users/agent/workspaces/tap/dev/cloudcli.log` for startup and plugin errors, then use `$ego-browser` to open `http://localhost:3000` and verify the affected frontend functionality.
 
-The `dev` command serves the existing build output in `dist-server/server/modules/cli/cli.js` using the home directory `/Users/agent/workspaces/tap/dev`, and starts it in the background with `nohup ... >$HOME/cloudcli.log 2>&1 &`. Run the startup commands in a persistent terminal session and keep that session open during testing; a short-lived execution can return successfully without leaving the background server running. If code changes during verification, Codex rebuilds, reruns both commands in order, confirms readiness, and then continues browser verification.
+The `dev` command serves the existing build output in `dist-server/server/modules/cli/cli.js` using the home directory `/Users/agent/workspaces/tap/dev`, and starts it in the background with `nohup ... >$HOME/cloudcli.log 2>&1 &`. Run the startup commands in a persistent terminal session and keep that session open during testing; a short-lived execution can return successfully without leaving the background server running. If code changes during verification, rebuild, rerun both commands in order, confirm readiness, and then continue browser verification.
 
-Codex can stop the service directly with `/Users/agent/Projects/ops/cloudcli.sh dev stop`. The `stop` command only waits for the running service to shut down; it does not restart it.
+If you need to stop `dev`, run `/Users/agent/Projects/ops/cloudcli.sh dev stop`. The `stop` command only waits for the running service to shut down and leaves `dev` stopped; it does not restart it.
 
 Credentials stay out of Git. The test username and password live in `.claude/local-testing.env` (untracked and gitignored) as `CLAUDECODEUI_TEST_USERNAME` and `CLAUDECODEUI_TEST_PASSWORD`; read them locally when you actually run a browser test. Never copy the password into tracked files or into this document.

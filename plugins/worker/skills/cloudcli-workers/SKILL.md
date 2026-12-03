@@ -6,15 +6,19 @@ description: Delegate CloudCLI Worker tasks through MCP, or manage existing Work
 # CloudCLI Worker checklist
 
 The resident entry owns selection and fallback. If no global entry was loaded, apply that gate here:
-any skill marked disabled uses normal tools; work directly only for trivial work; otherwise delegate.
-Then follow this checklist. Details are in `references/routing.md` and `references/workflows.md`;
-`references/legacy.md` is only for an old host or an existing Markdown plan.
+any skill marked disabled uses normal tools. When project Workers are enabled, delegate all
+implementation and validation to Workers. Work directly only when project Workers are explicitly
+disabled or the environment has no configured Worker workflow. Then follow this checklist. Details
+are in `references/routing.md` and `references/workflows.md`. `references/legacy.md` is only for an
+old host or an existing Markdown plan.
 
 ## 1. Gate
 
 - When all four `worker_task_*` tools are present in the tool list, call
   `worker_context({ view: "capabilities" })` once. `projectWorkers.enabled === false` means handle
-  the turn directly; existing Workers remain manageable. Enable batch only when
+  the turn directly. Existing Workers remain manageable. For an enabled project, an MCP error,
+  unavailable MCP tools, or a failed dispatch requires recovery through Worker management or
+  reporting the blocker and relevant attempts. Do not take over. Enable batch only when
   `capabilities.taskGraph === true`; tool presence alone does not confirm batch support.
 - With an old tool list, use the legacy gate and `worker_context({ view: "compact" })` when
   supported, checking `projectWorkers.enabled === false` first. Do not fail the gate because an old
@@ -24,8 +28,15 @@ Then follow this checklist. Details are in `references/routing.md` and `referenc
 
 ## 2. Plan
 
-- The main agent owns plan, architecture, decomposition, plan review, and integration. Workers do
-  implementation and tests.
+- The parent owns planning, architecture, decomposition, plan review, Worker management,
+  administrative integration, and acceptance from actual diffs, logs, and artifacts. Read-only
+  evidence inspection remains a parent duty.
+- Workers own every source or style edit (including small or mechanical changes), build, automated or
+  manual test, and browser or render validation. A project verification checklist assigns repository
+  verification steps to the assigned Worker. Do not present direct edits or checks as exceptions. If
+  integration, conflict resolution, or acceptance requires an edit, assign Worker rework through the
+  existing flow, or a scoped Worker task when the work is genuinely new. Authorized integration of
+  unchanged accepted artifacts remains a parent duty.
 - Split independently acceptable results; use separate read-only `code_review` tasks for independent
   review surfaces and combine only an indivisible cross-item judgment. Do not force roles. For shared
   input, one writer owns the contract; others use the agreed sample or fixture.
@@ -56,8 +67,8 @@ Then follow this checklist. Details are in `references/routing.md` and `referenc
 ## 4. Accept
 
 - A notification may carry `taskId`, `version`, `reason`, and `evidence`. If evidence is sufficient,
-  verify the actual diff/artifacts, make a CAS `worker_task_update`, and `ack`; routine completion
-  does not require `worker_task_result`, `worker_task_snapshot`, or `worker_logs`.
+  verify the actual diffs/logs/artifacts, make a CAS `worker_task_update`, and `ack`. Routine
+  completion does not require `worker_task_result`, `worker_task_snapshot`, or `worker_logs`.
 - `accept`: `review`, successful attempt, accepted dependencies; idempotent.
 - `rework`: `review` or `accepted`; same `taskId`, new attempt, version + 1; invalidates downstream.
 - `handoff`: an existing result (`running`/`review`/`accepted`); same `taskId`/`version`/`runId`,
