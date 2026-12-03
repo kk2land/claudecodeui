@@ -8,7 +8,7 @@ import type {
   WorkerTaskSummary,
   WorkerType,
 } from "../shared/contracts.js";
-import { STATUS_LABELS, TYPE_LABELS, elapsedSeconds, shortId } from "./format.js";
+import { STATUS_LABELS, TYPE_LABELS, shortId } from "./format.js";
 import { layoutLiveTasks, type LiveTaskLayoutMode } from "./liveTaskGraphLayout.js";
 import { displayTaskName, isActiveWorker } from "./overview.js";
 import { taskStatus as ledgerTaskStatus } from "./taskPanel.js";
@@ -27,8 +27,6 @@ type Node = {
   engine: WorkerType | null;
   status: Status;
   dependsOn: string[];
-  startedAt: string | null;
-  finishedAt: string | null;
   target: LiveTaskTarget;
 };
 type Group = {
@@ -129,7 +127,6 @@ function graphData(
       attachedRuns.add(key);
       if (task.runStatus) runStatuses.set(key, task.runStatus);
     }
-    const confirmedRun = key && (task.runStatus !== null || worker);
     const group = groupFor(task.projectId, task.parentSessionId);
     group.plans.add(task.planId);
     group.nodes.push({
@@ -139,8 +136,6 @@ function graphData(
       engine: task.engine ?? worker?.type ?? null,
       status: taskStatus(task, worker?.latestRun?.status ?? task.runStatus),
       dependsOn: task.dependsOn,
-      startedAt: confirmedRun ? task.startedAt ?? worker?.latestRun?.startedAt ?? null : null,
-      finishedAt: confirmedRun ? task.finishedAt ?? worker?.latestRun?.finishedAt ?? null : null,
       target: { kind: "task", task },
     });
   }
@@ -156,8 +151,6 @@ function graphData(
       engine: worker.type,
       status: runStatus(run.status),
       dependsOn: [],
-      startedAt: run.startedAt,
-      finishedAt: run.finishedAt,
       target: { kind: "worker", workerId: worker.id, runId: run.id },
     });
   }
@@ -182,10 +175,9 @@ function graphData(
   return { layouts, running };
 }
 
-export function LiveTaskGraph({ tasks, workers, now, onOpen, currentProject }: {
+export function LiveTaskGraph({ tasks, workers, onOpen, currentProject }: {
   tasks: WorkerTaskGraphItem[];
   workers: WorkerRecord[];
-  now: number;
   onOpen: (target: LiveTaskTarget) => void;
   currentProject?: { name: string; path: string } | null;
 }) {
@@ -251,7 +243,7 @@ export function LiveTaskGraph({ tasks, workers, now, onOpen, currentProject }: {
     : projectId;
 
   return (
-    <div className={"worker-task-graph-view" + (vertical ? " worker-task-graph-view-vertical" : "")}>
+    <div className="worker-task-graph-view">
       <style>{styles}</style>
       <section className="worker-task-graph-section" aria-label="运行中的任务">
         <header className="worker-task-graph-heading" ref={graphHeading}>
@@ -320,57 +312,6 @@ export function LiveTaskGraph({ tasks, workers, now, onOpen, currentProject }: {
               </div>
             );
           }) : <div className="worker-task-graph-empty">暂无任务</div>}
-        </div>
-      </section>
-
-      <section className="worker-task-graph-section" aria-label="任务列表">
-        <header className="worker-task-graph-heading"><h3>任务列表</h3></header>
-        <div className="worker-task-graph-table-scroll">
-          <table className="worker-task-graph-table">
-            <thead><tr><th scope="col">任务名称</th><th scope="col">状态</th><th scope="col">执行引擎</th><th scope="col">依赖</th><th scope="col">耗时</th></tr></thead>
-            {layouts.map(({ group, layout, nodesByKey, repeatedNames }) => (
-              <tbody key={scopeKey(group.projectId, group.parentSessionId)}>
-                {multipleScopes ? (
-                  <tr className="worker-task-graph-group-row">
-                    <th colSpan={5} scope="rowgroup" title={"项目 " + group.projectId + " · 会话 " + group.parentSessionId}>
-                      <span className="worker-task-graph-group-label">
-                        <span title={projectName(group.projectId) + " · 项目 " + group.projectId}>{projectName(group.projectId)}</span>
-                        <span title={group.parentSessionId}>会话 {shortId(group.parentSessionId, 6)}</span>
-                      </span>
-                    </th>
-                  </tr>
-                ) : null}
-                {layout.nodes.map(({ key }) => {
-                  const node = nodesByKey.get(key)!;
-                  const seconds = elapsedSeconds(node.startedAt, node.finishedAt, now);
-                  const duration = seconds === null ? "—" : [
-                    ...(seconds >= 3600 ? [Math.floor(seconds / 3600)] : []),
-                    String(Math.floor((seconds % 3600) / 60)).padStart(2, "0"),
-                    String(seconds % 60).padStart(2, "0"),
-                  ].join(":");
-                  const dependencyText = node.dependsOn.join(", ") || "—";
-                  const scope = multipleScopes ? " · 项目 " + group.projectId + " · 会话 " + group.parentSessionId : "";
-                  return (
-                    <tr key={key} onClick={() => onOpen(node.target)}>
-                      <td>
-                        <button type="button" className="worker-task-graph-row-name" aria-label={"查看任务 " + node.name + scope} aria-description={"任务编号 " + node.id} title={node.name + scope}>
-                          <span className={"worker-task-graph-id" + (repeatedNames.has(node.name) ? " worker-task-graph-id-repeated" : "")} title={node.id}>
-                            {repeatedNames.has(node.name) ? node.id : shortId(node.id)}
-                          </span>
-                          <span className="worker-task-graph-row-title">{node.name}</span>
-                        </button>
-                      </td>
-                      <td><StatusPill status={node.status} /></td>
-                      <td>{node.engine ? TYPE_LABELS[node.engine] : "—"}</td>
-                      <td className="worker-task-graph-dependencies" title={dependencyText}>{dependencyText}</td>
-                      <td><span className="worker-task-graph-duration">{duration}<ChevronRight size={16} aria-hidden="true" /></span></td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            ))}
-          </table>
-          {!layouts.length ? <div className="worker-task-graph-empty">暂无任务</div> : null}
         </div>
       </section>
     </div>

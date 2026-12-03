@@ -86,8 +86,7 @@
   white-space: nowrap;
 }
 
-.worker-task-graph-scroll,
-.worker-task-graph-table-scroll {
+.worker-task-graph-scroll {
   max-width: 100%;
   min-width: 0;
   overflow-x: auto;
@@ -198,125 +197,6 @@
   to { transform: rotate(360deg); }
 }
 
-.worker-task-graph-table-scroll {
-  border: 1px solid var(--worker-border);
-  border-radius: 8px;
-}
-
-.worker-task-graph-table {
-  width: 100%;
-  min-width: 740px;
-  border-collapse: collapse;
-  table-layout: fixed;
-  font-size: 14px;
-  text-align: left;
-}
-
-.worker-task-graph-table th {
-  padding: 8px 12px;
-  background: var(--worker-soft);
-  color: var(--worker-ink);
-  font-weight: 600;
-}
-
-.worker-task-graph-table th:nth-child(1) { width: 33%; }
-.worker-task-graph-table th:nth-child(2) { width: 18%; }
-.worker-task-graph-table th:nth-child(3) { width: 15%; }
-.worker-task-graph-table th:nth-child(4) { width: 20%; }
-.worker-task-graph-table th:nth-child(5) { width: 14%; }
-
-.worker-task-graph-table td {
-  overflow: hidden;
-  padding: 8px 12px;
-  border-top: 1px solid var(--worker-border);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.worker-task-graph-table tbody tr {
-  cursor: pointer;
-}
-
-.worker-task-graph-table tbody tr:hover,
-.worker-task-graph-table tbody tr:focus-within {
-  background: var(--worker-softer);
-}
-
-.worker-task-graph-table .worker-task-graph-group-row {
-  cursor: default;
-}
-
-.worker-task-graph-table .worker-task-graph-group-row th {
-  padding: 7px 12px;
-  border-top: 1px solid var(--worker-border);
-  background: var(--worker-softer);
-  color: var(--worker-muted);
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.worker-task-graph-group-label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  white-space: nowrap;
-}
-
-.worker-task-graph-group-label > span:first-child {
-  max-width: 180px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.worker-plugin button.worker-task-graph-row-name,
-.worker-plugin button.worker-task-graph-row-name:hover:not(:disabled) {
-  display: flex;
-  width: 100%;
-  min-width: 0;
-  justify-content: flex-start;
-  gap: 10px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  text-align: left;
-}
-
-.worker-task-graph-id {
-  flex: 0 0 auto;
-  max-width: 42%;
-  overflow: hidden;
-  padding: 1px 7px;
-  border-radius: 5px;
-  background: var(--worker-soft);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  text-overflow: ellipsis;
-}
-
-.worker-task-graph-row-title {
-  min-width: 0;
-  overflow: hidden;
-  font-weight: 600;
-  text-overflow: ellipsis;
-}
-
-.worker-task-graph-dependencies,
-.worker-task-graph-duration {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-.worker-task-graph-duration {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.worker-task-graph-duration svg {
-  flex: none;
-  color: var(--worker-muted);
-}
-
 .worker-task-graph-empty {
   padding: 20px 14px;
   color: var(--worker-muted);
@@ -335,10 +215,6 @@
   .worker-task-graph-node-meta { font-size: 13px; }
   .worker-task-graph-view .worker-badge { font-size: 13px; line-height: 1.3; }
   .worker-task-graph-view .worker-badge svg { width: 14px; height: 14px; }
-  .worker-task-graph-table { font-size: 15px; }
-  .worker-task-graph-table th,
-  .worker-task-graph-table td { padding-top: 10px; padding-bottom: 10px; }
-  .worker-task-graph-id { font-size: 12px; }
 }
 
 .worker-task-graph-stage-vertical {
@@ -418,27 +294,8 @@
   display: none;
 }
 
-.worker-task-graph-view-vertical .worker-task-graph-table td:first-child {
-  padding-top: 0;
-  padding-bottom: 0;
-}
-
-.worker-plugin .worker-task-graph-view-vertical button.worker-task-graph-row-name {
-  min-height: 44px;
-}
-
-.worker-task-graph-id-repeated {
-  flex: 0 1 auto;
-  max-width: 65%;
-  overflow: visible;
-  overflow-wrap: anywhere;
-  text-overflow: clip;
-  white-space: normal;
-}
-
 @media (max-width: 540px) {
   .worker-task-graph-section { padding: 12px; }
-  .worker-task-graph-group-label > span:first-child { max-width: 100px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

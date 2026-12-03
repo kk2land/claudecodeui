@@ -21,7 +21,7 @@ import {
 } from "./api.js";
 import { ConversationPane } from "./conversationPane.js";
 import { LiveTaskGraph, type LiveTaskTarget } from "./liveTaskGraph.js";
-import { WorkerHistory, WorkerLive } from "./overviewList.js";
+import { AgyCooldown, WorkerHistory, WorkerLive } from "./overviewList.js";
 import {
   displayTaskName,
   isActiveWorker,
@@ -778,11 +778,10 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
   const [task, setTask] = useState<WorkerTaskSummary | null>(null);
   // A worker opened from a task page returns to that task, not to the list.
   const [detailOrigin, setDetailOrigin] = useState<"list" | "task">("list");
-  const [liveOpen, setLiveOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollMemory = useRef<Record<string, number>>({});
   const pendingScroll = useRef<number | null>(null);
-  // The graph node, table row or ledger row that opened the task page, so returning by its
+  // The graph node or ledger row that opened the task page, so returning by its
   // explicit button restores keyboard focus to that same entry instead of dropping it on body.
   const listFocus = useRef<HTMLElement | null>(null);
   const [detail, setDetail] = useState<WorkerDetail | null>(null);
@@ -808,7 +807,6 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
     setSelectedRunId(null);
     setTask(null);
     setDetailOrigin("list");
-    setLiveOpen(false);
     setDetail(null);
     setDetailError("");
     setView("list");
@@ -825,8 +823,6 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
     if (view !== next)
       scrollMemory.current[view] = rootRef.current?.scrollTop ?? 0;
     pendingScroll.current = scrollMemory.current[next] ?? 0;
-    // Leaving the list releases the live conversation so a hidden page never keeps streaming.
-    if (view === "list" && next !== "list") setLiveOpen(false);
     setView(next);
   };
   useEffect(() => {
@@ -1277,41 +1273,15 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
               <p className="worker-hint">
                 当前没有打开的项目，仅显示全部视图。打开项目后可查看本项目或会话的任务。
               </p>
-            ) : !context.session ? (
-              <p className="worker-hint">
-                当前没有打开的会话，会话视图已禁用；项目视图仍可用。
-              </p>
             ) : null}
+            {liveOverview ? <AgyCooldown snapshot={liveOverview} now={now} /> : null}
             {taskLayout ? (
-              <>
-                <LiveTaskGraph
-                  tasks={graphTasks!}
-                  workers={liveOverview ? liveOverview.workers : []}
-                  now={now}
-                  onOpen={openTarget}
-                  currentProject={context.project}
-                />
-                <details
-                  className="worker-realtime"
-                  open={liveOpen}
-                  onToggle={(event) => setLiveOpen(event.currentTarget.open)}
-                >
-                  <summary>实时日志与运行卡片</summary>
-                  {liveOpen && liveOverview ? (
-                    <WorkerLive
-                      api={api}
-                      host={host}
-                      snapshot={liveOverview}
-                      now={now}
-                      busy={busy}
-                      onOpen={(workerId) => openWorker(workerId, null)}
-                      onCancel={cancelWorker}
-                    />
-                  ) : liveOverview ? null : (
-                    <p className="worker-muted">正在读取 Worker 状态…</p>
-                  )}
-                </details>
-              </>
+              <LiveTaskGraph
+                tasks={graphTasks!}
+                workers={liveOverview ? liveOverview.workers : []}
+                onOpen={openTarget}
+                currentProject={context.project}
+              />
             ) : liveOverview ? (
               <WorkerLive
                 api={api}

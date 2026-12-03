@@ -365,7 +365,44 @@ function TableShell({
   );
 }
 
-/** The live first screen: cooldown, worker cards, and compact queued rows. */
+export function AgyCooldown({ snapshot, now }: {
+  snapshot: WorkerOverviewSnapshot;
+  now: number;
+}) {
+  // Each active quota pool gets its own countdown; a host that only reports the legacy global
+  // deadline keeps the single generic line.
+  const cooldowns = (snapshot.agyCooldowns ?? []).flatMap((item) => {
+    const remaining = cooldownRemaining(item.until, now);
+    return remaining === null
+      ? []
+      : [{ group: item.group, remaining, reason: item.reason }];
+  });
+  const legacy = cooldowns.length
+    ? null
+    : cooldownRemaining(snapshot.agyCooldownUntil, now);
+
+  return (
+    <>
+      {cooldowns.length ? (
+        cooldowns.map((item) => (
+          <p className="worker-cooldown" role="status" key={item.group}>
+            <Clock3 size={13} /> {AGY_QUOTA_GROUP_LABELS[item.group]} 冷却中：
+            <strong>{formatCooldown(item.remaining)}</strong>{" "}
+            后可启动该组 Antigravity 任务
+            {item.reason === "runtime" ? "（运行限流）" : null}
+          </p>
+        ))
+      ) : legacy !== null ? (
+        <p className="worker-cooldown" role="status">
+          <Clock3 size={13} /> Antigravity 冷却中：
+          <strong>{formatCooldown(legacy)}</strong> 后可启动新的 Antigravity 任务
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+/** Running cards and queued rows for hosts without a task graph. */
 export function WorkerLive({
   api,
   host,
@@ -415,97 +452,68 @@ export function WorkerLive({
     });
   };
 
-  // Each active quota pool gets its own countdown; a host that only reports the legacy global
-  // deadline keeps the single generic line.
-  const cooldowns = (snapshot.agyCooldowns ?? []).flatMap((item) => {
-    const remaining = cooldownRemaining(item.until, now);
-    return remaining === null
-      ? []
-      : [{ group: item.group, remaining, reason: item.reason }];
-  });
-  const legacy = cooldowns.length
-    ? null
-    : cooldownRemaining(snapshot.agyCooldownUntil, now);
-
   return (
-    <>
-      {cooldowns.length ? (
-        cooldowns.map((item) => (
-          <p className="worker-cooldown" role="status" key={item.group}>
-            <Clock3 size={13} /> {AGY_QUOTA_GROUP_LABELS[item.group]} 冷却中：
-            <strong>{formatCooldown(item.remaining)}</strong>{" "}
-            后可启动该组 Antigravity 任务
-            {item.reason === "runtime" ? "（运行限流）" : null}
-          </p>
-        ))
-      ) : legacy !== null ? (
-        <p className="worker-cooldown" role="status">
-          <Clock3 size={13} /> Antigravity 冷却中：
-          <strong>{formatCooldown(legacy)}</strong> 后可启动新的 Antigravity 任务
-        </p>
-      ) : null}
-      <section className="worker-live">
-        <div className="worker-live-head">
-          <h3>
-            运行中的任务 <small>{active}</small>
-          </h3>
-          <div className="worker-carousel">
-            <button
-              aria-label="上一组卡片"
-              disabled={!cards.length}
-              onClick={() => shift(-1)}
-            >
-              <ChevronLeft size={15} />
-            </button>
-            <button
-              aria-label="下一组卡片"
-              disabled={!cards.length}
-              onClick={() => shift(1)}
-            >
-              <ChevronRight size={15} />
-            </button>
-          </div>
-        </div>
-        {cards.length ? (
-          <div
-            className="worker-cards"
-            data-count={cards.length}
-            ref={cardsRef}
+    <section className="worker-live">
+      <div className="worker-live-head">
+        <h3>
+          运行中的任务 <small>{active}</small>
+        </h3>
+        <div className="worker-carousel">
+          <button
+            aria-label="上一组卡片"
+            disabled={!cards.length}
+            onClick={() => shift(-1)}
           >
-            {cards.map((worker) => (
-              <Card
-                key={worker.id}
-                api={api}
-                host={host}
-                worker={worker}
-                now={now}
-                busy={busy}
-                onOpen={() => onOpen(worker.id)}
-                onCancel={() => onCancel(worker)}
-              />
-            ))}
-          </div>
-        ) : (
-          <p className="worker-muted worker-empty-inline">
-            当前范围没有运行中的任务。
-          </p>
-        )}
-        {compact.length ? (
-          <ul className="worker-compact" aria-label="排队与未确认任务">
-            {compact.map((worker) => (
-              <QueuedRow
-                key={worker.id}
-                worker={worker}
-                now={now}
-                busy={busy}
-                onOpen={() => onOpen(worker.id)}
-                onCancel={() => onCancel(worker)}
-              />
-            ))}
-          </ul>
-        ) : null}
-      </section>
-    </>
+            <ChevronLeft size={15} />
+          </button>
+          <button
+            aria-label="下一组卡片"
+            disabled={!cards.length}
+            onClick={() => shift(1)}
+          >
+            <ChevronRight size={15} />
+          </button>
+        </div>
+      </div>
+      {cards.length ? (
+        <div
+          className="worker-cards"
+          data-count={cards.length}
+          ref={cardsRef}
+        >
+          {cards.map((worker) => (
+            <Card
+              key={worker.id}
+              api={api}
+              host={host}
+              worker={worker}
+              now={now}
+              busy={busy}
+              onOpen={() => onOpen(worker.id)}
+              onCancel={() => onCancel(worker)}
+            />
+          ))}
+        </div>
+      ) : (
+        <p className="worker-muted worker-empty-inline">
+          当前范围没有运行中的任务。
+        </p>
+      )}
+      {compact.length ? (
+        <ul className="worker-compact" aria-label="排队与未确认任务">
+          {compact.map((worker) => (
+            <QueuedRow
+              key={worker.id}
+              worker={worker}
+              now={now}
+              busy={busy}
+              onOpen={() => onOpen(worker.id)}
+              onCancel={() => onCancel(worker)}
+            />
+          ))}
+        </ul>
+      ) : null}
+    </section>
   );
 }
 
@@ -719,11 +727,6 @@ export function WorkerHistory({
           ) : null}
         </div>
       </details>
-      {settings ? (
-        <p className="worker-hint">
-          <Bell size={13} /> Worker 由主会话通过 CloudCLI Worker MCP 启动；此页面只读状态并执行停止、恢复、清理和通知重试。
-        </p>
-      ) : null}
     </>
   );
 }

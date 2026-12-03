@@ -1737,37 +1737,10 @@
 .worker-list-view[hidden] {
   display: none;
 }
-/* The task first screen leads with the graph and its table; it keeps its natural height so the
-   live cards and history below scroll with the page instead of forcing the old full-height fill. */
+/* The task graph and history share the page's scroll container. */
 .worker-task-screen {
   flex: 0 0 auto;
   height: auto;
-}
-.worker-realtime {
-  margin: 4px 0 18px;
-  border: 1px solid var(--worker-border);
-  border-radius: 10px;
-  background: var(--worker-bg);
-}
-.worker-realtime > summary {
-  padding: 10px 12px;
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-}
-.worker-realtime > summary:focus-visible {
-  outline: 2px solid var(--worker-blue);
-  outline-offset: -2px;
-}
-.worker-realtime[open] > summary {
-  border-bottom: 1px solid var(--worker-border);
-}
-.worker-realtime > .worker-muted {
-  margin: 0;
-  padding: 10px 12px;
-}
-.worker-realtime > .worker-live {
-  padding: 12px;
 }
 /* A task page is one independent task identity; it scrolls as a page of the plugin root. */
 .worker-plugin[data-view="task"] {
