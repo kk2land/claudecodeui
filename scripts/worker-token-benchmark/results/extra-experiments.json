@@ -1,0 +1,471 @@
+{
+  "generatedAt": "2026-12-02T11:05:17.600Z",
+  "sourceDir": "/tmp",
+  "filePattern": "/^wb-.*\\.json$/",
+  "dedupeRule": "(target, name, startedAt)",
+  "note": "主 JSON 的 priorNonNativeArchive（2 条失败、73,478 input）只是原主文件最后快照的子集，不能描述为全部额外实验；本表以 /tmp/wb-*.json 按 (target, name, startedAt) 去重为准。",
+  "files": {
+    "scanned": 20,
+    "used": 18,
+    "skipped": [
+      {
+        "file": "wb-native-preflight-candidate.json",
+        "reason": "schema=缺失（不是 schema 1 直连实验）"
+      },
+      {
+        "file": "wb-native-preflight-legacy.json",
+        "reason": "schema=缺失（不是 schema 1 直连实验）"
+      }
+    ]
+  },
+  "rawSamples": 18,
+  "duplicates": [],
+  "aggregate": {
+    "samples": 18,
+    "requests": 176,
+    "input": 1022109,
+    "cached": 492020,
+    "output": 11835,
+    "total": 1033944,
+    "succeeded": 6,
+    "failed": 12
+  },
+  "byTarget": [
+    {
+      "key": "candidate",
+      "samples": 2,
+      "requests": 9,
+      "input": 40316,
+      "cached": 21271,
+      "output": 567,
+      "failed": 0
+    },
+    {
+      "key": "legacy",
+      "samples": 16,
+      "requests": 167,
+      "input": 981793,
+      "cached": 470749,
+      "output": 11268,
+      "failed": 12
+    }
+  ],
+  "byScenario": [
+    {
+      "key": "dependency",
+      "samples": 2,
+      "requests": 15,
+      "input": 81574,
+      "cached": 35790,
+      "output": 1120,
+      "failed": 1
+    },
+    {
+      "key": "direct",
+      "samples": 2,
+      "requests": 2,
+      "input": 210,
+      "cached": 0,
+      "output": 68,
+      "failed": 0
+    },
+    {
+      "key": "parallel",
+      "samples": 1,
+      "requests": 5,
+      "input": 25151,
+      "cached": 10068,
+      "output": 630,
+      "failed": 0
+    },
+    {
+      "key": "restart",
+      "samples": 7,
+      "requests": 88,
+      "input": 533264,
+      "cached": 261225,
+      "output": 5188,
+      "failed": 7
+    },
+    {
+      "key": "rework",
+      "samples": 3,
+      "requests": 39,
+      "input": 235126,
+      "cached": 114624,
+      "output": 2487,
+      "failed": 3
+    },
+    {
+      "key": "single",
+      "samples": 3,
+      "requests": 27,
+      "input": 146784,
+      "cached": 70313,
+      "output": 2342,
+      "failed": 1
+    }
+  ],
+  "attempts": [
+    {
+      "target": "candidate",
+      "name": "direct",
+      "ok": true,
+      "startedAt": "2026-12-02T10:01:45.056Z",
+      "requests": 1,
+      "usage": {
+        "input": 105,
+        "cached": 0,
+        "output": 34,
+        "total": 139
+      },
+      "error": null,
+      "source": {
+        "file": "wb-cand-direct.json",
+        "sha256": "90db3249aad839113faf3ff34afd6438eac7d2c1337e4a49e58658aa9d79a194",
+        "bytes": 6206,
+        "modifiedAt": "2026-12-02T10:01:47.979Z"
+      }
+    },
+    {
+      "target": "candidate",
+      "name": "single",
+      "ok": true,
+      "startedAt": "2026-12-02T10:02:04.495Z",
+      "requests": 8,
+      "usage": {
+        "input": 40211,
+        "cached": 21271,
+        "output": 533,
+        "total": 40744
+      },
+      "error": null,
+      "source": {
+        "file": "wb-cand-single.json",
+        "sha256": "2039059de929b707ced0c0c685d8aa93fbb780de9a95fe9cf80bb95c4bd1ba1c",
+        "bytes": 20484,
+        "modifiedAt": "2026-12-02T10:02:30.444Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "dependency",
+      "ok": false,
+      "startedAt": "2026-12-02T09:39:27.086Z",
+      "requests": 7,
+      "usage": {
+        "input": 37841,
+        "cached": 16436,
+        "output": 573,
+        "total": 38414
+      },
+      "error": null,
+      "source": {
+        "file": "wb-dependency.json",
+        "sha256": "0530a4dd09af19f0a7cec740ebb718bdad55ec407ef8b2abd345cfbbe5d7daaa",
+        "bytes": 22633,
+        "modifiedAt": "2026-12-02T09:39:53.005Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "dependency",
+      "ok": true,
+      "startedAt": "2026-12-02T09:40:39.149Z",
+      "requests": 8,
+      "usage": {
+        "input": 43733,
+        "cached": 19354,
+        "output": 547,
+        "total": 44280
+      },
+      "error": null,
+      "source": {
+        "file": "wb-dependency2.json",
+        "sha256": "896bf0f7fd4ee02b2dd977d9bb2c51e8ff6e7976220a4d41a742b20fbc73f5c7",
+        "bytes": 23553,
+        "modifiedAt": "2026-12-02T09:41:08.931Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "direct",
+      "ok": true,
+      "startedAt": "2026-12-02T09:35:42.184Z",
+      "requests": 1,
+      "usage": {
+        "input": 105,
+        "cached": 0,
+        "output": 34,
+        "total": 139
+      },
+      "error": null,
+      "source": {
+        "file": "wb-direct.json",
+        "sha256": "688352e97b59066fc1749f44b60584101a81588772e06e6363e7c3b8bb859262",
+        "bytes": 5497,
+        "modifiedAt": "2026-12-02T09:35:45.925Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "restart",
+      "ok": false,
+      "startedAt": "2026-12-02T10:03:05.072Z",
+      "requests": 13,
+      "usage": {
+        "input": 80139,
+        "cached": 39562,
+        "output": 742,
+        "total": 80881
+      },
+      "error": null,
+      "source": {
+        "file": "wb-legacy-restart.json",
+        "sha256": "ff2de4577f02db226e589e9686f4d01948c476d411e1652ed3285a1134dbe855",
+        "bytes": 28765,
+        "modifiedAt": "2026-12-02T10:03:57.028Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "restart",
+      "ok": false,
+      "startedAt": "2026-12-02T10:04:25.532Z",
+      "requests": 10,
+      "usage": {
+        "input": 57587,
+        "cached": 26803,
+        "output": 559,
+        "total": 58146
+      },
+      "error": null,
+      "source": {
+        "file": "wb-legacy-restart2.json",
+        "sha256": "b91a5e037ff7377da24ed8dd50a59a89a812cb8f9c2f0f2514ea7617fe62716b",
+        "bytes": 26042,
+        "modifiedAt": "2026-12-02T10:05:03.256Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "parallel",
+      "ok": true,
+      "startedAt": "2026-12-02T09:38:49.232Z",
+      "requests": 5,
+      "usage": {
+        "input": 25151,
+        "cached": 10068,
+        "output": 630,
+        "total": 25781
+      },
+      "error": null,
+      "source": {
+        "file": "wb-parallel.json",
+        "sha256": "688fa3598d88f9d4fd4dd40bf2811071f4d6969fdf54db6844a362d95aeb51eb",
+        "bytes": 24788,
+        "modifiedAt": "2026-12-02T09:39:18.382Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "restart",
+      "ok": false,
+      "startedAt": "2026-12-02T09:47:32.272Z",
+      "requests": 13,
+      "usage": {
+        "input": 79199,
+        "cached": 38889,
+        "output": 800,
+        "total": 79999
+      },
+      "error": "worker_resume: missing worker/run receipt",
+      "source": {
+        "file": "wb-restart.json",
+        "sha256": "8185b68a59e75fc315c7d3904e3d5293363f531e069a33d81901a78d77781ec3",
+        "bytes": 24555,
+        "modifiedAt": "2026-12-02T09:48:12.869Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "restart",
+      "ok": false,
+      "startedAt": "2026-12-02T09:49:24.379Z",
+      "requests": 13,
+      "usage": {
+        "input": 79840,
+        "cached": 39684,
+        "output": 769,
+        "total": 80609
+      },
+      "error": null,
+      "source": {
+        "file": "wb-restart2.json",
+        "sha256": "a93c127238b0d8517699b3d2036637a158dcb1a852dd4e691c5f1ab9770a7a01",
+        "bytes": 29014,
+        "modifiedAt": "2026-12-02T09:50:14.488Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "restart",
+      "ok": false,
+      "startedAt": "2026-12-02T09:51:05.943Z",
+      "requests": 13,
+      "usage": {
+        "input": 78356,
+        "cached": 38422,
+        "output": 775,
+        "total": 79131
+      },
+      "error": "worker_resume: missing worker/run receipt",
+      "source": {
+        "file": "wb-restart3.json",
+        "sha256": "a0d7d5732c5acca93381d4196182e5837a4f853a116cce51f48d3a15ff6cff84",
+        "bytes": 24761,
+        "modifiedAt": "2026-12-02T09:51:52.398Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "restart",
+      "ok": false,
+      "startedAt": "2026-12-02T09:52:37.763Z",
+      "requests": 13,
+      "usage": {
+        "input": 79354,
+        "cached": 39374,
+        "output": 766,
+        "total": 80120
+      },
+      "error": null,
+      "source": {
+        "file": "wb-restart4.json",
+        "sha256": "0f6e75d6ac7410665802c1e15c881c3581151c4191a0efa3bc59f9cad9fd5ca9",
+        "bytes": 28001,
+        "modifiedAt": "2026-12-02T09:53:18.802Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "restart",
+      "ok": false,
+      "startedAt": "2026-12-02T09:53:48.059Z",
+      "requests": 13,
+      "usage": {
+        "input": 78789,
+        "cached": 38491,
+        "output": 777,
+        "total": 79566
+      },
+      "error": "worker_resume: missing worker/run receipt",
+      "source": {
+        "file": "wb-restart5.json",
+        "sha256": "36efaa187d369b5222d708a4b3240e9df3710325f03b2ec5a269b879a35d7324",
+        "bytes": 25204,
+        "modifiedAt": "2026-12-02T09:54:25.868Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "rework",
+      "ok": false,
+      "startedAt": "2026-12-02T09:41:59.025Z",
+      "requests": 13,
+      "usage": {
+        "input": 76014,
+        "cached": 36109,
+        "output": 941,
+        "total": 76955
+      },
+      "error": "worker_resume: missing worker/run receipt",
+      "source": {
+        "file": "wb-rework.json",
+        "sha256": "eb8401a5a8d6d58d697a85ace545033c1e1870e60377c6fd7c4ebe5f882e8e2c",
+        "bytes": 23155,
+        "modifiedAt": "2026-12-02T09:42:39.458Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "rework",
+      "ok": false,
+      "startedAt": "2026-12-02T09:43:33.237Z",
+      "requests": 13,
+      "usage": {
+        "input": 79780,
+        "cached": 39325,
+        "output": 770,
+        "total": 80550
+      },
+      "error": null,
+      "source": {
+        "file": "wb-rework2.json",
+        "sha256": "431f4c6ee0d4dc805c5fae1204b81a514d5f5edf8855bf7f9867547b4117750b",
+        "bytes": 28983,
+        "modifiedAt": "2026-12-02T09:44:29.402Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "rework",
+      "ok": false,
+      "startedAt": "2026-12-02T09:46:23.906Z",
+      "requests": 13,
+      "usage": {
+        "input": 79332,
+        "cached": 39190,
+        "output": 776,
+        "total": 80108
+      },
+      "error": null,
+      "source": {
+        "file": "wb-rework4.json",
+        "sha256": "c68d2df5fdc3b2c3fb259d93e0c6bf0b58be7e9dad86bf6a3a721de0d349301a",
+        "bytes": 29172,
+        "modifiedAt": "2026-12-02T09:47:15.029Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "single",
+      "ok": false,
+      "startedAt": "2026-12-02T09:35:58.995Z",
+      "requests": 13,
+      "usage": {
+        "input": 76513,
+        "cached": 36638,
+        "output": 1430,
+        "total": 77943
+      },
+      "error": "worker_plan_save: MCP error -32602: Input validation error: Invalid arguments for tool worker_plan_save: [\n  {\n    \"code\": \"custom\",\n    \"path\": [\n      \"task\",",
+      "source": {
+        "file": "wb-single2.json",
+        "sha256": "693b5bdb53c0f4be1926d000ad55a02ab61c7dc311c5b84b1a7b77777e7e2dfa",
+        "bytes": 21448,
+        "modifiedAt": "2026-12-02T09:36:58.595Z"
+      }
+    },
+    {
+      "target": "legacy",
+      "name": "single",
+      "ok": true,
+      "startedAt": "2026-12-02T09:38:11.740Z",
+      "requests": 6,
+      "usage": {
+        "input": 30060,
+        "cached": 12404,
+        "output": 379,
+        "total": 30439
+      },
+      "error": null,
+      "source": {
+        "file": "wb-single3.json",
+        "sha256": "5773b1c106eeb4370dd9996965ba1e1ebf7773d04eaed5363dbc1843e77d6e50",
+        "bytes": 16439,
+        "modifiedAt": "2026-12-02T09:38:30.308Z"
+      }
+    }
+  ]
+}

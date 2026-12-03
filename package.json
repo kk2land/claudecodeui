@@ -17,6 +17,11 @@
     "dist/",
     "dist-server/",
     "scripts/",
+    "!scripts/worker-benchmark-live.ts",
+    "!scripts/worker-benchmark-live-host.ts",
+    "!scripts/worker-benchmark-usage*.json",
+    "!scripts/fixtures/",
+    "!scripts/worker-token-benchmark/",
     "README.md",
     "plugins/"
   ],

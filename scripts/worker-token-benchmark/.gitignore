@@ -1,0 +1,5 @@
+node_modules/
+.cache/
+results/replay-*.json
+results/*.out
+results/replay.log

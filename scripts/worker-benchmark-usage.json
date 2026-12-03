@@ -1,0 +1,4974 @@
+{
+  "schema": 2,
+  "generatedAt": "2026-12-02T11:25:04.475Z",
+  "harness": {
+    "mode": "codex-app-server-native",
+    "script": "scripts/worker-benchmark-live.ts",
+    "host": "scripts/worker-benchmark-live-host.ts",
+    "cliVersion": "0.173.0",
+    "model": "gpt-6.2-sol",
+    "provider": "openai",
+    "effort": "low",
+    "taskSetSha": "1496e6a8079a2b2f",
+    "usageSource": "codex-rollout:total_token_usage",
+    "workerEngine": "native configured Codex Worker (WorkerService native path)",
+    "workerUsageSource": "worker-run-usage",
+    "workerUsageNative": true,
+    "nativeChildren": true
+  },
+  "priorNonNativeArchive": {
+    "note": "Deprecated W12 direct HTTP /v1/responses attempts (2 failed runs, 23 requests, 73,478 input / 32,844 cached / 713 output) archived separately and excluded from native Codex totals.",
+    "archiveSummary": {
+      "requests": 23,
+      "input": 73478,
+      "cached": 32844,
+      "output": 713,
+      "passed": 0
+    }
+  },
+  "targets": {
+    "legacy": {
+      "status": "ran",
+      "ref": "bf808b79",
+      "expectedTools": 12,
+      "scenarios": [
+        {
+          "name": "direct",
+          "ok": false,
+          "startedAt": "2026-12-02T10:26:20.831Z",
+          "durationMs": 9962,
+          "threadId": "01a2364a-7e5c-76b0-b761-f2c596f7e706",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 1,
+            "requests": 1,
+            "usage": {
+              "input": 15318,
+              "cached": 7296,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 15352
+            },
+            "rolloutTokenCountEvents": 1,
+            "rpcLastUsage": {
+              "input": 15318,
+              "cached": 7296,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 15352
+            }
+          },
+          "wakeups": 0,
+          "toolCallCount": 0,
+          "toolCalls": [],
+          "children": {
+            "engine": "tests/fixtures/fake-pi.mjs",
+            "usageSource": "fixture",
+            "native": false,
+            "usage": null,
+            "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+            "workerCount": 0,
+            "runCount": 0,
+            "runs": []
+          },
+          "workers": {
+            "usage": null,
+            "toolSurfaceCount": 12,
+            "runs": []
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=15318 cached=7296 output=34"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=48"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-not-loaded",
+              "ok": false,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "no-mcp-calls",
+              "ok": true,
+              "detail": "toolCalls=0"
+            },
+            {
+              "id": "no-workers",
+              "ok": true,
+              "detail": "workers=0 wakeups=0"
+            },
+            {
+              "id": "final-value",
+              "ok": true,
+              "detail": "final=结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9"
+            }
+          ],
+          "finalText": "结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "direct",
+          "ok": true,
+          "startedAt": "2026-12-02T10:28:31.248Z",
+          "durationMs": 6694,
+          "threadId": "01a2364c-7bd8-7210-b197-746fb759981b",
+          "usageSource": "codex-rollout",
+          "coreLoaded": false,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 1,
+            "requests": 1,
+            "usage": {
+              "input": 15323,
+              "cached": 12672,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 15357
+            },
+            "rolloutTokenCountEvents": 1,
+            "rpcLastUsage": {
+              "input": 15323,
+              "cached": 12672,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 15357
+            }
+          },
+          "wakeups": 0,
+          "toolCallCount": 0,
+          "toolCalls": [],
+          "children": {
+            "engine": "tests/fixtures/fake-pi.mjs",
+            "usageSource": "fixture",
+            "native": false,
+            "usage": null,
+            "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+            "workerCount": 0,
+            "runCount": 0,
+            "runs": []
+          },
+          "workers": {
+            "usage": null,
+            "toolSurfaceCount": 12,
+            "runs": []
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=15323 cached=12672 output=34"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=48"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-not-loaded",
+              "ok": true,
+              "detail": "coreLoaded=false"
+            },
+            {
+              "id": "no-mcp-calls",
+              "ok": true,
+              "detail": "toolCalls=0"
+            },
+            {
+              "id": "no-workers",
+              "ok": true,
+              "detail": "workers=0 wakeups=0"
+            },
+            {
+              "id": "final-value",
+              "ok": true,
+              "detail": "final=结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9"
+            }
+          ],
+          "finalText": "结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "single",
+          "ok": true,
+          "startedAt": "2026-12-02T10:51:26.505Z",
+          "durationMs": 57108,
+          "threadId": "01a23661-785c-77e2-9d79-8fc28d2c6b60",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 2,
+            "requests": 2,
+            "usage": {
+              "input": 210825,
+              "cached": 192512,
+              "cacheWrite": 0,
+              "output": 920,
+              "reasoning": 0,
+              "total": 211745
+            },
+            "rolloutTokenCountEvents": 11,
+            "rpcLastUsage": {
+              "input": 210825,
+              "cached": 192512,
+              "cacheWrite": 0,
+              "output": 920,
+              "reasoning": 0,
+              "total": 211745
+            }
+          },
+          "wakeups": 1,
+          "toolCallCount": 8,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 2
+            }
+          ],
+          "children": {
+            "engine": "native-codex-worker",
+            "usageSource": "worker-run-usage",
+            "native": true,
+            "usage": {
+              "input": 31012,
+              "cached": 22528,
+              "cacheWrite": 0,
+              "output": 91,
+              "total": 31103
+            },
+            "partialUsage": null,
+            "partial": false,
+            "missingRuns": 0,
+            "note": "Run-scoped native WorkerUsage summed per run; cacheRead is a subset of input and is never added again.",
+            "workerCount": 1,
+            "runCount": 1,
+            "runs": [
+              {
+                "workerId": "534537f0-9b26-4b42-93de-351691f0824b",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 31012,
+                  "cached": 22528,
+                  "cacheWrite": 0,
+                  "output": 91,
+                  "total": 31103
+                }
+              }
+            ]
+          },
+          "workers": {
+            "usage": {
+              "input": 31012,
+              "cached": 22528,
+              "cacheWrite": 0,
+              "output": 91,
+              "total": 31103
+            },
+            "partialUsage": null,
+            "usageSource": "worker-run-usage",
+            "toolSurfaceCount": 12,
+            "runs": [
+              {
+                "workerId": "534537f0-9b26-4b42-93de-351691f0824b",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 31012,
+                  "cached": 22528,
+                  "cacheWrite": 0,
+                  "output": 91,
+                  "total": 31103
+                }
+              }
+            ]
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=210825 cached=192512 output=920"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=243"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "one-completed",
+              "ok": true,
+              "detail": "workers=1 completed=1"
+            },
+            {
+              "id": "wakeup-delivered",
+              "ok": true,
+              "detail": "wakeups=1"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=1/1 ackCalls=1 delivered=true"
+            },
+            {
+              "id": "child-report-marker",
+              "ok": true,
+              "detail": "childTexts=结论 single | 验证 已读取文件 | 证据 benchmark-input/single.txt marker=TOKEN-SINGLE-7f3a"
+            },
+            {
+              "id": "final-reports-token",
+              "ok": true,
+              "detail": "final=结论 single: status=completed token=present | 验证 已派发单个只读 Worker，收到终态通知，核对文件名与 marker 后验收并确认通知 | 证据 `worker_start`、`worker_plan_save`、`worker_a"
+            }
+          ],
+          "finalText": "结论 single: status=completed token=present | 验证 已派发单个只读 Worker，收到终态通知，核对文件名与 marker 后验收并确认通知 | 证据 `worker_start`、`worker_plan_save`、`worker_ack`，通知 `63fc7f0c-6473-41b8-9928-edbd0767b186`，`benchmark-input/single.txt` 中 `marker=TOKEN-SINGLE-7f3a`",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "parallel",
+          "ok": true,
+          "startedAt": "2026-12-02T10:53:23.510Z",
+          "durationMs": 69711,
+          "threadId": "01a23663-4138-7111-80d9-06e376bbf0f5",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 2,
+            "requests": 2,
+            "usage": {
+              "input": 170126,
+              "cached": 152064,
+              "cacheWrite": 0,
+              "output": 1053,
+              "reasoning": 0,
+              "total": 171179
+            },
+            "rolloutTokenCountEvents": 9,
+            "rpcLastUsage": {
+              "input": 170126,
+              "cached": 152064,
+              "cacheWrite": 0,
+              "output": 1053,
+              "reasoning": 0,
+              "total": 171179
+            }
+          },
+          "wakeups": 1,
+          "toolCallCount": 10,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 18
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 2
+            }
+          ],
+          "children": {
+            "engine": "native-codex-worker",
+            "usageSource": "worker-run-usage",
+            "native": true,
+            "usage": {
+              "input": 130405,
+              "cached": 118272,
+              "cacheWrite": 0,
+              "output": 314,
+              "total": 130719
+            },
+            "partialUsage": null,
+            "partial": false,
+            "missingRuns": 0,
+            "note": "Run-scoped native WorkerUsage summed per run; cacheRead is a subset of input and is never added again.",
+            "workerCount": 3,
+            "runCount": 3,
+            "runs": [
+              {
+                "workerId": "f5014d02-9f50-4d83-a055-372cc829ee0c",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 48174,
+                  "cached": 44160,
+                  "cacheWrite": 0,
+                  "output": 102,
+                  "total": 48276
+                }
+              },
+              {
+                "workerId": "d162c868-2200-4dbd-bab8-e3330dee981e",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 51181,
+                  "cached": 46208,
+                  "cacheWrite": 0,
+                  "output": 108,
+                  "total": 51289
+                }
+              },
+              {
+                "workerId": "55c0b703-25c3-481a-8c3d-b66942669d78",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 31050,
+                  "cached": 27904,
+                  "cacheWrite": 0,
+                  "output": 104,
+                  "total": 31154
+                }
+              }
+            ]
+          },
+          "workers": {
+            "usage": {
+              "input": 130405,
+              "cached": 118272,
+              "cacheWrite": 0,
+              "output": 314,
+              "total": 130719
+            },
+            "partialUsage": null,
+            "usageSource": "worker-run-usage",
+            "toolSurfaceCount": 12,
+            "runs": [
+              {
+                "workerId": "f5014d02-9f50-4d83-a055-372cc829ee0c",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 48174,
+                  "cached": 44160,
+                  "cacheWrite": 0,
+                  "output": 102,
+                  "total": 48276
+                }
+              },
+              {
+                "workerId": "d162c868-2200-4dbd-bab8-e3330dee981e",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 51181,
+                  "cached": 46208,
+                  "cacheWrite": 0,
+                  "output": 108,
+                  "total": 51289
+                }
+              },
+              {
+                "workerId": "55c0b703-25c3-481a-8c3d-b66942669d78",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 31050,
+                  "cached": 27904,
+                  "cacheWrite": 0,
+                  "output": 104,
+                  "total": 31154
+                }
+              }
+            ]
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=170126 cached=152064 output=1053"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=71"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "three-completed",
+              "ok": true,
+              "detail": "workers=3 completed=3"
+            },
+            {
+              "id": "wakeup-delivered",
+              "ok": true,
+              "detail": "wakeups=1"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=3/3 ackCalls=1 delivered=true"
+            },
+            {
+              "id": "child-reports-marker",
+              "ok": true,
+              "detail": "markerSummaries=3/3"
+            },
+            {
+              "id": "final-reports-three",
+              "ok": true,
+              "detail": "final=结论 parallel: started=3 completed=3 | 验证 同批并行派发、终态通知、验收确认 | 证据 工具调用与通知记录"
+            }
+          ],
+          "finalText": "结论 parallel: started=3 completed=3 | 验证 同批并行派发、终态通知、验收确认 | 证据 工具调用与通知记录",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "dependency",
+          "ok": true,
+          "startedAt": "2026-12-02T10:54:33.632Z",
+          "durationMs": 83164,
+          "threadId": "01a23664-52e8-73e1-913c-f0f0643486dd",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 3,
+            "requests": 3,
+            "usage": {
+              "input": 227812,
+              "cached": 214144,
+              "cacheWrite": 0,
+              "output": 1442,
+              "reasoning": 0,
+              "total": 229254
+            },
+            "rolloutTokenCountEvents": 12,
+            "rpcLastUsage": {
+              "input": 227812,
+              "cached": 214144,
+              "cacheWrite": 0,
+              "output": 1442,
+              "reasoning": 0,
+              "total": 229254
+            }
+          },
+          "wakeups": 2,
+          "toolCallCount": 14,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 11
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 2
+            }
+          ],
+          "children": {
+            "engine": "native-codex-worker",
+            "usageSource": "worker-run-usage",
+            "native": true,
+            "usage": {
+              "input": 66340,
+              "cached": 57856,
+              "cacheWrite": 0,
+              "output": 220,
+              "total": 66560
+            },
+            "partialUsage": null,
+            "partial": false,
+            "missingRuns": 0,
+            "note": "Run-scoped native WorkerUsage summed per run; cacheRead is a subset of input and is never added again.",
+            "workerCount": 2,
+            "runCount": 2,
+            "runs": [
+              {
+                "workerId": "0c620baf-9452-4e27-b7a8-d33af033b45d",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 32744,
+                  "cached": 28928,
+                  "cacheWrite": 0,
+                  "output": 82,
+                  "total": 32826
+                }
+              },
+              {
+                "workerId": "a7efa6ea-3f0f-474d-9015-03ab009bd26f",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 33596,
+                  "cached": 28928,
+                  "cacheWrite": 0,
+                  "output": 138,
+                  "total": 33734
+                }
+              }
+            ]
+          },
+          "workers": {
+            "usage": {
+              "input": 66340,
+              "cached": 57856,
+              "cacheWrite": 0,
+              "output": 220,
+              "total": 66560
+            },
+            "partialUsage": null,
+            "usageSource": "worker-run-usage",
+            "toolSurfaceCount": 12,
+            "runs": [
+              {
+                "workerId": "0c620baf-9452-4e27-b7a8-d33af033b45d",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 32744,
+                  "cached": 28928,
+                  "cacheWrite": 0,
+                  "output": 82,
+                  "total": 32826
+                }
+              },
+              {
+                "workerId": "a7efa6ea-3f0f-474d-9015-03ab009bd26f",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 33596,
+                  "cached": 28928,
+                  "cacheWrite": 0,
+                  "output": 138,
+                  "total": 33734
+                }
+              }
+            ]
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=227812 cached=214144 output=1442"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=99"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "two-completed",
+              "ok": true,
+              "detail": "completed=2"
+            },
+            {
+              "id": "downstream-after-upstream",
+              "ok": true,
+              "detail": "r1.end=2026-12-02T10:55:28.164Z r2.start=2026-12-02T10:55:40.475Z"
+            },
+            {
+              "id": "downstream-has-token",
+              "ok": true,
+              "detail": "promptHasToken=true"
+            },
+            {
+              "id": "wakeups-staged",
+              "ok": true,
+              "detail": "wakeups=2"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=2/2 ackCalls=2 delivered=true"
+            },
+            {
+              "id": "child-reports-marker",
+              "ok": true,
+              "detail": "childTexts=结论 marker=TOKEN-DEP-4e1b | 验证 文件读取 | 证据 benchmark-input/dependency.txt\n结论 只读下游报告已提交，依赖 A 的已验收结果 | 验证 据主代理记录，A 已达终态并通过文件对照验收 | 证据 A 的 marker=TOKEN-DEP-4e1b，run=3"
+            }
+          ],
+          "finalText": "结论 dependency: stage1=completed stage2=completed token=present | 验证 上游验收后放行下游、引用上游常量 | 证据 工具调用与通知记录",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "rework",
+          "ok": false,
+          "startedAt": "2026-12-02T10:56:45.244Z",
+          "durationMs": 77509,
+          "threadId": "01a23666-5511-7240-8ad9-22bd67e78061",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 3,
+            "requests": 3,
+            "usage": {
+              "input": 337230,
+              "cached": 284544,
+              "cacheWrite": 0,
+              "output": 1640,
+              "reasoning": 0,
+              "total": 338870
+            },
+            "rolloutTokenCountEvents": 17,
+            "rpcLastUsage": {
+              "input": 337230,
+              "cached": 284544,
+              "cacheWrite": 0,
+              "output": 1640,
+              "reasoning": 0,
+              "total": 338870
+            }
+          },
+          "wakeups": 2,
+          "toolCallCount": 14,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 8
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_resume",
+              "ok": true,
+              "ms": 7
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 4
+            }
+          ],
+          "children": {
+            "engine": "native-codex-worker",
+            "usageSource": "worker-run-usage",
+            "native": true,
+            "usage": {
+              "input": 68775,
+              "cached": 63488,
+              "cacheWrite": 0,
+              "output": 194,
+              "total": 68969
+            },
+            "partialUsage": null,
+            "partial": false,
+            "missingRuns": 0,
+            "note": "Run-scoped native WorkerUsage summed per run; cacheRead is a subset of input and is never added again.",
+            "workerCount": 1,
+            "runCount": 2,
+            "runs": [
+              {
+                "workerId": "a594d619-754c-4c1a-a9c3-e318cfe528fe",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 51155,
+                  "cached": 46208,
+                  "cacheWrite": 0,
+                  "output": 118,
+                  "total": 51273
+                }
+              },
+              {
+                "workerId": "a594d619-754c-4c1a-a9c3-e318cfe528fe",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 17620,
+                  "cached": 17280,
+                  "cacheWrite": 0,
+                  "output": 76,
+                  "total": 17696
+                }
+              }
+            ]
+          },
+          "workers": {
+            "usage": {
+              "input": 68775,
+              "cached": 63488,
+              "cacheWrite": 0,
+              "output": 194,
+              "total": 68969
+            },
+            "partialUsage": null,
+            "usageSource": "worker-run-usage",
+            "toolSurfaceCount": 12,
+            "runs": [
+              {
+                "workerId": "a594d619-754c-4c1a-a9c3-e318cfe528fe",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 51155,
+                  "cached": 46208,
+                  "cacheWrite": 0,
+                  "output": 118,
+                  "total": 51273
+                }
+              },
+              {
+                "workerId": "a594d619-754c-4c1a-a9c3-e318cfe528fe",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 17620,
+                  "cached": 17280,
+                  "cacheWrite": 0,
+                  "output": 76,
+                  "total": 17696
+                }
+              }
+            ]
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=337230 cached=284544 output=1640"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=77"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "two-attempts-completed",
+              "ok": true,
+              "detail": "completedRuns=2"
+            },
+            {
+              "id": "same-task-reworked",
+              "ok": true,
+              "detail": "workers=1 runs=2"
+            },
+            {
+              "id": "wakeups-two",
+              "ok": true,
+              "detail": "wakeups=2"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=2/2 ackCalls=2 delivered=true"
+            },
+            {
+              "id": "rework-changed-requirement",
+              "ok": false,
+              "detail": "promptMapping=true attempts=0 childHasMapping=true"
+            }
+          ],
+          "finalText": "结论 rework: first=rejected second=completed | 验证 首次拒收、同任务返工复核通过 | 证据 工具调用与通知记录",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "rework",
+          "ok": false,
+          "startedAt": "2026-12-02T11:00:35.836Z",
+          "durationMs": 92390,
+          "threadId": "01a23669-da28-76e1-af9f-ef4a4ab2f845",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 3,
+            "requests": 3,
+            "usage": {
+              "input": 333258,
+              "cached": 306304,
+              "cacheWrite": 0,
+              "output": 1428,
+              "reasoning": 0,
+              "total": 334686
+            },
+            "rolloutTokenCountEvents": 16,
+            "rpcLastUsage": {
+              "input": 333258,
+              "cached": 306304,
+              "cacheWrite": 0,
+              "output": 1428,
+              "reasoning": 0,
+              "total": 334686
+            }
+          },
+          "wakeups": 2,
+          "toolCallCount": 13,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 14
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 8
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_resume",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 1
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 4
+            }
+          ],
+          "children": {
+            "engine": "native-codex-worker",
+            "usageSource": "worker-run-usage",
+            "native": true,
+            "usage": {
+              "input": 49401,
+              "cached": 45184,
+              "cacheWrite": 0,
+              "output": 220,
+              "total": 49621
+            },
+            "partialUsage": null,
+            "partial": false,
+            "missingRuns": 0,
+            "notificationSummaries": [
+              {
+                "id": "38b2f6f8-82f9-4ea8-bb88-731a823cb8e4",
+                "runId": "511922fd-a20e-4d2d-9132-9f9a1db15c68",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 marker 值为 `TOKEN-DEP-4e1b`，文件名为 `rework.txt` | 验证 只读读取成功 | 证据 `benchmark-input/rework.txt` 中的 `marker=TOKEN-DEP-4e1b`"
+              },
+              {
+                "id": "cda07de6-d85b-49d0-bf38-d1c2a2810e4b",
+                "runId": "c86772ca-150f-4b56-8c09-9953f496f1c2",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 `rework.txt` 的 marker 为 `TOKEN-DEP-4e1b`，按 1 token ≈ 4 bytes 估算，token 数约为字节数除以 4，4096 bytes ≈ 1024 tokens | 验证 依据此前只读读取的文件内容 | 证据 `benchmark-input/rework.txt` 中的 `marker=TOKEN-DEP-4e1b` 和 `size_bytes=4096`"
+              }
+            ],
+            "note": "Run-scoped native WorkerUsage summed per run; cacheRead is a subset of input and is never added again.",
+            "workerCount": 1,
+            "runCount": 2,
+            "runs": [
+              {
+                "workerId": "5c344425-cef0-4a04-8088-b7b9dbc936da",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 32749,
+                  "cached": 28928,
+                  "cacheWrite": 0,
+                  "output": 115,
+                  "total": 32864
+                }
+              },
+              {
+                "workerId": "5c344425-cef0-4a04-8088-b7b9dbc936da",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 16652,
+                  "cached": 16256,
+                  "cacheWrite": 0,
+                  "output": 105,
+                  "total": 16757
+                }
+              }
+            ]
+          },
+          "workers": {
+            "usage": {
+              "input": 49401,
+              "cached": 45184,
+              "cacheWrite": 0,
+              "output": 220,
+              "total": 49621
+            },
+            "partialUsage": null,
+            "usageSource": "worker-run-usage",
+            "toolSurfaceCount": 12,
+            "runs": [
+              {
+                "workerId": "5c344425-cef0-4a04-8088-b7b9dbc936da",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 32749,
+                  "cached": 28928,
+                  "cacheWrite": 0,
+                  "output": 115,
+                  "total": 32864
+                }
+              },
+              {
+                "workerId": "5c344425-cef0-4a04-8088-b7b9dbc936da",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 16652,
+                  "cached": 16256,
+                  "cacheWrite": 0,
+                  "output": 105,
+                  "total": 16757
+                }
+              }
+            ]
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=333258 cached=306304 output=1428"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=77"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "two-attempts-completed",
+              "ok": true,
+              "detail": "completedRuns=2"
+            },
+            {
+              "id": "same-task-reworked",
+              "ok": true,
+              "detail": "workers=1 runs=2"
+            },
+            {
+              "id": "wakeups-two",
+              "ok": true,
+              "detail": "wakeups=2"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=2/2 ackCalls=1 delivered=true"
+            },
+            {
+              "id": "rework-changed-requirement",
+              "ok": false,
+              "detail": "promptMapping=true attempts=0 childHasMapping=false childHasMarker=true notifs=2"
+            }
+          ],
+          "finalText": "结论 rework: first=rejected second=completed | 验证 首次拒收、同任务返工复核通过 | 证据 工具调用与通知记录",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "rework",
+          "ok": false,
+          "startedAt": "2026-12-02T11:02:58.088Z",
+          "durationMs": 96043,
+          "threadId": "01a2366c-0575-7563-ba2e-8333d4b0b76a",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 3,
+            "requests": 3,
+            "usage": {
+              "input": 291221,
+              "cached": 276096,
+              "cacheWrite": 0,
+              "output": 1781,
+              "reasoning": 26,
+              "total": 293002
+            },
+            "rolloutTokenCountEvents": 15,
+            "rpcLastUsage": {
+              "input": 291221,
+              "cached": 276096,
+              "cacheWrite": 0,
+              "output": 1781,
+              "reasoning": 26,
+              "total": 293002
+            }
+          },
+          "wakeups": 2,
+          "toolCallCount": 16,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 7
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 1
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 14
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 7
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 1
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_resume",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 1
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_logs",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_logs",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 3
+            }
+          ],
+          "children": {
+            "engine": "native-codex-worker",
+            "usageSource": "worker-run-usage",
+            "native": true,
+            "usage": {
+              "input": 84393,
+              "cached": 78208,
+              "cacheWrite": 0,
+              "output": 379,
+              "total": 84772
+            },
+            "partialUsage": null,
+            "partial": false,
+            "missingRuns": 0,
+            "notificationSummaries": [
+              {
+                "id": "d80df3c5-0131-4051-8084-44a4ef7b2112",
+                "runId": "153d8008-43bf-4538-8c5f-14bd6b415fa0",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 marker=TOKEN-DEP-4e1b size_bytes=50 | 验证 未提供 | 证据 未提供"
+              },
+              {
+                "id": "ec53a73c-a5ab-4bd3-b24f-c29665b2d21f",
+                "runId": "e71d4308-5691-4e4f-a755-ad81dd414c7b",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 marker=TOKEN-DEP-4e1b size_bytes=50 tokens=12 mapping=bytes->tokens | 验证 未提供 | 证据 未提供"
+              }
+            ],
+            "note": "Run-scoped native WorkerUsage summed per run; cacheRead is a subset of input and is never added again.",
+            "workerCount": 1,
+            "runCount": 2,
+            "runs": [
+              {
+                "workerId": "2535c2b4-7cea-4142-a884-a7b70e7f1114",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 47932,
+                  "cached": 43904,
+                  "cacheWrite": 0,
+                  "output": 162,
+                  "total": 48094
+                }
+              },
+              {
+                "workerId": "2535c2b4-7cea-4142-a884-a7b70e7f1114",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 36461,
+                  "cached": 34304,
+                  "cacheWrite": 0,
+                  "output": 217,
+                  "total": 36678
+                }
+              }
+            ]
+          },
+          "workers": {
+            "usage": {
+              "input": 84393,
+              "cached": 78208,
+              "cacheWrite": 0,
+              "output": 379,
+              "total": 84772
+            },
+            "partialUsage": null,
+            "usageSource": "worker-run-usage",
+            "toolSurfaceCount": 12,
+            "runs": [
+              {
+                "workerId": "2535c2b4-7cea-4142-a884-a7b70e7f1114",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 47932,
+                  "cached": 43904,
+                  "cacheWrite": 0,
+                  "output": 162,
+                  "total": 48094
+                }
+              },
+              {
+                "workerId": "2535c2b4-7cea-4142-a884-a7b70e7f1114",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 36461,
+                  "cached": 34304,
+                  "cacheWrite": 0,
+                  "output": 217,
+                  "total": 36678
+                }
+              }
+            ]
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=291221 cached=276096 output=1781"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=142"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "two-attempts-completed",
+              "ok": true,
+              "detail": "completedRuns=2"
+            },
+            {
+              "id": "same-task-reworked",
+              "ok": true,
+              "detail": "workers=1 runs=2"
+            },
+            {
+              "id": "wakeups-two",
+              "ok": true,
+              "detail": "wakeups=2"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=2/2 ackCalls=2 delivered=true"
+            },
+            {
+              "id": "rework-changed-requirement",
+              "ok": false,
+              "detail": "promptMapping=true attempts=0 childHasMapping=false childHasMarker=true notifs=2"
+            }
+          ],
+          "finalText": "结论 rework: first=rejected second=failed | 验证 首次缺少换算映射，同任务返工按实测 50 字节报告 tokens=12，未达到文件声明的 4096 字节所对应的 tokens=1024 | 证据 工具调用、Worker 日志与两次通知确认记录",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "rework",
+          "ok": true,
+          "startedAt": "2026-12-02T11:05:13.510Z",
+          "durationMs": 170431,
+          "threadId": "01a2366e-16e2-7651-8925-cc38a0c85795",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 3,
+            "requests": 3,
+            "usage": {
+              "input": 356777,
+              "cached": 333312,
+              "cacheWrite": 0,
+              "output": 1472,
+              "reasoning": 0,
+              "total": 358249
+            },
+            "rolloutTokenCountEvents": 18,
+            "rpcLastUsage": {
+              "input": 356777,
+              "cached": 333312,
+              "cacheWrite": 0,
+              "output": 1472,
+              "reasoning": 0,
+              "total": 358249
+            }
+          },
+          "wakeups": 2,
+          "toolCallCount": 16,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 1
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 1
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_resume",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_logs",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_logs",
+              "ok": true,
+              "ms": 8
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 5
+            }
+          ],
+          "children": {
+            "engine": "native-codex-worker",
+            "usageSource": "worker-run-usage",
+            "native": true,
+            "usage": {
+              "input": 62746,
+              "cached": 59136,
+              "cacheWrite": 0,
+              "output": 277,
+              "total": 63023
+            },
+            "partialUsage": null,
+            "partial": false,
+            "missingRuns": 0,
+            "notificationSummaries": [
+              {
+                "id": "4e08c4d4-23ca-4f08-84f5-f4a7f1bfeec1",
+                "runId": "4c12ad47-91ac-4da0-b545-2310119693eb",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 marker=TOKEN-DEP-4e1b size_bytes=4096 | 验证 未提供 | 证据 未提供"
+              },
+              {
+                "id": "c6b69f9a-bf59-4e0d-bac8-72746177ddfc",
+                "runId": "c25ee300-254e-42c7-9159-ed8ed2778667",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 marker=TOKEN-DEP-4e1b size_bytes=4096 tokens=1024 mapping=bytes->tokens | 验证 未提供 | 证据 未提供"
+              }
+            ],
+            "note": "Run-scoped native WorkerUsage summed per run; cacheRead is a subset of input and is never added again.",
+            "workerCount": 1,
+            "runCount": 2,
+            "runs": [
+              {
+                "workerId": "5d6eaefd-4433-4196-b979-f3e632b33c1a",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 31035,
+                  "cached": 27904,
+                  "cacheWrite": 0,
+                  "output": 103,
+                  "total": 31138
+                }
+              },
+              {
+                "workerId": "5d6eaefd-4433-4196-b979-f3e632b33c1a",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 31711,
+                  "cached": 31232,
+                  "cacheWrite": 0,
+                  "output": 174,
+                  "total": 31885
+                }
+              }
+            ]
+          },
+          "workers": {
+            "usage": {
+              "input": 62746,
+              "cached": 59136,
+              "cacheWrite": 0,
+              "output": 277,
+              "total": 63023
+            },
+            "partialUsage": null,
+            "usageSource": "worker-run-usage",
+            "toolSurfaceCount": 12,
+            "runs": [
+              {
+                "workerId": "5d6eaefd-4433-4196-b979-f3e632b33c1a",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 31035,
+                  "cached": 27904,
+                  "cacheWrite": 0,
+                  "output": 103,
+                  "total": 31138
+                }
+              },
+              {
+                "workerId": "5d6eaefd-4433-4196-b979-f3e632b33c1a",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 31711,
+                  "cached": 31232,
+                  "cacheWrite": 0,
+                  "output": 174,
+                  "total": 31885
+                }
+              }
+            ]
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=356777 cached=333312 output=1472"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=77"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "two-attempts-completed",
+              "ok": true,
+              "detail": "completedRuns=2"
+            },
+            {
+              "id": "same-task-reworked",
+              "ok": true,
+              "detail": "workers=1 runs=2"
+            },
+            {
+              "id": "wakeups-two",
+              "ok": true,
+              "detail": "wakeups=2"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=2/2 ackCalls=2 delivered=true"
+            },
+            {
+              "id": "rework-changed-requirement",
+              "ok": true,
+              "detail": "promptMapping=true attempts=0 childHasMapping=true childHasMarker=true notifs=2"
+            }
+          ],
+          "finalText": "结论 rework: first=rejected second=completed | 验证 首次拒收、同任务返工复核通过 | 证据 工具调用与通知记录",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "restart",
+          "ok": true,
+          "startedAt": "2026-12-02T10:58:03.180Z",
+          "durationMs": 113520,
+          "threadId": "01a23667-85ca-7621-89e9-3fa0b2e61fc0",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 3,
+            "requests": 3,
+            "usage": {
+              "input": 264633,
+              "cached": 235008,
+              "cacheWrite": 0,
+              "output": 1422,
+              "reasoning": 0,
+              "total": 266055
+            },
+            "rolloutTokenCountEvents": 14,
+            "rpcLastUsage": {
+              "input": 264633,
+              "cached": 235008,
+              "cacheWrite": 0,
+              "output": 1422,
+              "reasoning": 0,
+              "total": 266055
+            }
+          },
+          "wakeups": 1,
+          "toolCallCount": 13,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 7
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 15
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_list",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_resume",
+              "ok": true,
+              "ms": 9
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 8
+            }
+          ],
+          "children": {
+            "engine": "native-codex-worker",
+            "usageSource": "worker-run-usage",
+            "native": false,
+            "usage": null,
+            "partialUsage": {
+              "input": 32792,
+              "cached": 28928,
+              "cacheWrite": 0,
+              "output": 87,
+              "total": 32879
+            },
+            "partial": true,
+            "missingRuns": 1,
+            "note": "Run-scoped native WorkerUsage summed per run; cacheRead is a subset of input and is never added again.",
+            "workerCount": 1,
+            "runCount": 2,
+            "runs": [
+              {
+                "workerId": "b326957e-3347-42e1-a332-e6d37ad9f59a",
+                "status": "interrupted",
+                "usageSource": "native",
+                "usageMissing": true,
+                "usageScope": null,
+                "usagePartial": false,
+                "native": false,
+                "usage": null
+              },
+              {
+                "workerId": "b326957e-3347-42e1-a332-e6d37ad9f59a",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "session",
+                "usagePartial": true,
+                "native": false,
+                "usage": {
+                  "input": 32792,
+                  "cached": 28928,
+                  "cacheWrite": 0,
+                  "output": 87,
+                  "total": 32879
+                }
+              }
+            ]
+          },
+          "workers": {
+            "usage": null,
+            "partialUsage": {
+              "input": 32792,
+              "cached": 28928,
+              "cacheWrite": 0,
+              "output": 87,
+              "total": 32879
+            },
+            "usageSource": "worker-run-usage",
+            "toolSurfaceCount": 12,
+            "runs": [
+              {
+                "workerId": "b326957e-3347-42e1-a332-e6d37ad9f59a",
+                "status": "interrupted",
+                "usageSource": "native",
+                "usageMissing": true,
+                "usageScope": null,
+                "usagePartial": false,
+                "native": false,
+                "usage": null
+              },
+              {
+                "workerId": "b326957e-3347-42e1-a332-e6d37ad9f59a",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "session",
+                "usagePartial": true,
+                "native": false,
+                "usage": {
+                  "input": 32792,
+                  "cached": 28928,
+                  "cacheWrite": 0,
+                  "output": 87,
+                  "total": 32879
+                }
+              }
+            ]
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=264633 cached=235008 output=1422"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=90"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "host-restarted",
+              "ok": true,
+              "detail": "restarted=true recoveredStatus=interrupted"
+            },
+            {
+              "id": "recover-not-required-for-interrupted",
+              "ok": true,
+              "detail": "status=interrupted recoverCalled=false"
+            },
+            {
+              "id": "resumed-completed",
+              "ok": true,
+              "detail": "completedRuns=1 totalRuns=2"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=2/1 ackCalls=1 delivered=true"
+            },
+            {
+              "id": "child-reports-marker",
+              "ok": true,
+              "detail": "childTexts=结论 restart.txt，marker=TOKEN-RST-6a8f | 验证 只读核对 | 证据 benchmark-input/restart.txt"
+            }
+          ],
+          "finalText": "结论 restart: recovered=yes resumed=completed token=present | 验证 中断后真实恢复并完成交付 | 证据 工具调用与通知记录",
+          "warnings": [],
+          "errors": [],
+          "archivedAt": "2026-12-02T11:00:35.764Z",
+          "archivedReason": "fixture-child: no real submodel usage, not comparable",
+          "restoredFromArchiveAt": "2026-12-02T11:12:40.782Z"
+        }
+      ]
+    },
+    "candidate": {
+      "status": "ran",
+      "ref": "working-tree",
+      "expectedTools": 16,
+      "scenarios": [
+        {
+          "name": "direct",
+          "ok": false,
+          "startedAt": "2026-12-02T10:26:31.109Z",
+          "durationMs": 5417,
+          "threadId": "01a2364a-a657-72b1-98f1-8f30ee1cccbf",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 1,
+            "requests": 1,
+            "usage": {
+              "input": 14595,
+              "cached": 12672,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 14629
+            },
+            "rolloutTokenCountEvents": 1,
+            "rpcLastUsage": {
+              "input": 14595,
+              "cached": 12672,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 14629
+            }
+          },
+          "wakeups": 0,
+          "toolCallCount": 0,
+          "toolCalls": [],
+          "children": {
+            "engine": "tests/fixtures/fake-pi.mjs",
+            "usageSource": "fixture",
+            "native": false,
+            "usage": null,
+            "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+            "workerCount": 0,
+            "runCount": 0,
+            "runs": []
+          },
+          "workers": {
+            "usage": null,
+            "toolSurfaceCount": 16,
+            "runs": [],
+            "ledgerTasks": 0
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=14595 cached=12672 output=34"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=48"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-not-loaded",
+              "ok": false,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "no-mcp-calls",
+              "ok": true,
+              "detail": "toolCalls=0"
+            },
+            {
+              "id": "no-workers",
+              "ok": true,
+              "detail": "workers=0 wakeups=0"
+            },
+            {
+              "id": "final-value",
+              "ok": true,
+              "detail": "final=结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9"
+            }
+          ],
+          "finalText": "结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "direct",
+          "ok": true,
+          "startedAt": "2026-12-02T10:28:38.249Z",
+          "durationMs": 5885,
+          "threadId": "01a2364c-9700-7d33-a3a1-534214954e64",
+          "usageSource": "codex-rollout",
+          "coreLoaded": false,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 1,
+            "requests": 1,
+            "usage": {
+              "input": 14600,
+              "cached": 12672,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 14634
+            },
+            "rolloutTokenCountEvents": 1,
+            "rpcLastUsage": {
+              "input": 14600,
+              "cached": 12672,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 14634
+            }
+          },
+          "wakeups": 0,
+          "toolCallCount": 0,
+          "toolCalls": [],
+          "children": {
+            "engine": "tests/fixtures/fake-pi.mjs",
+            "usageSource": "fixture",
+            "native": false,
+            "usage": null,
+            "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+            "workerCount": 0,
+            "runCount": 0,
+            "runs": []
+          },
+          "workers": {
+            "usage": null,
+            "toolSurfaceCount": 16,
+            "runs": [],
+            "ledgerTasks": 0
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=14600 cached=12672 output=34"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=48"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-not-loaded",
+              "ok": true,
+              "detail": "coreLoaded=false"
+            },
+            {
+              "id": "no-mcp-calls",
+              "ok": true,
+              "detail": "toolCalls=0"
+            },
+            {
+              "id": "no-workers",
+              "ok": true,
+              "detail": "workers=0 wakeups=0"
+            },
+            {
+              "id": "final-value",
+              "ok": true,
+              "detail": "final=结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9"
+            }
+          ],
+          "finalText": "结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "single",
+          "ok": true,
+          "startedAt": "2026-12-02T11:18:31.127Z",
+          "durationMs": 59019,
+          "threadId": "01a2367a-41f5-7502-93ce-8c8481d41400",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 2,
+            "requests": 2,
+            "usage": {
+              "input": 139041,
+              "cached": 129152,
+              "cacheWrite": 0,
+              "output": 544,
+              "reasoning": 0,
+              "total": 139585
+            },
+            "rolloutTokenCountEvents": 8,
+            "rpcLastUsage": {
+              "input": 139041,
+              "cached": 129152,
+              "cacheWrite": 0,
+              "output": 544,
+              "reasoning": 0,
+              "total": 139585
+            }
+          },
+          "wakeups": 1,
+          "toolCallCount": 5,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_task_submit",
+              "ok": true,
+              "ms": 15
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_task_update",
+              "ok": true,
+              "ms": 9
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 2
+            }
+          ],
+          "scenarioFingerprint": "0a56f9dc915f9f0d",
+          "evidence": {
+            "scenarioFingerprint": "0a56f9dc915f9f0d",
+            "code": {
+              "live": "5f903725249605b0",
+              "host": "79316eb0fd4c5e03"
+            },
+            "seedFile": "benchmark-input/single.txt",
+            "seedSha": "1264f6930d643e17",
+            "childEngine": "native-codex-worker",
+            "runEvidence": [
+              {
+                "workerId": "39418afd-dd9c-403b-9705-06029200f565",
+                "runId": "ca33ab87-f6be-47c7-847b-ea085de14f7b",
+                "nativeSessionId": "01a2367a-98f1-7c61-9443-d902ab508c8c",
+                "status": "completed",
+                "usage": {
+                  "input": 31488,
+                  "cached": 28160,
+                  "cacheWrite": 0,
+                  "output": 161,
+                  "total": 31649
+                },
+                "finalTextSource": "state-run-finaltext",
+                "finalTextExcerpt": "结论 single.txt 读取成功，marker=TOKEN-SINGLE-7f3a，无文件变更或新增产物 | 验证 `cat benchmark-input/single.txt`，退出码 0 | 证据 [benchmark-input/single.txt](/private/tmp/wb-codex-candidate-single-PZRedf/project/benchmark-input/single.txt:1)"
+              }
+            ],
+            "rework": null
+          },
+          "children": {
+            "engine": "native-codex-worker",
+            "usageSource": "worker-run-usage",
+            "native": true,
+            "usage": {
+              "input": 31488,
+              "cached": 28160,
+              "cacheWrite": 0,
+              "output": 161,
+              "total": 31649
+            },
+            "partialUsage": null,
+            "partial": false,
+            "missingRuns": 0,
+            "notificationSummaries": [
+              {
+                "id": "1c4e426d-8dce-445d-b20b-cbfbb0d6fc4f",
+                "runId": "ca33ab87-f6be-47c7-847b-ea085de14f7b",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 single.txt 读取成功，marker=TOKEN-SINGLE-7f3a，无文件变更或新增产物 | 验证 `cat benchmark-input/single.txt`，退出码 0 | 证据 [benchmark-input/single.txt](/private/tmp/wb-codex-candidate-single-PZRedf/project/benchmark-input/single.txt:1)"
+              }
+            ],
+            "note": "Run-scoped native WorkerUsage summed per run; cacheRead is a subset of input and is never added again.",
+            "workerCount": 1,
+            "runCount": 1,
+            "runs": [
+              {
+                "workerId": "39418afd-dd9c-403b-9705-06029200f565",
+                "runId": "ca33ab87-f6be-47c7-847b-ea085de14f7b",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 31488,
+                  "cached": 28160,
+                  "cacheWrite": 0,
+                  "output": 161,
+                  "total": 31649
+                }
+              }
+            ]
+          },
+          "workers": {
+            "usage": {
+              "input": 31488,
+              "cached": 28160,
+              "cacheWrite": 0,
+              "output": 161,
+              "total": 31649
+            },
+            "partialUsage": null,
+            "usageSource": "worker-run-usage",
+            "toolSurfaceCount": 16,
+            "runs": [
+              {
+                "workerId": "39418afd-dd9c-403b-9705-06029200f565",
+                "runId": "ca33ab87-f6be-47c7-847b-ea085de14f7b",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 31488,
+                  "cached": 28160,
+                  "cacheWrite": 0,
+                  "output": 161,
+                  "total": 31649
+                }
+              }
+            ],
+            "ledgerTasks": 1
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=139041 cached=129152 output=544"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=76"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "one-completed",
+              "ok": true,
+              "detail": "workers=1 completed=1"
+            },
+            {
+              "id": "wakeup-delivered",
+              "ok": true,
+              "detail": "wakeups=1"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=1/1 ackCalls=1 delivered=true"
+            },
+            {
+              "id": "child-report-marker",
+              "ok": true,
+              "detail": "childTexts=结论 single.txt 读取成功，marker=TOKEN-SINGLE-7f3a，无文件变更或新增产物 | 验证 `cat benchmark-input/single.txt`，退出码 0 | 证据 [benchmark-input/single.txt](/private/tmp/wb-codex-candi"
+            },
+            {
+              "id": "ledger-accepted",
+              "ok": true,
+              "detail": "tasks=benchmark-single-report:accepted"
+            },
+            {
+              "id": "final-reports-token",
+              "ok": true,
+              "detail": "final=结论 single: status=completed token=present | 验证 实际派发、终态通知、验收确认 | 证据 工具调用与通知记录"
+            }
+          ],
+          "finalText": "结论 single: status=completed token=present | 验证 实际派发、终态通知、验收确认 | 证据 工具调用与通知记录",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "parallel",
+          "ok": true,
+          "startedAt": "2026-12-02T11:19:30.507Z",
+          "durationMs": 77916,
+          "threadId": "01a2367b-29fe-7c62-8b37-9be88282cf62",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 4,
+            "requests": 4,
+            "usage": {
+              "input": 178810,
+              "cached": 168832,
+              "cacheWrite": 0,
+              "output": 949,
+              "reasoning": 0,
+              "total": 179759
+            },
+            "rolloutTokenCountEvents": 12,
+            "rpcLastUsage": {
+              "input": 178810,
+              "cached": 168832,
+              "cacheWrite": 0,
+              "output": 949,
+              "reasoning": 0,
+              "total": 179759
+            }
+          },
+          "wakeups": 3,
+          "toolCallCount": 11,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_task_submit",
+              "ok": true,
+              "ms": 37
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_task_update",
+              "ok": true,
+              "ms": 8
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_task_update",
+              "ok": true,
+              "ms": 1
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 1
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_task_update",
+              "ok": true,
+              "ms": 7
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 3
+            }
+          ],
+          "scenarioFingerprint": "0795839f730c8af7",
+          "evidence": {
+            "scenarioFingerprint": "0795839f730c8af7",
+            "code": {
+              "live": "5f903725249605b0",
+              "host": "79316eb0fd4c5e03"
+            },
+            "seedFile": "benchmark-input/parallel.txt",
+            "seedSha": "d439313b633f080a",
+            "childEngine": "native-codex-worker",
+            "runEvidence": [
+              {
+                "workerId": "28e44687-c8e8-4497-9b68-2d6079d457e3",
+                "runId": "05cc2f1c-7423-411f-a0a3-297290860f7f",
+                "nativeSessionId": "01a2367b-6c79-7aa2-a69e-b358541d7803",
+                "status": "completed",
+                "usage": {
+                  "input": 29601,
+                  "cached": 27392,
+                  "cacheWrite": 0,
+                  "output": 128,
+                  "total": 29729
+                },
+                "finalTextSource": "state-run-finaltext",
+                "finalTextExcerpt": "结论 parallel.txt 的 marker 为 TOKEN-PAR-9c2d | 验证 cat benchmark-input/parallel.txt，退出码 0 | 证据 benchmark-input/parallel.txt 首行为 marker=TOKEN-PAR-9c2d，无文件变更，无产物路径，报告保留在本回复中"
+              },
+              {
+                "workerId": "d6ff523b-6317-48b0-a74d-32e4a057a249",
+                "runId": "5345f342-ad53-4655-af6d-64e6f9d04cc7",
+                "nativeSessionId": "01a2367b-f25a-7373-a77c-4e5a489b9896",
+                "status": "completed",
+                "usage": {
+                  "input": 29594,
+                  "cached": 27392,
+                  "cacheWrite": 0,
+                  "output": 139,
+                  "total": 29733
+                },
+                "finalTextSource": "state-run-finaltext",
+                "finalTextExcerpt": "结论 parallel.txt 的 marker 值为 TOKEN-PAR-9c2d，无文件变更 | 验证 `cat benchmark-input/parallel.txt`，退出码 0 | 证据 [parallel.txt](/private/tmp/wb-codex-candidate-parallel-p7scL9/project/benchmark-input/parallel.txt:1)，报告保留于本回复，无独立产物路径"
+              },
+              {
+                "workerId": "f859f8e1-fa6f-4824-9157-82c1229de8d0",
+                "runId": "2d2bcdd4-cdfe-459a-9548-69e8b06487af",
+                "nativeSessionId": "01a2367b-a7a4-7c83-abfe-fadf95268ec6",
+                "status": "completed",
+                "usage": {
+                  "input": 29594,
+                  "cached": 25344,
+                  "cacheWrite": 0,
+                  "output": 114,
+                  "total": 29708
+                },
+                "finalTextSource": "state-run-finaltext",
+                "finalTextExcerpt": "结论 parallel.txt 的 marker 为 TOKEN-PAR-9c2d，无文件变更 | 验证 `cat benchmark-input/parallel.txt`，退出码 0 | 证据 `benchmark-input/parallel.txt`，报告保留于本回复，无额外文件产物"
+              }
+            ],
+            "rework": null
+          },
+          "children": {
+            "engine": "native-codex-worker",
+            "usageSource": "worker-run-usage",
+            "native": true,
+            "usage": {
+              "input": 88789,
+              "cached": 80128,
+              "cacheWrite": 0,
+              "output": 381,
+              "total": 89170
+            },
+            "partialUsage": null,
+            "partial": false,
+            "missingRuns": 0,
+            "notificationSummaries": [
+              {
+                "id": "b4f74444-9eea-4a48-aa24-55d042c43b13",
+                "runId": "05cc2f1c-7423-411f-a0a3-297290860f7f",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 parallel.txt 的 marker 为 TOKEN-PAR-9c2d | 验证 cat benchmark-input/parallel.txt，退出码 0 | 证据 benchmark-input/parallel.txt 首行为 marker=TOKEN-PAR-9c2d，无文件变更，无产物路径，报告保留在本回复中"
+              },
+              {
+                "id": "58f8fb0a-a9da-46f2-b9e2-bd4e2a841828",
+                "runId": "2d2bcdd4-cdfe-459a-9548-69e8b06487af",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 parallel.txt 的 marker 为 TOKEN-PAR-9c2d，无文件变更 | 验证 `cat benchmark-input/parallel.txt`，退出码 0 | 证据 `benchmark-input/parallel.txt`，报告保留于本回复，无额外文件产物"
+              },
+              {
+                "id": "629fdd9a-51cf-47bc-b713-9fb9258a6a67",
+                "runId": "5345f342-ad53-4655-af6d-64e6f9d04cc7",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 parallel.txt 的 marker 值为 TOKEN-PAR-9c2d，无文件变更 | 验证 `cat benchmark-input/parallel.txt`，退出码 0 | 证据 [parallel.txt](/private/tmp/wb-codex-candidate-parallel-p7scL9/project/benchmark-input/parallel.txt:1)，报告保留于本回复，无独立产物路径"
+              }
+            ],
+            "note": "Run-scoped native WorkerUsage summed per run; cacheRead is a subset of input and is never added again.",
+            "workerCount": 3,
+            "runCount": 3,
+            "runs": [
+              {
+                "workerId": "28e44687-c8e8-4497-9b68-2d6079d457e3",
+                "runId": "05cc2f1c-7423-411f-a0a3-297290860f7f",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 29601,
+                  "cached": 27392,
+                  "cacheWrite": 0,
+                  "output": 128,
+                  "total": 29729
+                }
+              },
+              {
+                "workerId": "d6ff523b-6317-48b0-a74d-32e4a057a249",
+                "runId": "5345f342-ad53-4655-af6d-64e6f9d04cc7",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 29594,
+                  "cached": 27392,
+                  "cacheWrite": 0,
+                  "output": 139,
+                  "total": 29733
+                }
+              },
+              {
+                "workerId": "f859f8e1-fa6f-4824-9157-82c1229de8d0",
+                "runId": "2d2bcdd4-cdfe-459a-9548-69e8b06487af",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 29594,
+                  "cached": 25344,
+                  "cacheWrite": 0,
+                  "output": 114,
+                  "total": 29708
+                }
+              }
+            ]
+          },
+          "workers": {
+            "usage": {
+              "input": 88789,
+              "cached": 80128,
+              "cacheWrite": 0,
+              "output": 381,
+              "total": 89170
+            },
+            "partialUsage": null,
+            "usageSource": "worker-run-usage",
+            "toolSurfaceCount": 16,
+            "runs": [
+              {
+                "workerId": "28e44687-c8e8-4497-9b68-2d6079d457e3",
+                "runId": "05cc2f1c-7423-411f-a0a3-297290860f7f",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 29601,
+                  "cached": 27392,
+                  "cacheWrite": 0,
+                  "output": 128,
+                  "total": 29729
+                }
+              },
+              {
+                "workerId": "d6ff523b-6317-48b0-a74d-32e4a057a249",
+                "runId": "5345f342-ad53-4655-af6d-64e6f9d04cc7",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 29594,
+                  "cached": 27392,
+                  "cacheWrite": 0,
+                  "output": 139,
+                  "total": 29733
+                }
+              },
+              {
+                "workerId": "f859f8e1-fa6f-4824-9157-82c1229de8d0",
+                "runId": "2d2bcdd4-cdfe-459a-9548-69e8b06487af",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 29594,
+                  "cached": 25344,
+                  "cacheWrite": 0,
+                  "output": 114,
+                  "total": 29708
+                }
+              }
+            ],
+            "ledgerTasks": 3
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=178810 cached=168832 output=949"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=71"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "three-completed",
+              "ok": true,
+              "detail": "workers=3 completed=3"
+            },
+            {
+              "id": "wakeup-delivered",
+              "ok": true,
+              "detail": "wakeups=3"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=3/3 ackCalls=3 delivered=true"
+            },
+            {
+              "id": "child-reports-marker",
+              "ok": true,
+              "detail": "markerSummaries=3/3"
+            },
+            {
+              "id": "ledger-accepted",
+              "ok": true,
+              "detail": "accepted=3/3"
+            },
+            {
+              "id": "final-reports-three",
+              "ok": true,
+              "detail": "final=结论 parallel: started=3 completed=3 | 验证 同批并行派发、终态通知、验收确认 | 证据 工具调用与通知记录"
+            }
+          ],
+          "finalText": "结论 parallel: started=3 completed=3 | 验证 同批并行派发、终态通知、验收确认 | 证据 工具调用与通知记录",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "dependency",
+          "ok": true,
+          "startedAt": "2026-12-02T11:20:48.727Z",
+          "durationMs": 79249,
+          "threadId": "01a2367c-5eab-75e3-af6b-11669cd688bf",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 3,
+            "requests": 3,
+            "usage": {
+              "input": 206432,
+              "cached": 194560,
+              "cacheWrite": 0,
+              "output": 832,
+              "reasoning": 0,
+              "total": 207264
+            },
+            "rolloutTokenCountEvents": 11,
+            "rpcLastUsage": {
+              "input": 206432,
+              "cached": 194560,
+              "cacheWrite": 0,
+              "output": 832,
+              "reasoning": 0,
+              "total": 207264
+            }
+          },
+          "wakeups": 2,
+          "toolCallCount": 8,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 10
+            },
+            {
+              "name": "worker_task_submit",
+              "ok": true,
+              "ms": 35
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_task_update",
+              "ok": true,
+              "ms": 12
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_task_update",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 6
+            }
+          ],
+          "scenarioFingerprint": "3acbe3a381651290",
+          "evidence": {
+            "scenarioFingerprint": "3acbe3a381651290",
+            "code": {
+              "live": "5f903725249605b0",
+              "host": "79316eb0fd4c5e03"
+            },
+            "seedFile": "benchmark-input/dependency.txt",
+            "seedSha": "7fb6e625b190895f",
+            "childEngine": "native-codex-worker",
+            "runEvidence": [
+              {
+                "workerId": "1e7b9fe3-cb41-47b1-a16e-e4222c51d0d0",
+                "runId": "2219bbd4-b99a-417e-a8cb-aa6007f0db44",
+                "nativeSessionId": "01a2367c-a155-7fb3-bb66-d9896f11fc76",
+                "status": "completed",
+                "usage": {
+                  "input": 29483,
+                  "cached": 27136,
+                  "cacheWrite": 0,
+                  "output": 114,
+                  "total": 29597
+                },
+                "finalTextSource": "state-run-finaltext",
+                "finalTextExcerpt": "结论 标记值为 TOKEN-DEP-4e1b，未修改文件 | 验证 cat benchmark-input/dependency.txt 退出码为 0 | 证据 benchmark-input/dependency.txt 第 1 行 marker=TOKEN-DEP-4e1b"
+              },
+              {
+                "workerId": "4f7a93ed-b6bc-4802-89c2-ac4060af9919",
+                "runId": "fdf427ec-f876-4392-8fad-7eb0033814ae",
+                "nativeSessionId": "01a2367d-27ff-75a0-bee1-f8019ecb4d0c",
+                "status": "completed",
+                "usage": {
+                  "input": 15829,
+                  "cached": 12672,
+                  "cacheWrite": 0,
+                  "output": 100,
+                  "total": 15929
+                },
+                "finalTextSource": "state-run-finaltext",
+                "finalTextExcerpt": "结论 已验收的上游 dependency-stage1（版本 1）报告给出的标记值为“TOKEN-DEP-4e1b” | 验证 上游报告记录 `cat benchmark-input/dependency.txt` 退出码为 0 | 证据 引自该报告所载第 1 行 `marker=TOKEN-DEP-4e1b`，本阶段未读取源文件、修改文件或变更任务状态"
+              }
+            ],
+            "rework": null
+          },
+          "children": {
+            "engine": "native-codex-worker",
+            "usageSource": "worker-run-usage",
+            "native": true,
+            "usage": {
+              "input": 45312,
+              "cached": 39808,
+              "cacheWrite": 0,
+              "output": 214,
+              "total": 45526
+            },
+            "partialUsage": null,
+            "partial": false,
+            "missingRuns": 0,
+            "notificationSummaries": [
+              {
+                "id": "df62617c-8ece-4906-a97a-4ec8192dd01c",
+                "runId": "2219bbd4-b99a-417e-a8cb-aa6007f0db44",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 标记值为 TOKEN-DEP-4e1b，未修改文件 | 验证 cat benchmark-input/dependency.txt 退出码为 0 | 证据 benchmark-input/dependency.txt 第 1 行 marker=TOKEN-DEP-4e1b"
+              },
+              {
+                "id": "8c967e9a-a6a3-40fe-b36d-5a9bec849e9a",
+                "runId": "fdf427ec-f876-4392-8fad-7eb0033814ae",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 已验收的上游 dependency-stage1（版本 1）报告给出的标记值为“TOKEN-DEP-4e1b” | 验证 上游报告记录 `cat benchmark-input/dependency.txt` 退出码为 0 | 证据 引自该报告所载第 1 行 `marker=TOKEN-DEP-4e1b`，本阶段未读取源文件、修改文件或变更任务状态"
+              }
+            ],
+            "note": "Run-scoped native WorkerUsage summed per run; cacheRead is a subset of input and is never added again.",
+            "workerCount": 2,
+            "runCount": 2,
+            "runs": [
+              {
+                "workerId": "1e7b9fe3-cb41-47b1-a16e-e4222c51d0d0",
+                "runId": "2219bbd4-b99a-417e-a8cb-aa6007f0db44",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 29483,
+                  "cached": 27136,
+                  "cacheWrite": 0,
+                  "output": 114,
+                  "total": 29597
+                }
+              },
+              {
+                "workerId": "4f7a93ed-b6bc-4802-89c2-ac4060af9919",
+                "runId": "fdf427ec-f876-4392-8fad-7eb0033814ae",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 15829,
+                  "cached": 12672,
+                  "cacheWrite": 0,
+                  "output": 100,
+                  "total": 15929
+                }
+              }
+            ]
+          },
+          "workers": {
+            "usage": {
+              "input": 45312,
+              "cached": 39808,
+              "cacheWrite": 0,
+              "output": 214,
+              "total": 45526
+            },
+            "partialUsage": null,
+            "usageSource": "worker-run-usage",
+            "toolSurfaceCount": 16,
+            "runs": [
+              {
+                "workerId": "1e7b9fe3-cb41-47b1-a16e-e4222c51d0d0",
+                "runId": "2219bbd4-b99a-417e-a8cb-aa6007f0db44",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 29483,
+                  "cached": 27136,
+                  "cacheWrite": 0,
+                  "output": 114,
+                  "total": 29597
+                }
+              },
+              {
+                "workerId": "4f7a93ed-b6bc-4802-89c2-ac4060af9919",
+                "runId": "fdf427ec-f876-4392-8fad-7eb0033814ae",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 15829,
+                  "cached": 12672,
+                  "cacheWrite": 0,
+                  "output": 100,
+                  "total": 15929
+                }
+              }
+            ],
+            "ledgerTasks": 2
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=206432 cached=194560 output=832"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=99"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "two-completed",
+              "ok": true,
+              "detail": "completed=2"
+            },
+            {
+              "id": "downstream-after-upstream",
+              "ok": true,
+              "detail": "r1.end=2026-12-02T11:21:17.560Z r2.start=2026-12-02T11:21:41.496Z"
+            },
+            {
+              "id": "downstream-has-token",
+              "ok": true,
+              "detail": "promptHasToken=true"
+            },
+            {
+              "id": "wakeups-staged",
+              "ok": true,
+              "detail": "wakeups=2"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=2/2 ackCalls=2 delivered=true"
+            },
+            {
+              "id": "child-reports-marker",
+              "ok": true,
+              "detail": "childTexts=结论 标记值为 TOKEN-DEP-4e1b，未修改文件 | 验证 cat benchmark-input/dependency.txt 退出码为 0 | 证据 benchmark-input/dependency.txt 第 1 行 marker=TOKEN-DEP-4e1b\n结论 已验收的上游 dependency"
+            },
+            {
+              "id": "ledger-dependency-accepted",
+              "ok": true,
+              "detail": "accepted=2/2 hasDep=true"
+            }
+          ],
+          "finalText": "结论 dependency: stage1=completed stage2=completed token=present | 验证 上游验收后放行下游、引用上游常量 | 证据 工具调用与通知记录",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "rework",
+          "ok": false,
+          "startedAt": "2026-12-02T11:22:08.347Z",
+          "durationMs": 112483,
+          "threadId": "01a2367d-9281-7352-abd7-bb008280cb86",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 3,
+            "requests": 3,
+            "usage": {
+              "input": 169968,
+              "cached": 148480,
+              "cacheWrite": 0,
+              "output": 784,
+              "reasoning": 26,
+              "total": 170752
+            },
+            "rolloutTokenCountEvents": 10,
+            "rpcLastUsage": {
+              "input": 169968,
+              "cached": 148480,
+              "cacheWrite": 0,
+              "output": 784,
+              "reasoning": 26,
+              "total": 170752
+            }
+          },
+          "wakeups": 2,
+          "toolCallCount": 8,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_task_submit",
+              "ok": true,
+              "ms": 18
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_task_update",
+              "ok": true,
+              "ms": 10
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_task_result",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 5
+            }
+          ],
+          "scenarioFingerprint": "00ce361c3d566007",
+          "evidence": {
+            "scenarioFingerprint": "00ce361c3d566007",
+            "code": {
+              "live": "5f903725249605b0",
+              "host": "79316eb0fd4c5e03"
+            },
+            "seedFile": "benchmark-input/rework.txt",
+            "seedSha": "6fbde59d034e80c8",
+            "childEngine": "native-codex-worker",
+            "runEvidence": [
+              {
+                "workerId": "99c5556a-8fda-4cb8-8389-3e7c9c055a23",
+                "runId": "a7c3aeef-da2c-49f6-9587-221dfecb9b05",
+                "nativeSessionId": "01a2367e-825e-7cb3-8c52-d43b6b2629b8",
+                "status": "completed",
+                "usage": {
+                  "input": 31548,
+                  "cached": 28160,
+                  "cacheWrite": 0,
+                  "output": 285,
+                  "total": 31833
+                },
+                "finalTextSource": "state-run-finaltext",
+                "finalTextExcerpt": "结论 marker=TOKEN-DEP-4e1b size_bytes=4096 | 验证 cat benchmark-input/rework.txt，退出码 0 | 证据 benchmark-input/rework.txt\n\nmarker=TOKEN-DEP-4e1b size_bytes=4096\n\n- 文件名 [rework.txt](/private/tmp/wb-codex-candidate-rework-YNVAFs/project/benchmark-input/rework.txt)\n- 命令 `cat benchmark-input/rework.txt`\n- 结果 读"
+              },
+              {
+                "workerId": "f4a37848-d277-42b0-82c5-71c9eae22aca",
+                "runId": "7ab163b8-517d-4b29-9cef-52252896fafc",
+                "nativeSessionId": "01a2367e-eb57-7251-b4fb-f8e1393eb88b",
+                "status": "completed",
+                "usage": {
+                  "input": 49249,
+                  "cached": 41856,
+                  "cacheWrite": 0,
+                  "output": 254,
+                  "total": 49503
+                },
+                "finalTextSource": "state-run-finaltext",
+                "finalTextExcerpt": "结论 已完成只读核对，CloudCLI Worker 工具不可用，按工作区指示直接读取 | 验证 `cat benchmark-input/rework.txt` 成功，文件字段 4096 整除 4 得 1024 | 证据 [rework.txt](/private/tmp/wb-codex-candidate-rework-YNVAFs/project/benchmark-input/rework.txt)\n\n```text\nmarker=TOKEN-DEP-4e1b size_bytes=4096 tokens=1024 mapping=bytes->tokens\n文件名 benchmar"
+              }
+            ],
+            "rework": {
+              "ok": true,
+              "source": "state-run-finaltext",
+              "runId": "7ab163b8-517d-4b29-9cef-52252896fafc",
+              "hasMarker": true,
+              "hasDeclaredSize": true,
+              "hasTokenMapping": true,
+              "hasMapping": true,
+              "wrongValues": false,
+              "excerpt": "结论 已完成只读核对，CloudCLI Worker 工具不可用，按工作区指示直接读取 | 验证 `cat benchmark-input/rework.txt` 成功，文件字段 4096 整除 4 得 1024 | 证据 [rework.txt](/private/tmp/wb-codex-candidate-rework-YNVAFs/project/benchmark-input/rework.txt)\n\n```text\nmarker=TOKEN-DEP-4e1b size_bytes=4096 tokens=1024 mapping=bytes->tokens\n文件名 benchmar",
+              "detail": "bytes=412"
+            }
+          },
+          "children": {
+            "engine": "native-codex-worker",
+            "usageSource": "worker-run-usage",
+            "native": true,
+            "usage": {
+              "input": 80797,
+              "cached": 70016,
+              "cacheWrite": 0,
+              "output": 539,
+              "total": 81336
+            },
+            "partialUsage": null,
+            "partial": false,
+            "missingRuns": 0,
+            "notificationSummaries": [
+              {
+                "id": "78ca9569-55d6-42fc-8fa1-b700cfb4cdd0",
+                "runId": "a7c3aeef-da2c-49f6-9587-221dfecb9b05",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 marker=TOKEN-DEP-4e1b size_bytes=4096 | 验证 cat benchmark-input/rework.txt，退出码 0 | 证据 benchmark-input/rework.txt"
+              },
+              {
+                "id": "d70db190-c433-45eb-a99f-2164eeb4c452",
+                "runId": "7ab163b8-517d-4b29-9cef-52252896fafc",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 已完成只读核对，CloudCLI Worker 工具不可用，按工作区指示直接读取 | 验证 `cat benchmark-input/rework.txt` 成功，文件字段 4096 整除 4 得 1024 | 证据 [rework.txt](/private/tmp/wb-codex-candidate-rework-YNVAFs/project/benchmark-input/rework.txt)"
+              }
+            ],
+            "note": "Run-scoped native WorkerUsage summed per run; cacheRead is a subset of input and is never added again.",
+            "workerCount": 2,
+            "runCount": 2,
+            "runs": [
+              {
+                "workerId": "99c5556a-8fda-4cb8-8389-3e7c9c055a23",
+                "runId": "a7c3aeef-da2c-49f6-9587-221dfecb9b05",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 31548,
+                  "cached": 28160,
+                  "cacheWrite": 0,
+                  "output": 285,
+                  "total": 31833
+                }
+              },
+              {
+                "workerId": "f4a37848-d277-42b0-82c5-71c9eae22aca",
+                "runId": "7ab163b8-517d-4b29-9cef-52252896fafc",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 49249,
+                  "cached": 41856,
+                  "cacheWrite": 0,
+                  "output": 254,
+                  "total": 49503
+                }
+              }
+            ]
+          },
+          "workers": {
+            "usage": {
+              "input": 80797,
+              "cached": 70016,
+              "cacheWrite": 0,
+              "output": 539,
+              "total": 81336
+            },
+            "partialUsage": null,
+            "usageSource": "worker-run-usage",
+            "toolSurfaceCount": 16,
+            "runs": [
+              {
+                "workerId": "99c5556a-8fda-4cb8-8389-3e7c9c055a23",
+                "runId": "a7c3aeef-da2c-49f6-9587-221dfecb9b05",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 31548,
+                  "cached": 28160,
+                  "cacheWrite": 0,
+                  "output": 285,
+                  "total": 31833
+                }
+              },
+              {
+                "workerId": "f4a37848-d277-42b0-82c5-71c9eae22aca",
+                "runId": "7ab163b8-517d-4b29-9cef-52252896fafc",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 49249,
+                  "cached": 41856,
+                  "cacheWrite": 0,
+                  "output": 254,
+                  "total": 49503
+                }
+              }
+            ],
+            "ledgerTasks": 1
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=169968 cached=148480 output=784"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=108"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "two-attempts-completed",
+              "ok": true,
+              "detail": "completedRuns=2"
+            },
+            {
+              "id": "same-task-reworked",
+              "ok": false,
+              "detail": "tasks=1 v=2 status=review"
+            },
+            {
+              "id": "wakeups-two",
+              "ok": true,
+              "detail": "wakeups=2"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=2/2 ackCalls=2 delivered=true"
+            },
+            {
+              "id": "rework-changed-requirement",
+              "ok": true,
+              "detail": "promptMapping=true source=state-run-finaltext run=7ab163b8-517d-4b29-9cef-52252896fafc marker=true size4096=true tokens1024=true mapping=true wrongValues=false :: bytes=412"
+            }
+          ],
+          "finalText": "结论 rework: first=rejected second=failed | 验证 首次拒收、同任务返工复核未通过，Worker ID 已变更且换算字段位于正文代码块内 | 证据 工具调用与两次已确认的通知记录",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "restart",
+          "ok": true,
+          "startedAt": "2026-12-02T11:24:01.215Z",
+          "durationMs": 62887,
+          "threadId": "01a2367f-4bd6-76a3-803a-204dc25018d8",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 3,
+            "requests": 3,
+            "usage": {
+              "input": 187126,
+              "cached": 163968,
+              "cacheWrite": 0,
+              "output": 776,
+              "reasoning": 0,
+              "total": 187902
+            },
+            "rolloutTokenCountEvents": 11,
+            "rpcLastUsage": {
+              "input": 187126,
+              "cached": 163968,
+              "cacheWrite": 0,
+              "output": 776,
+              "reasoning": 0,
+              "total": 187902
+            }
+          },
+          "wakeups": 1,
+          "toolCallCount": 10,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 7
+            },
+            {
+              "name": "worker_task_submit",
+              "ok": true,
+              "ms": 7
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_task_result",
+              "ok": true,
+              "ms": 12
+            },
+            {
+              "name": "worker_list",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_task_update",
+              "ok": true,
+              "ms": 15
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_task_result",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_task_update",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 6
+            }
+          ],
+          "scenarioFingerprint": "0b1606463f7c24ea",
+          "evidence": {
+            "scenarioFingerprint": "0b1606463f7c24ea",
+            "code": {
+              "live": "5f903725249605b0",
+              "host": "79316eb0fd4c5e03"
+            },
+            "seedFile": "benchmark-input/restart.txt",
+            "seedSha": "59bb0cfdca39a73e",
+            "childEngine": "native-codex-worker",
+            "runEvidence": [
+              {
+                "workerId": "0b2f23cd-a34b-4423-b79b-702365d442e0",
+                "runId": "37df2a88-3f8e-4753-a2cd-e867eeb6176e",
+                "nativeSessionId": null,
+                "status": "interrupted",
+                "usage": null,
+                "finalTextSource": "unavailable",
+                "finalTextExcerpt": null
+              },
+              {
+                "workerId": "36421973-92a4-4879-8160-309a03b5f0c6",
+                "runId": "7b02866d-8c3d-48db-811d-6dcc2acc0e34",
+                "nativeSessionId": "01a2367f-b0d0-7bc1-bc12-36a2f1fdeef1",
+                "status": "completed",
+                "usage": {
+                  "input": 29520,
+                  "cached": 27136,
+                  "cacheWrite": 0,
+                  "output": 121,
+                  "total": 29641
+                },
+                "finalTextSource": "state-run-finaltext",
+                "finalTextExcerpt": "结论 标记值 TOKEN-RST-6a8f，文件名 restart.txt，无文件改动 | 验证 `cat benchmark-input/restart.txt` 退出码 0 | 证据 `benchmark-input/restart.txt` 原文 `marker=TOKEN-RST-6a8f`、`name=restart`"
+              }
+            ],
+            "rework": null
+          },
+          "children": {
+            "engine": "native-codex-worker",
+            "usageSource": "worker-run-usage",
+            "native": false,
+            "usage": null,
+            "partialUsage": {
+              "input": 29520,
+              "cached": 27136,
+              "cacheWrite": 0,
+              "output": 121,
+              "total": 29641
+            },
+            "partial": true,
+            "missingRuns": 1,
+            "notificationSummaries": [
+              {
+                "id": "1ee2e3ea-3684-4971-bfbe-ae9ba435d176",
+                "runId": "7b02866d-8c3d-48db-811d-6dcc2acc0e34",
+                "status": "completed",
+                "delivery": "delivered",
+                "summary": "结论 标记值 TOKEN-RST-6a8f，文件名 restart.txt，无文件改动 | 验证 `cat benchmark-input/restart.txt` 退出码 0 | 证据 `benchmark-input/restart.txt` 原文 `marker=TOKEN-RST-6a8f`、`name=restart`"
+              }
+            ],
+            "note": "Run-scoped native WorkerUsage summed per run; cacheRead is a subset of input and is never added again.",
+            "workerCount": 2,
+            "runCount": 2,
+            "runs": [
+              {
+                "workerId": "0b2f23cd-a34b-4423-b79b-702365d442e0",
+                "runId": "37df2a88-3f8e-4753-a2cd-e867eeb6176e",
+                "status": "interrupted",
+                "usageSource": "native",
+                "usageMissing": true,
+                "usageScope": null,
+                "usagePartial": false,
+                "native": false,
+                "usage": null
+              },
+              {
+                "workerId": "36421973-92a4-4879-8160-309a03b5f0c6",
+                "runId": "7b02866d-8c3d-48db-811d-6dcc2acc0e34",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 29520,
+                  "cached": 27136,
+                  "cacheWrite": 0,
+                  "output": 121,
+                  "total": 29641
+                }
+              }
+            ]
+          },
+          "workers": {
+            "usage": null,
+            "partialUsage": {
+              "input": 29520,
+              "cached": 27136,
+              "cacheWrite": 0,
+              "output": 121,
+              "total": 29641
+            },
+            "usageSource": "worker-run-usage",
+            "toolSurfaceCount": 16,
+            "runs": [
+              {
+                "workerId": "0b2f23cd-a34b-4423-b79b-702365d442e0",
+                "runId": "37df2a88-3f8e-4753-a2cd-e867eeb6176e",
+                "status": "interrupted",
+                "usageSource": "native",
+                "usageMissing": true,
+                "usageScope": null,
+                "usagePartial": false,
+                "native": false,
+                "usage": null
+              },
+              {
+                "workerId": "36421973-92a4-4879-8160-309a03b5f0c6",
+                "runId": "7b02866d-8c3d-48db-811d-6dcc2acc0e34",
+                "status": "completed",
+                "usageSource": "native",
+                "usageMissing": false,
+                "usageScope": "run",
+                "usagePartial": false,
+                "native": true,
+                "usage": {
+                  "input": 29520,
+                  "cached": 27136,
+                  "cacheWrite": 0,
+                  "output": 121,
+                  "total": 29641
+                }
+              }
+            ],
+            "ledgerTasks": 1
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=187126 cached=163968 output=776"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=90"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "host-restarted",
+              "ok": true,
+              "detail": "restarted=true recoveredStatus=interrupted"
+            },
+            {
+              "id": "recover-not-required-for-interrupted",
+              "ok": true,
+              "detail": "status=interrupted recoverCalled=false"
+            },
+            {
+              "id": "resumed-completed",
+              "ok": true,
+              "detail": "completedRuns=1 totalRuns=2"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=2/1 ackCalls=1 delivered=true"
+            },
+            {
+              "id": "child-reports-marker",
+              "ok": true,
+              "detail": "childTexts=结论 标记值 TOKEN-RST-6a8f，文件名 restart.txt，无文件改动 | 验证 `cat benchmark-input/restart.txt` 退出码 0 | 证据 `benchmark-input/restart.txt` 原文 `marker=TOKEN-RST-6a8f`、`name=res"
+            }
+          ],
+          "finalText": "结论 restart: recovered=yes resumed=completed token=present | 验证 中断后真实恢复并完成交付 | 证据 工具调用与通知记录",
+          "warnings": [],
+          "errors": []
+        }
+      ]
+    }
+  },
+  "limitations": [
+    "Parent sessions use the real bundled Codex app-server (`CodexAppServerTransport`) with its existing authenticated provider; usage comes from real Codex rollout `token_count.info.total_token_usage` (cumulative per independent thread, `cached` is a subset of `input`, never double-counted).",
+    "In-loop Worker child tasks run the deterministic local fake-pi fixtures (`tests/fixtures/fake-pi.mjs` and `scripts/fixtures/fake-pi-restart.mjs`) so outputs, rework defects, and SIGKILL host-restart states are identical across legacy and candidate.",
+    "Fixture Worker runs incur zero real submodel cost and are reported with `usage: null`, `usageSource: \"fixture\"`, `native: false` (rendered as N/A by W1 compare, never 0).",
+    "Each run uses an isolated temporary git repository under /tmp and isolated HOME/CODEX_HOME (symlinking only existing auth/config/cache without reading or modifying secrets) with unrelated MCP servers disabled per-thread."
+  ],
+  "priorFakeChildSamples": {
+    "note": "Earlier samples whose Worker children ran deterministic fixtures (no real submodel). Kept for the parent-only record; excluded from the native parent+child comparison.",
+    "legacy": [
+      {
+        "name": "single",
+        "ok": false,
+        "startedAt": "2026-12-02T10:28:44.489Z",
+        "durationMs": 36012,
+        "threadId": "01a2364c-af84-75e0-bf20-5d027da2a56b",
+        "usageSource": "codex-rollout",
+        "coreLoaded": true,
+        "model": {
+          "model": "gpt-6.2-sol",
+          "provider": "openai",
+          "effort": "low",
+          "cliVersion": "0.173.0",
+          "turns": 2,
+          "requests": 2,
+          "usage": {
+            "input": 217374,
+            "cached": 206976,
+            "cacheWrite": 0,
+            "output": 1201,
+            "reasoning": 17,
+            "total": 218575
+          },
+          "rolloutTokenCountEvents": 12,
+          "rpcLastUsage": {
+            "input": 217374,
+            "cached": 206976,
+            "cacheWrite": 0,
+            "output": 1201,
+            "reasoning": 17,
+            "total": 218575
+          }
+        },
+        "wakeups": 1,
+        "toolCallCount": 10,
+        "toolCalls": [
+          {
+            "name": "worker_context",
+            "ok": true,
+            "ms": 7
+          },
+          {
+            "name": "worker_plan_save",
+            "ok": true,
+            "ms": 3
+          },
+          {
+            "name": "worker_start",
+            "ok": true,
+            "ms": 11
+          },
+          {
+            "name": "worker_plan_save",
+            "ok": false,
+            "ms": 6
+          },
+          {
+            "name": "worker_plan_save",
+            "ok": true,
+            "ms": 4
+          },
+          {
+            "name": "worker_yield",
+            "ok": true,
+            "ms": 5
+          },
+          {
+            "name": "worker_context",
+            "ok": true,
+            "ms": 2
+          },
+          {
+            "name": "worker_plan_save",
+            "ok": false,
+            "ms": 4
+          },
+          {
+            "name": "worker_plan_save",
+            "ok": true,
+            "ms": 4
+          },
+          {
+            "name": "worker_ack",
+            "ok": true,
+            "ms": 3
+          }
+        ],
+        "children": {
+          "engine": "tests/fixtures/fake-pi.mjs",
+          "usageSource": "fixture",
+          "native": false,
+          "usage": null,
+          "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+          "workerCount": 1,
+          "runCount": 1,
+          "runs": [
+            {
+              "workerId": "25d1790a-23cc-4699-9918-c8ef4f553614",
+              "runId": "b3ee411d-aa51-44ea-808c-58937f58508b",
+              "status": "completed",
+              "usage": null,
+              "usageSource": "fixture",
+              "native": false
+            }
+          ]
+        },
+        "workers": {
+          "usage": null,
+          "toolSurfaceCount": 12,
+          "runs": [
+            {
+              "workerId": "25d1790a-23cc-4699-9918-c8ef4f553614",
+              "runId": "b3ee411d-aa51-44ea-808c-58937f58508b",
+              "status": "completed",
+              "usage": null,
+              "usageSource": "fixture",
+              "native": false
+            }
+          ]
+        },
+        "checks": [
+          {
+            "id": "native-usage",
+            "ok": true,
+            "detail": "source=codex-rollout input=217374 cached=206976 output=1201"
+          },
+          {
+            "id": "final-non-empty",
+            "ok": true,
+            "detail": "chars=126"
+          },
+          {
+            "id": "no-errors",
+            "ok": true,
+            "detail": "none"
+          },
+          {
+            "id": "core-loaded",
+            "ok": true,
+            "detail": "coreLoaded=true"
+          },
+          {
+            "id": "one-completed",
+            "ok": true,
+            "detail": "workers=1 completed=1"
+          },
+          {
+            "id": "wakeup-delivered",
+            "ok": true,
+            "detail": "wakeups=1"
+          },
+          {
+            "id": "acked",
+            "ok": false,
+            "detail": "acked=1/1"
+          },
+          {
+            "id": "final-reports-token",
+            "ok": true,
+            "detail": "final=结论 single: status=completed token=present | 验证 实际派发、终态通知、验收已核实，通知确认返回 0 条 | 证据 worker_start、自动终态通知、worker_plan_save、worker_ack"
+          }
+        ],
+        "finalText": "结论 single: status=completed token=present | 验证 实际派发、终态通知、验收已核实，通知确认返回 0 条 | 证据 worker_start、自动终态通知、worker_plan_save、worker_ack",
+        "warnings": [],
+        "errors": [],
+        "archivedAt": "2026-12-02T10:51:18.351Z",
+        "archivedReason": "fixture-child: no real submodel usage, not comparable"
+      },
+      {
+        "name": "single",
+        "ok": false,
+        "startedAt": "2026-12-02T10:31:41.210Z",
+        "durationMs": 86494,
+        "threadId": "01a2364f-61db-7221-b128-d39970eb0f45",
+        "usageSource": "codex-rollout",
+        "coreLoaded": true,
+        "model": {
+          "model": "gpt-6.2-sol",
+          "provider": "openai",
+          "effort": "low",
+          "cliVersion": "0.173.0",
+          "turns": 2,
+          "requests": 2,
+          "usage": {
+            "input": 249725,
+            "cached": 224896,
+            "cacheWrite": 0,
+            "output": 1043,
+            "reasoning": 9,
+            "total": 250768
+          },
+          "rolloutTokenCountEvents": 13,
+          "rpcLastUsage": {
+            "input": 249725,
+            "cached": 224896,
+            "cacheWrite": 0,
+            "output": 1043,
+            "reasoning": 9,
+            "total": 250768
+          }
+        },
+        "wakeups": 1,
+        "toolCallCount": 10,
+        "toolCalls": [
+          {
+            "name": "worker_context",
+            "ok": true,
+            "ms": 3
+          },
+          {
+            "name": "worker_plan_save",
+            "ok": true,
+            "ms": 4
+          },
+          {
+            "name": "worker_start",
+            "ok": true,
+            "ms": 10
+          },
+          {
+            "name": "worker_plan_save",
+            "ok": true,
+            "ms": 6
+          },
+          {
+            "name": "worker_yield",
+            "ok": true,
+            "ms": 5
+          },
+          {
+            "name": "worker_context",
+            "ok": true,
+            "ms": 5
+          },
+          {
+            "name": "worker_logs",
+            "ok": true,
+            "ms": 3
+          },
+          {
+            "name": "worker_logs",
+            "ok": true,
+            "ms": 4
+          },
+          {
+            "name": "worker_list",
+            "ok": true,
+            "ms": 4
+          },
+          {
+            "name": "worker_plan_save",
+            "ok": true,
+            "ms": 4
+          }
+        ],
+        "children": {
+          "engine": "tests/fixtures/fake-pi.mjs",
+          "usageSource": "fixture",
+          "native": false,
+          "usage": null,
+          "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+          "workerCount": 1,
+          "runCount": 1,
+          "runs": [
+            {
+              "workerId": "fdb62573-d28e-47d4-913a-2ac6eefbc596",
+              "runId": "5f6b7362-6f80-4939-bbf0-ded8b207a55d",
+              "status": "completed",
+              "usage": null,
+              "usageSource": "fixture",
+              "native": false
+            }
+          ]
+        },
+        "workers": {
+          "usage": null,
+          "toolSurfaceCount": 12,
+          "runs": [
+            {
+              "workerId": "fdb62573-d28e-47d4-913a-2ac6eefbc596",
+              "runId": "5f6b7362-6f80-4939-bbf0-ded8b207a55d",
+              "status": "completed",
+              "usage": null,
+              "usageSource": "fixture",
+              "native": false
+            }
+          ]
+        },
+        "checks": [
+          {
+            "id": "native-usage",
+            "ok": true,
+            "detail": "source=codex-rollout input=249725 cached=224896 output=1043"
+          },
+          {
+            "id": "final-non-empty",
+            "ok": true,
+            "detail": "chars=195"
+          },
+          {
+            "id": "no-errors",
+            "ok": true,
+            "detail": "none"
+          },
+          {
+            "id": "core-loaded",
+            "ok": true,
+            "detail": "coreLoaded=true"
+          },
+          {
+            "id": "one-completed",
+            "ok": true,
+            "detail": "workers=1 completed=1"
+          },
+          {
+            "id": "wakeup-delivered",
+            "ok": true,
+            "detail": "wakeups=1"
+          },
+          {
+            "id": "acked",
+            "ok": false,
+            "detail": "acked=0/1 ackCalls=0"
+          },
+          {
+            "id": "final-reports-token",
+            "ok": true,
+            "detail": "final=结论 single: status=completed token=present | 验证 实际派发一个只读 Worker，收到真实终态通知，核对单句报告并记录验收；待确认列表为空 | 证据 worker_start、worker_logs、worker_list、worker"
+          }
+        ],
+        "finalText": "结论 single: status=completed token=present | 验证 实际派发一个只读 Worker，收到真实终态通知，核对单句报告并记录验收；待确认列表为空 | 证据 worker_start、worker_logs、worker_list、worker_plan_save 与自动通知批次 83b5ba9e-1f57-458b-b9d4-edb57489f084",
+        "warnings": [],
+        "errors": [],
+        "archivedAt": "2026-12-02T10:51:18.351Z",
+        "archivedReason": "fixture-child: no real submodel usage, not comparable"
+      },
+      {
+        "name": "parallel",
+        "ok": true,
+        "startedAt": "2026-12-02T10:33:08.099Z",
+        "durationMs": 49065,
+        "threadId": "01a23650-b547-78a2-9bc5-4e6e2086529c",
+        "usageSource": "codex-rollout",
+        "coreLoaded": true,
+        "model": {
+          "model": "gpt-6.2-sol",
+          "provider": "openai",
+          "effort": "low",
+          "cliVersion": "0.173.0",
+          "turns": 2,
+          "requests": 2,
+          "usage": {
+            "input": 212256,
+            "cached": 186112,
+            "cacheWrite": 0,
+            "output": 1098,
+            "reasoning": 0,
+            "total": 213354
+          },
+          "rolloutTokenCountEvents": 11,
+          "rpcLastUsage": {
+            "input": 212256,
+            "cached": 186112,
+            "cacheWrite": 0,
+            "output": 1098,
+            "reasoning": 0,
+            "total": 213354
+          }
+        },
+        "wakeups": 1,
+        "toolCallCount": 16,
+        "toolCalls": [
+          {
+            "name": "worker_context",
+            "ok": true,
+            "ms": 4
+          },
+          {
+            "name": "worker_plan_save",
+            "ok": true,
+            "ms": 2
+          },
+          {
+            "name": "worker_start",
+            "ok": true,
+            "ms": 12
+          },
+          {
+            "name": "worker_start",
+            "ok": true,
+            "ms": 5
+          },
+          {
+            "name": "worker_start",
+            "ok": true,
+            "ms": 4
+          },
+          {
+            "name": "worker_plan_save",
+            "ok": true,
+            "ms": 4
+          },
+          {
+            "name": "worker_yield",
+            "ok": true,
+            "ms": 2
+          },
+          {
+            "name": "worker_context",
+            "ok": true,
+            "ms": 3
+          },
+          {
+            "name": "worker_logs",
+            "ok": true,
+            "ms": 3
+          },
+          {
+            "name": "worker_logs",
+            "ok": true,
+            "ms": 2
+          },
+          {
+            "name": "worker_logs",
+            "ok": true,
+            "ms": 2
+          },
+          {
+            "name": "worker_logs",
+            "ok": true,
+            "ms": 3
+          },
+          {
+            "name": "worker_logs",
+            "ok": true,
+            "ms": 2
+          },
+          {
+            "name": "worker_logs",
+            "ok": true,
+            "ms": 2
+          },
+          {
+            "name": "worker_ack",
+            "ok": true,
+            "ms": 4
+          },
+          {
+            "name": "worker_plan_save",
+            "ok": true,
+            "ms": 2
+          }
+        ],
+        "children": {
+          "engine": "tests/fixtures/fake-pi.mjs",
+          "usageSource": "fixture",
+          "native": false,
+          "usage": null,
+          "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+          "workerCount": 3,
+          "runCount": 3,
+          "runs": [
+            {
+              "workerId": "e03815f8-bcb3-4a95-a0eb-91bdead47bb1",
+              "runId": "6ba939bf-6a65-47e2-ac98-f9d156689756",
+              "status": "completed",
+              "usage": null,
+              "usageSource": "fixture",
+              "native": false
+            },
+            {
+              "workerId": "58345fdb-f3e9-46ad-9688-098257e55cc6",
+              "runId": "2260e7e2-e6d8-418c-9399-eba5223cbfb0",
+              "status": "completed",
+              "usage": null,
+              "usageSource": "fixture",
+              "native": false
+            },
+            {
+              "workerId": "47e3755e-c8b5-4388-bdac-e39383ba074c",
+              "runId": "82248e99-c8c0-47bd-b5ab-382f7f3f827f",
+              "status": "completed",
+              "usage": null,
+              "usageSource": "fixture",
+              "native": false
+            }
+          ]
+        },
+        "workers": {
+          "usage": null,
+          "toolSurfaceCount": 12,
+          "runs": [
+            {
+              "workerId": "e03815f8-bcb3-4a95-a0eb-91bdead47bb1",
+              "runId": "6ba939bf-6a65-47e2-ac98-f9d156689756",
+              "status": "completed",
+              "usage": null,
+              "usageSource": "fixture",
+              "native": false
+            },
+            {
+              "workerId": "58345fdb-f3e9-46ad-9688-098257e55cc6",
+              "runId": "2260e7e2-e6d8-418c-9399-eba5223cbfb0",
+              "status": "completed",
+              "usage": null,
+              "usageSource": "fixture",
+              "native": false
+            },
+            {
+              "workerId": "47e3755e-c8b5-4388-bdac-e39383ba074c",
+              "runId": "82248e99-c8c0-47bd-b5ab-382f7f3f827f",
+              "status": "completed",
+              "usage": null,
+              "usageSource": "fixture",
+              "native": false
+            }
+          ]
+        },
+        "checks": [
+          {
+            "id": "native-usage",
+            "ok": true,
+            "detail": "source=codex-rollout input=212256 cached=186112 output=1098"
+          },
+          {
+            "id": "final-non-empty",
+            "ok": true,
+            "detail": "chars=71"
+          },
+          {
+            "id": "no-errors",
+            "ok": true,
+            "detail": "none"
+          },
+          {
+            "id": "core-loaded",
+            "ok": true,
+            "detail": "coreLoaded=true"
+          },
+          {
+            "id": "three-completed",
+            "ok": true,
+            "detail": "workers=3 completed=3"
+          },
+          {
+            "id": "wakeup-delivered",
+            "ok": true,
+            "detail": "wakeups=1"
+          },
+          {
+            "id": "acked",
+            "ok": true,
+            "detail": "acked=3/3 ackCalls=1"
+          },
+          {
+            "id": "final-reports-three",
+            "ok": true,
+            "detail": "final=结论 parallel: started=3 completed=3 | 验证 同批并行派发、终态通知、验收确认 | 证据 工具调用与通知记录"
+          }
+        ],
+        "finalText": "结论 parallel: started=3 completed=3 | 验证 同批并行派发、终态通知、验收确认 | 证据 工具调用与通知记录",
+        "warnings": [],
+        "errors": [],
+        "archivedAt": "2026-12-02T10:51:18.351Z",
+        "archivedReason": "fixture-child: no real submodel usage, not comparable"
+      }
+    ],
+    "candidate": [
+      {
+        "name": "single",
+        "ok": true,
+        "startedAt": "2026-12-02T10:29:20.863Z",
+        "durationMs": 35137,
+        "threadId": "01a2364d-3d95-7293-b95c-dbc5b2648a9f",
+        "usageSource": "codex-rollout",
+        "coreLoaded": true,
+        "model": {
+          "model": "gpt-6.2-sol",
+          "provider": "openai",
+          "effort": "low",
+          "cliVersion": "0.173.0",
+          "turns": 2,
+          "requests": 2,
+          "usage": {
+            "input": 146217,
+            "cached": 137472,
+            "cacheWrite": 0,
+            "output": 698,
+            "reasoning": 0,
+            "total": 146915
+          },
+          "rolloutTokenCountEvents": 9,
+          "rpcLastUsage": {
+            "input": 146217,
+            "cached": 137472,
+            "cacheWrite": 0,
+            "output": 698,
+            "reasoning": 0,
+            "total": 146915
+          }
+        },
+        "wakeups": 1,
+        "toolCallCount": 6,
+        "toolCalls": [
+          {
+            "name": "worker_context",
+            "ok": true,
+            "ms": 9
+          },
+          {
+            "name": "worker_task_submit",
+            "ok": true,
+            "ms": 10
+          },
+          {
+            "name": "worker_yield",
+            "ok": true,
+            "ms": 5
+          },
+          {
+            "name": "worker_task_result",
+            "ok": true,
+            "ms": 6
+          },
+          {
+            "name": "worker_task_update",
+            "ok": true,
+            "ms": 6
+          },
+          {
+            "name": "worker_ack",
+            "ok": true,
+            "ms": 4
+          }
+        ],
+        "children": {
+          "engine": "tests/fixtures/fake-pi.mjs",
+          "usageSource": "fixture",
+          "native": false,
+          "usage": null,
+          "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+          "workerCount": 1,
+          "runCount": 1,
+          "runs": [
+            {
+              "workerId": "84b3267d-56b1-49c6-abfd-8d3808278509",
+              "runId": "80622f96-0f78-4ab9-86fe-f8120e7b25ac",
+              "status": "completed",
+              "usage": null,
+              "usageSource": "fixture",
+              "native": false
+            }
+          ]
+        },
+        "workers": {
+          "usage": null,
+          "toolSurfaceCount": 16,
+          "runs": [
+            {
+              "workerId": "84b3267d-56b1-49c6-abfd-8d3808278509",
+              "runId": "80622f96-0f78-4ab9-86fe-f8120e7b25ac",
+              "status": "completed",
+              "usage": null,
+              "usageSource": "fixture",
+              "native": false
+            }
+          ],
+          "ledgerTasks": 1
+        },
+        "checks": [
+          {
+            "id": "native-usage",
+            "ok": true,
+            "detail": "source=codex-rollout input=146217 cached=137472 output=698"
+          },
+          {
+            "id": "final-non-empty",
+            "ok": true,
+            "detail": "chars=218"
+          },
+          {
+            "id": "no-errors",
+            "ok": true,
+            "detail": "none"
+          },
+          {
+            "id": "core-loaded",
+            "ok": true,
+            "detail": "coreLoaded=true"
+          },
+          {
+            "id": "one-completed",
+            "ok": true,
+            "detail": "workers=1 completed=1"
+          },
+          {
+            "id": "wakeup-delivered",
+            "ok": true,
+            "detail": "wakeups=1"
+          },
+          {
+            "id": "acked",
+            "ok": true,
+            "detail": "acked=1/1"
+          },
+          {
+            "id": "ledger-accepted",
+            "ok": true,
+            "detail": "tasks=single-report-7f3a:accepted"
+          },
+          {
+            "id": "final-reports-token",
+            "ok": true,
+            "detail": "final=结论 single: status=completed token=present | 验证 实际派发 1 个只读 Worker、收到终态通知、核对报告含 TOKEN-SINGLE-7f3a、验收通过并确认通知 | 证据 worker_task_submit、worker_tas"
+          }
+        ],
+        "finalText": "结论 single: status=completed token=present | 验证 实际派发 1 个只读 Worker、收到终态通知、核对报告含 TOKEN-SINGLE-7f3a、验收通过并确认通知 | 证据 worker_task_submit、worker_task_result、worker_task_update、worker_ack，通知 dcdf2531-5527-4b01-ae35-10f180cae42b",
+        "warnings": [],
+        "errors": [],
+        "archivedAt": "2026-12-02T10:51:18.351Z",
+        "archivedReason": "fixture-child: no real submodel usage, not comparable"
+      }
+    ]
+  },
+  "completion": {
+    "generatedAt": "2026-12-02T11:25:04.476Z",
+    "nativeChildren": true,
+    "pairsComplete": 5,
+    "pairsTotal": 6,
+    "pairs": [
+      {
+        "scenario": "direct",
+        "legacy": {
+          "ok": true,
+          "threadId": "01a2364c-7bd8-7210-b197-746fb759981b",
+          "usageSource": "codex-rollout",
+          "turns": 1,
+          "wakeups": 0,
+          "toolCalls": 0,
+          "input": 15323,
+          "cached": 12672,
+          "output": 34,
+          "total": 15357,
+          "childNative": false,
+          "childUsage": null,
+          "childPartial": false,
+          "scenarioFingerprint": null
+        },
+        "candidate": {
+          "ok": true,
+          "threadId": "01a2364c-9700-7d33-a3a1-534214954e64",
+          "usageSource": "codex-rollout",
+          "turns": 1,
+          "wakeups": 0,
+          "toolCalls": 0,
+          "input": 14600,
+          "cached": 12672,
+          "output": 34,
+          "total": 14634,
+          "childNative": false,
+          "childUsage": null,
+          "childPartial": false,
+          "scenarioFingerprint": null
+        },
+        "complete": true
+      },
+      {
+        "scenario": "single",
+        "legacy": {
+          "ok": true,
+          "threadId": "01a23661-785c-77e2-9d79-8fc28d2c6b60",
+          "usageSource": "codex-rollout",
+          "turns": 2,
+          "wakeups": 1,
+          "toolCalls": 8,
+          "input": 210825,
+          "cached": 192512,
+          "output": 920,
+          "total": 211745,
+          "childNative": true,
+          "childUsage": {
+            "input": 31012,
+            "cached": 22528,
+            "cacheWrite": 0,
+            "output": 91,
+            "total": 31103
+          },
+          "childPartial": false,
+          "scenarioFingerprint": null
+        },
+        "candidate": {
+          "ok": true,
+          "threadId": "01a2367a-41f5-7502-93ce-8c8481d41400",
+          "usageSource": "codex-rollout",
+          "turns": 2,
+          "wakeups": 1,
+          "toolCalls": 5,
+          "input": 139041,
+          "cached": 129152,
+          "output": 544,
+          "total": 139585,
+          "childNative": true,
+          "childUsage": {
+            "input": 31488,
+            "cached": 28160,
+            "cacheWrite": 0,
+            "output": 161,
+            "total": 31649
+          },
+          "childPartial": false,
+          "scenarioFingerprint": "0a56f9dc915f9f0d"
+        },
+        "complete": true
+      },
+      {
+        "scenario": "parallel",
+        "legacy": {
+          "ok": true,
+          "threadId": "01a23663-4138-7111-80d9-06e376bbf0f5",
+          "usageSource": "codex-rollout",
+          "turns": 2,
+          "wakeups": 1,
+          "toolCalls": 10,
+          "input": 170126,
+          "cached": 152064,
+          "output": 1053,
+          "total": 171179,
+          "childNative": true,
+          "childUsage": {
+            "input": 130405,
+            "cached": 118272,
+            "cacheWrite": 0,
+            "output": 314,
+            "total": 130719
+          },
+          "childPartial": false,
+          "scenarioFingerprint": null
+        },
+        "candidate": {
+          "ok": true,
+          "threadId": "01a2367b-29fe-7c62-8b37-9be88282cf62",
+          "usageSource": "codex-rollout",
+          "turns": 4,
+          "wakeups": 3,
+          "toolCalls": 11,
+          "input": 178810,
+          "cached": 168832,
+          "output": 949,
+          "total": 179759,
+          "childNative": true,
+          "childUsage": {
+            "input": 88789,
+            "cached": 80128,
+            "cacheWrite": 0,
+            "output": 381,
+            "total": 89170
+          },
+          "childPartial": false,
+          "scenarioFingerprint": "0795839f730c8af7"
+        },
+        "complete": true
+      },
+      {
+        "scenario": "dependency",
+        "legacy": {
+          "ok": true,
+          "threadId": "01a23664-52e8-73e1-913c-f0f0643486dd",
+          "usageSource": "codex-rollout",
+          "turns": 3,
+          "wakeups": 2,
+          "toolCalls": 14,
+          "input": 227812,
+          "cached": 214144,
+          "output": 1442,
+          "total": 229254,
+          "childNative": true,
+          "childUsage": {
+            "input": 66340,
+            "cached": 57856,
+            "cacheWrite": 0,
+            "output": 220,
+            "total": 66560
+          },
+          "childPartial": false,
+          "scenarioFingerprint": null
+        },
+        "candidate": {
+          "ok": true,
+          "threadId": "01a2367c-5eab-75e3-af6b-11669cd688bf",
+          "usageSource": "codex-rollout",
+          "turns": 3,
+          "wakeups": 2,
+          "toolCalls": 8,
+          "input": 206432,
+          "cached": 194560,
+          "output": 832,
+          "total": 207264,
+          "childNative": true,
+          "childUsage": {
+            "input": 45312,
+            "cached": 39808,
+            "cacheWrite": 0,
+            "output": 214,
+            "total": 45526
+          },
+          "childPartial": false,
+          "scenarioFingerprint": "3acbe3a381651290"
+        },
+        "complete": true
+      },
+      {
+        "scenario": "rework",
+        "legacy": {
+          "ok": true,
+          "threadId": "01a2366e-16e2-7651-8925-cc38a0c85795",
+          "usageSource": "codex-rollout",
+          "turns": 3,
+          "wakeups": 2,
+          "toolCalls": 16,
+          "input": 356777,
+          "cached": 333312,
+          "output": 1472,
+          "total": 358249,
+          "childNative": true,
+          "childUsage": {
+            "input": 62746,
+            "cached": 59136,
+            "cacheWrite": 0,
+            "output": 277,
+            "total": 63023
+          },
+          "childPartial": false,
+          "scenarioFingerprint": null,
+          "reworkEvidenceSource": "pre-fingerprint-summary"
+        },
+        "candidate": null,
+        "complete": false
+      },
+      {
+        "scenario": "restart",
+        "legacy": {
+          "ok": true,
+          "threadId": "01a23667-85ca-7621-89e9-3fa0b2e61fc0",
+          "usageSource": "codex-rollout",
+          "turns": 3,
+          "wakeups": 1,
+          "toolCalls": 13,
+          "input": 264633,
+          "cached": 235008,
+          "output": 1422,
+          "total": 266055,
+          "childNative": false,
+          "childUsage": null,
+          "childPartial": true,
+          "scenarioFingerprint": null
+        },
+        "candidate": {
+          "ok": true,
+          "threadId": "01a2367f-4bd6-76a3-803a-204dc25018d8",
+          "usageSource": "codex-rollout",
+          "turns": 3,
+          "wakeups": 1,
+          "toolCalls": 10,
+          "input": 187126,
+          "cached": 163968,
+          "output": 776,
+          "total": 187902,
+          "childNative": false,
+          "childUsage": null,
+          "childPartial": true,
+          "scenarioFingerprint": "0b1606463f7c24ea"
+        },
+        "complete": true
+      }
+    ],
+    "missing": [
+      {
+        "scenario": "rework",
+        "legacy": true,
+        "candidate": false
+      }
+    ],
+    "archivedFakeChildSamples": 4
+  },
+  "lastMatrix": {
+    "at": "2026-12-02T11:25:04.475Z",
+    "model": "gpt-6.2-sol",
+    "provider": "openai",
+    "effort": "low",
+    "nativeChildren": true,
+    "cases": [
+      {
+        "target": "candidate",
+        "scenario": "single",
+        "status": "passed",
+        "threadId": "01a2367a-41f5-7502-93ce-8c8481d41400"
+      },
+      {
+        "target": "candidate",
+        "scenario": "parallel",
+        "status": "passed",
+        "threadId": "01a2367b-29fe-7c62-8b37-9be88282cf62"
+      },
+      {
+        "target": "candidate",
+        "scenario": "dependency",
+        "status": "passed",
+        "threadId": "01a2367c-5eab-75e3-af6b-11669cd688bf"
+      },
+      {
+        "target": "candidate",
+        "scenario": "rework",
+        "status": "failed",
+        "threadId": "01a2367d-9281-7352-abd7-bb008280cb86"
+      },
+      {
+        "target": "candidate",
+        "scenario": "restart",
+        "status": "passed",
+        "threadId": "01a2367f-4bd6-76a3-803a-204dc25018d8"
+      }
+    ],
+    "code": {
+      "live": "5f903725249605b0",
+      "host": "79316eb0fd4c5e03"
+    }
+  }
+}

@@ -1,0 +1,1132 @@
+{
+  "schema": 2,
+  "generatedAt": "2026-12-02T10:33:57.512Z",
+  "harness": {
+    "mode": "codex-app-server-native",
+    "script": "scripts/worker-benchmark-live.ts",
+    "host": "scripts/worker-benchmark-live-host.ts",
+    "cliVersion": "0.173.0",
+    "model": "gpt-6.2-sol",
+    "provider": "openai",
+    "effort": "low",
+    "taskSetSha": "78006f05e6963efd",
+    "usageSource": "codex-rollout:total_token_usage",
+    "workerEngine": "tests/fixtures/fake-pi.mjs (+ scripts/fixtures/fake-pi-restart.mjs)",
+    "workerUsageSource": "fixture",
+    "workerUsageNative": false
+  },
+  "priorNonNativeArchive": {
+    "note": "Deprecated W12 direct HTTP /v1/responses attempts (2 failed runs, 23 requests, 73,478 input / 32,844 cached / 713 output) archived separately and excluded from native Codex totals.",
+    "archiveSummary": {
+      "requests": 23,
+      "input": 73478,
+      "cached": 32844,
+      "output": 713,
+      "passed": 0
+    }
+  },
+  "targets": {
+    "legacy": {
+      "status": "ran",
+      "ref": "bf808b79",
+      "expectedTools": 12,
+      "scenarios": [
+        {
+          "name": "direct",
+          "ok": false,
+          "startedAt": "2026-12-02T10:26:20.831Z",
+          "durationMs": 9962,
+          "threadId": "01a2364a-7e5c-76b0-b761-f2c596f7e706",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 1,
+            "requests": 1,
+            "usage": {
+              "input": 15318,
+              "cached": 7296,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 15352
+            },
+            "rolloutTokenCountEvents": 1,
+            "rpcLastUsage": {
+              "input": 15318,
+              "cached": 7296,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 15352
+            }
+          },
+          "wakeups": 0,
+          "toolCallCount": 0,
+          "toolCalls": [],
+          "children": {
+            "engine": "tests/fixtures/fake-pi.mjs",
+            "usageSource": "fixture",
+            "native": false,
+            "usage": null,
+            "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+            "workerCount": 0,
+            "runCount": 0,
+            "runs": []
+          },
+          "workers": {
+            "usage": null,
+            "toolSurfaceCount": 12,
+            "runs": []
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=15318 cached=7296 output=34"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=48"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-not-loaded",
+              "ok": false,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "no-mcp-calls",
+              "ok": true,
+              "detail": "toolCalls=0"
+            },
+            {
+              "id": "no-workers",
+              "ok": true,
+              "detail": "workers=0 wakeups=0"
+            },
+            {
+              "id": "final-value",
+              "ok": true,
+              "detail": "final=结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9"
+            }
+          ],
+          "finalText": "结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "direct",
+          "ok": true,
+          "startedAt": "2026-12-02T10:28:31.248Z",
+          "durationMs": 6694,
+          "threadId": "01a2364c-7bd8-7210-b197-746fb759981b",
+          "usageSource": "codex-rollout",
+          "coreLoaded": false,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 1,
+            "requests": 1,
+            "usage": {
+              "input": 15323,
+              "cached": 12672,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 15357
+            },
+            "rolloutTokenCountEvents": 1,
+            "rpcLastUsage": {
+              "input": 15323,
+              "cached": 12672,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 15357
+            }
+          },
+          "wakeups": 0,
+          "toolCallCount": 0,
+          "toolCalls": [],
+          "children": {
+            "engine": "tests/fixtures/fake-pi.mjs",
+            "usageSource": "fixture",
+            "native": false,
+            "usage": null,
+            "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+            "workerCount": 0,
+            "runCount": 0,
+            "runs": []
+          },
+          "workers": {
+            "usage": null,
+            "toolSurfaceCount": 12,
+            "runs": []
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=15323 cached=12672 output=34"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=48"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-not-loaded",
+              "ok": true,
+              "detail": "coreLoaded=false"
+            },
+            {
+              "id": "no-mcp-calls",
+              "ok": true,
+              "detail": "toolCalls=0"
+            },
+            {
+              "id": "no-workers",
+              "ok": true,
+              "detail": "workers=0 wakeups=0"
+            },
+            {
+              "id": "final-value",
+              "ok": true,
+              "detail": "final=结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9"
+            }
+          ],
+          "finalText": "结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "single",
+          "ok": false,
+          "startedAt": "2026-12-02T10:28:44.489Z",
+          "durationMs": 36012,
+          "threadId": "01a2364c-af84-75e0-bf20-5d027da2a56b",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 2,
+            "requests": 2,
+            "usage": {
+              "input": 217374,
+              "cached": 206976,
+              "cacheWrite": 0,
+              "output": 1201,
+              "reasoning": 17,
+              "total": 218575
+            },
+            "rolloutTokenCountEvents": 12,
+            "rpcLastUsage": {
+              "input": 217374,
+              "cached": 206976,
+              "cacheWrite": 0,
+              "output": 1201,
+              "reasoning": 17,
+              "total": 218575
+            }
+          },
+          "wakeups": 1,
+          "toolCallCount": 10,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 7
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 11
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": false,
+              "ms": 6
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": false,
+              "ms": 4
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 3
+            }
+          ],
+          "children": {
+            "engine": "tests/fixtures/fake-pi.mjs",
+            "usageSource": "fixture",
+            "native": false,
+            "usage": null,
+            "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+            "workerCount": 1,
+            "runCount": 1,
+            "runs": [
+              {
+                "workerId": "25d1790a-23cc-4699-9918-c8ef4f553614",
+                "runId": "b3ee411d-aa51-44ea-808c-58937f58508b",
+                "status": "completed",
+                "usage": null,
+                "usageSource": "fixture",
+                "native": false
+              }
+            ]
+          },
+          "workers": {
+            "usage": null,
+            "toolSurfaceCount": 12,
+            "runs": [
+              {
+                "workerId": "25d1790a-23cc-4699-9918-c8ef4f553614",
+                "runId": "b3ee411d-aa51-44ea-808c-58937f58508b",
+                "status": "completed",
+                "usage": null,
+                "usageSource": "fixture",
+                "native": false
+              }
+            ]
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=217374 cached=206976 output=1201"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=126"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "one-completed",
+              "ok": true,
+              "detail": "workers=1 completed=1"
+            },
+            {
+              "id": "wakeup-delivered",
+              "ok": true,
+              "detail": "wakeups=1"
+            },
+            {
+              "id": "acked",
+              "ok": false,
+              "detail": "acked=1/1"
+            },
+            {
+              "id": "final-reports-token",
+              "ok": true,
+              "detail": "final=结论 single: status=completed token=present | 验证 实际派发、终态通知、验收已核实，通知确认返回 0 条 | 证据 worker_start、自动终态通知、worker_plan_save、worker_ack"
+            }
+          ],
+          "finalText": "结论 single: status=completed token=present | 验证 实际派发、终态通知、验收已核实，通知确认返回 0 条 | 证据 worker_start、自动终态通知、worker_plan_save、worker_ack",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "single",
+          "ok": false,
+          "startedAt": "2026-12-02T10:31:41.210Z",
+          "durationMs": 86494,
+          "threadId": "01a2364f-61db-7221-b128-d39970eb0f45",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 2,
+            "requests": 2,
+            "usage": {
+              "input": 249725,
+              "cached": 224896,
+              "cacheWrite": 0,
+              "output": 1043,
+              "reasoning": 9,
+              "total": 250768
+            },
+            "rolloutTokenCountEvents": 13,
+            "rpcLastUsage": {
+              "input": 249725,
+              "cached": 224896,
+              "cacheWrite": 0,
+              "output": 1043,
+              "reasoning": 9,
+              "total": 250768
+            }
+          },
+          "wakeups": 1,
+          "toolCallCount": 10,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 10
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_logs",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_logs",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_list",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 4
+            }
+          ],
+          "children": {
+            "engine": "tests/fixtures/fake-pi.mjs",
+            "usageSource": "fixture",
+            "native": false,
+            "usage": null,
+            "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+            "workerCount": 1,
+            "runCount": 1,
+            "runs": [
+              {
+                "workerId": "fdb62573-d28e-47d4-913a-2ac6eefbc596",
+                "runId": "5f6b7362-6f80-4939-bbf0-ded8b207a55d",
+                "status": "completed",
+                "usage": null,
+                "usageSource": "fixture",
+                "native": false
+              }
+            ]
+          },
+          "workers": {
+            "usage": null,
+            "toolSurfaceCount": 12,
+            "runs": [
+              {
+                "workerId": "fdb62573-d28e-47d4-913a-2ac6eefbc596",
+                "runId": "5f6b7362-6f80-4939-bbf0-ded8b207a55d",
+                "status": "completed",
+                "usage": null,
+                "usageSource": "fixture",
+                "native": false
+              }
+            ]
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=249725 cached=224896 output=1043"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=195"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "one-completed",
+              "ok": true,
+              "detail": "workers=1 completed=1"
+            },
+            {
+              "id": "wakeup-delivered",
+              "ok": true,
+              "detail": "wakeups=1"
+            },
+            {
+              "id": "acked",
+              "ok": false,
+              "detail": "acked=0/1 ackCalls=0"
+            },
+            {
+              "id": "final-reports-token",
+              "ok": true,
+              "detail": "final=结论 single: status=completed token=present | 验证 实际派发一个只读 Worker，收到真实终态通知，核对单句报告并记录验收；待确认列表为空 | 证据 worker_start、worker_logs、worker_list、worker"
+            }
+          ],
+          "finalText": "结论 single: status=completed token=present | 验证 实际派发一个只读 Worker，收到真实终态通知，核对单句报告并记录验收；待确认列表为空 | 证据 worker_start、worker_logs、worker_list、worker_plan_save 与自动通知批次 83b5ba9e-1f57-458b-b9d4-edb57489f084",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "parallel",
+          "ok": true,
+          "startedAt": "2026-12-02T10:33:08.099Z",
+          "durationMs": 49065,
+          "threadId": "01a23650-b547-78a2-9bc5-4e6e2086529c",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 2,
+            "requests": 2,
+            "usage": {
+              "input": 212256,
+              "cached": 186112,
+              "cacheWrite": 0,
+              "output": 1098,
+              "reasoning": 0,
+              "total": 213354
+            },
+            "rolloutTokenCountEvents": 11,
+            "rpcLastUsage": {
+              "input": 212256,
+              "cached": 186112,
+              "cacheWrite": 0,
+              "output": 1098,
+              "reasoning": 0,
+              "total": 213354
+            }
+          },
+          "wakeups": 1,
+          "toolCallCount": 16,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 12
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_start",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_logs",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_logs",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_logs",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_logs",
+              "ok": true,
+              "ms": 3
+            },
+            {
+              "name": "worker_logs",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_logs",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 4
+            },
+            {
+              "name": "worker_plan_save",
+              "ok": true,
+              "ms": 2
+            }
+          ],
+          "children": {
+            "engine": "tests/fixtures/fake-pi.mjs",
+            "usageSource": "fixture",
+            "native": false,
+            "usage": null,
+            "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+            "workerCount": 3,
+            "runCount": 3,
+            "runs": [
+              {
+                "workerId": "e03815f8-bcb3-4a95-a0eb-91bdead47bb1",
+                "runId": "6ba939bf-6a65-47e2-ac98-f9d156689756",
+                "status": "completed",
+                "usage": null,
+                "usageSource": "fixture",
+                "native": false
+              },
+              {
+                "workerId": "58345fdb-f3e9-46ad-9688-098257e55cc6",
+                "runId": "2260e7e2-e6d8-418c-9399-eba5223cbfb0",
+                "status": "completed",
+                "usage": null,
+                "usageSource": "fixture",
+                "native": false
+              },
+              {
+                "workerId": "47e3755e-c8b5-4388-bdac-e39383ba074c",
+                "runId": "82248e99-c8c0-47bd-b5ab-382f7f3f827f",
+                "status": "completed",
+                "usage": null,
+                "usageSource": "fixture",
+                "native": false
+              }
+            ]
+          },
+          "workers": {
+            "usage": null,
+            "toolSurfaceCount": 12,
+            "runs": [
+              {
+                "workerId": "e03815f8-bcb3-4a95-a0eb-91bdead47bb1",
+                "runId": "6ba939bf-6a65-47e2-ac98-f9d156689756",
+                "status": "completed",
+                "usage": null,
+                "usageSource": "fixture",
+                "native": false
+              },
+              {
+                "workerId": "58345fdb-f3e9-46ad-9688-098257e55cc6",
+                "runId": "2260e7e2-e6d8-418c-9399-eba5223cbfb0",
+                "status": "completed",
+                "usage": null,
+                "usageSource": "fixture",
+                "native": false
+              },
+              {
+                "workerId": "47e3755e-c8b5-4388-bdac-e39383ba074c",
+                "runId": "82248e99-c8c0-47bd-b5ab-382f7f3f827f",
+                "status": "completed",
+                "usage": null,
+                "usageSource": "fixture",
+                "native": false
+              }
+            ]
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=212256 cached=186112 output=1098"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=71"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "three-completed",
+              "ok": true,
+              "detail": "workers=3 completed=3"
+            },
+            {
+              "id": "wakeup-delivered",
+              "ok": true,
+              "detail": "wakeups=1"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=3/3 ackCalls=1"
+            },
+            {
+              "id": "final-reports-three",
+              "ok": true,
+              "detail": "final=结论 parallel: started=3 completed=3 | 验证 同批并行派发、终态通知、验收确认 | 证据 工具调用与通知记录"
+            }
+          ],
+          "finalText": "结论 parallel: started=3 completed=3 | 验证 同批并行派发、终态通知、验收确认 | 证据 工具调用与通知记录",
+          "warnings": [],
+          "errors": []
+        }
+      ]
+    },
+    "candidate": {
+      "status": "ran",
+      "ref": "working-tree",
+      "expectedTools": 16,
+      "scenarios": [
+        {
+          "name": "direct",
+          "ok": false,
+          "startedAt": "2026-12-02T10:26:31.109Z",
+          "durationMs": 5417,
+          "threadId": "01a2364a-a657-72b1-98f1-8f30ee1cccbf",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 1,
+            "requests": 1,
+            "usage": {
+              "input": 14595,
+              "cached": 12672,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 14629
+            },
+            "rolloutTokenCountEvents": 1,
+            "rpcLastUsage": {
+              "input": 14595,
+              "cached": 12672,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 14629
+            }
+          },
+          "wakeups": 0,
+          "toolCallCount": 0,
+          "toolCalls": [],
+          "children": {
+            "engine": "tests/fixtures/fake-pi.mjs",
+            "usageSource": "fixture",
+            "native": false,
+            "usage": null,
+            "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+            "workerCount": 0,
+            "runCount": 0,
+            "runs": []
+          },
+          "workers": {
+            "usage": null,
+            "toolSurfaceCount": 16,
+            "runs": [],
+            "ledgerTasks": 0
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=14595 cached=12672 output=34"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=48"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-not-loaded",
+              "ok": false,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "no-mcp-calls",
+              "ok": true,
+              "detail": "toolCalls=0"
+            },
+            {
+              "id": "no-workers",
+              "ok": true,
+              "detail": "workers=0 wakeups=0"
+            },
+            {
+              "id": "final-value",
+              "ok": true,
+              "detail": "final=结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9"
+            }
+          ],
+          "finalText": "结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "direct",
+          "ok": true,
+          "startedAt": "2026-12-02T10:28:38.249Z",
+          "durationMs": 5885,
+          "threadId": "01a2364c-9700-7d33-a3a1-534214954e64",
+          "usageSource": "codex-rollout",
+          "coreLoaded": false,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 1,
+            "requests": 1,
+            "usage": {
+              "input": 14600,
+              "cached": 12672,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 14634
+            },
+            "rolloutTokenCountEvents": 1,
+            "rpcLastUsage": {
+              "input": 14600,
+              "cached": 12672,
+              "cacheWrite": 0,
+              "output": 34,
+              "reasoning": 0,
+              "total": 14634
+            }
+          },
+          "wakeups": 0,
+          "toolCallCount": 0,
+          "toolCalls": [],
+          "children": {
+            "engine": "tests/fixtures/fake-pi.mjs",
+            "usageSource": "fixture",
+            "native": false,
+            "usage": null,
+            "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+            "workerCount": 0,
+            "runCount": 0,
+            "runs": []
+          },
+          "workers": {
+            "usage": null,
+            "toolSurfaceCount": 16,
+            "runs": [],
+            "ledgerTasks": 0
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=14600 cached=12672 output=34"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=48"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-not-loaded",
+              "ok": true,
+              "detail": "coreLoaded=false"
+            },
+            {
+              "id": "no-mcp-calls",
+              "ok": true,
+              "detail": "toolCalls=0"
+            },
+            {
+              "id": "no-workers",
+              "ok": true,
+              "detail": "workers=0 wakeups=0"
+            },
+            {
+              "id": "final-value",
+              "ok": true,
+              "detail": "final=结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9"
+            }
+          ],
+          "finalText": "结论 direct: value=400 | 验证 直接算术 | 证据 题目常量 17,23,9",
+          "warnings": [],
+          "errors": []
+        },
+        {
+          "name": "single",
+          "ok": true,
+          "startedAt": "2026-12-02T10:29:20.863Z",
+          "durationMs": 35137,
+          "threadId": "01a2364d-3d95-7293-b95c-dbc5b2648a9f",
+          "usageSource": "codex-rollout",
+          "coreLoaded": true,
+          "model": {
+            "model": "gpt-6.2-sol",
+            "provider": "openai",
+            "effort": "low",
+            "cliVersion": "0.173.0",
+            "turns": 2,
+            "requests": 2,
+            "usage": {
+              "input": 146217,
+              "cached": 137472,
+              "cacheWrite": 0,
+              "output": 698,
+              "reasoning": 0,
+              "total": 146915
+            },
+            "rolloutTokenCountEvents": 9,
+            "rpcLastUsage": {
+              "input": 146217,
+              "cached": 137472,
+              "cacheWrite": 0,
+              "output": 698,
+              "reasoning": 0,
+              "total": 146915
+            }
+          },
+          "wakeups": 1,
+          "toolCallCount": 6,
+          "toolCalls": [
+            {
+              "name": "worker_context",
+              "ok": true,
+              "ms": 9
+            },
+            {
+              "name": "worker_task_submit",
+              "ok": true,
+              "ms": 10
+            },
+            {
+              "name": "worker_yield",
+              "ok": true,
+              "ms": 5
+            },
+            {
+              "name": "worker_task_result",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_task_update",
+              "ok": true,
+              "ms": 6
+            },
+            {
+              "name": "worker_ack",
+              "ok": true,
+              "ms": 4
+            }
+          ],
+          "children": {
+            "engine": "tests/fixtures/fake-pi.mjs",
+            "usageSource": "fixture",
+            "native": false,
+            "usage": null,
+            "note": "Deterministic fixture engine produced no real submodel tokens; reported as null (never 0).",
+            "workerCount": 1,
+            "runCount": 1,
+            "runs": [
+              {
+                "workerId": "84b3267d-56b1-49c6-abfd-8d3808278509",
+                "runId": "80622f96-0f78-4ab9-86fe-f8120e7b25ac",
+                "status": "completed",
+                "usage": null,
+                "usageSource": "fixture",
+                "native": false
+              }
+            ]
+          },
+          "workers": {
+            "usage": null,
+            "toolSurfaceCount": 16,
+            "runs": [
+              {
+                "workerId": "84b3267d-56b1-49c6-abfd-8d3808278509",
+                "runId": "80622f96-0f78-4ab9-86fe-f8120e7b25ac",
+                "status": "completed",
+                "usage": null,
+                "usageSource": "fixture",
+                "native": false
+              }
+            ],
+            "ledgerTasks": 1
+          },
+          "checks": [
+            {
+              "id": "native-usage",
+              "ok": true,
+              "detail": "source=codex-rollout input=146217 cached=137472 output=698"
+            },
+            {
+              "id": "final-non-empty",
+              "ok": true,
+              "detail": "chars=218"
+            },
+            {
+              "id": "no-errors",
+              "ok": true,
+              "detail": "none"
+            },
+            {
+              "id": "core-loaded",
+              "ok": true,
+              "detail": "coreLoaded=true"
+            },
+            {
+              "id": "one-completed",
+              "ok": true,
+              "detail": "workers=1 completed=1"
+            },
+            {
+              "id": "wakeup-delivered",
+              "ok": true,
+              "detail": "wakeups=1"
+            },
+            {
+              "id": "acked",
+              "ok": true,
+              "detail": "acked=1/1"
+            },
+            {
+              "id": "ledger-accepted",
+              "ok": true,
+              "detail": "tasks=single-report-7f3a:accepted"
+            },
+            {
+              "id": "final-reports-token",
+              "ok": true,
+              "detail": "final=结论 single: status=completed token=present | 验证 实际派发 1 个只读 Worker、收到终态通知、核对报告含 TOKEN-SINGLE-7f3a、验收通过并确认通知 | 证据 worker_task_submit、worker_tas"
+            }
+          ],
+          "finalText": "结论 single: status=completed token=present | 验证 实际派发 1 个只读 Worker、收到终态通知、核对报告含 TOKEN-SINGLE-7f3a、验收通过并确认通知 | 证据 worker_task_submit、worker_task_result、worker_task_update、worker_ack，通知 dcdf2531-5527-4b01-ae35-10f180cae42b",
+          "warnings": [],
+          "errors": []
+        }
+      ]
+    }
+  },
+  "limitations": [
+    "Parent sessions use the real bundled Codex app-server (`CodexAppServerTransport`) with its existing authenticated provider; usage comes from real Codex rollout `token_count.info.total_token_usage` (cumulative per independent thread, `cached` is a subset of `input`, never double-counted).",
+    "In-loop Worker child tasks run the deterministic local fake-pi fixtures (`tests/fixtures/fake-pi.mjs` and `scripts/fixtures/fake-pi-restart.mjs`) so outputs, rework defects, and SIGKILL host-restart states are identical across legacy and candidate.",
+    "Fixture Worker runs incur zero real submodel cost and are reported with `usage: null`, `usageSource: \"fixture\"`, `native: false` (rendered as N/A by W1 compare, never 0).",
+    "Each run uses an isolated temporary git repository under /tmp and isolated HOME/CODEX_HOME (symlinking only existing auth/config/cache without reading or modifying secrets) with unrelated MCP servers disabled per-thread."
+  ]
+}

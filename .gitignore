@@ -48,6 +48,9 @@ pids
 *.seed
 *.pid.lock
 
+# Dev-only fixture-child benchmark report (native evidence stays tracked)
+scripts/worker-benchmark-usage.fixture.json
+
 # Coverage directory used by tools like istanbul
 coverage/
 *.lcov

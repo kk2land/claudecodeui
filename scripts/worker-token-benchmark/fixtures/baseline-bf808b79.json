@@ -1,0 +1,1151 @@
+{
+  "schemaVersion": 1,
+  "frozenAt": "2026-12-03T04:04:16.346Z",
+  "baseRev": "bf808b79",
+  "baseCommit": {
+    "subject": "codex-app-server",
+    "note": "Immutable inputs are read with `git show bf808b79:<path>`; uncommitted working-tree edits are excluded."
+  },
+  "target": {
+    "model": "openai/gpt-6.2-sol",
+    "modelFamily": "gpt-6.2",
+    "encoding": "o200k_base",
+    "gateway": "http://127.0.0.1:3425/v1",
+    "contextWindow": 500000,
+    "reasoningEffort": "max",
+    "codexConfig": "~/.codex/config.toml model=\"gpt-6.2-sol\", model_provider=\"openai\", model_context_window=500000, model_reasoning_effort=\"max\""
+  },
+  "assumptions": {
+    "tokenizer": "o200k_base via js-tiktoken; calibrated 1.000 against native input_tokens on openai/gpt-6.2-sol.",
+    "prefixLoaded": "The global entry (3317 B) and skill (7182 B) are modelled as present in the first request (warm prefix). The cold-read sensitivity adds two read calls instead.",
+    "entryPointer": "The AGENTS.md pointer is a dated rendered sample (install-instructions.sh printf block, 2026-12-02) and is recorded with provenance; the real installer substitutes the absolute path of its own checkout, so the sample path is not a reproducible install location.",
+    "framing": "Native input_tokens include protocol framing not visible as text (6 tokens for a lone user message, 15 with instructions); the replay records it as a residual instead of guessing per-item.",
+    "caching": "Cached tokens are only reported per replay request; the standalone 1296-token probe got cached=0, while the full prefix showed ~2.6k-3.1k cached on later calls. Never extrapolated.",
+    "toolSerialization": "Tool definitions are charged at the native delta recorded in results/calibration.json; the tokenizer's JSON count is kept for comparison. A native delta is only used while the surface fingerprint still matches that calibration.",
+    "receipts": "MCP receipt payloads are excluded: their shapes were not verified, so the estimate undercounts those turns slightly and the live run measures them.",
+    "skillLoading": "Direct hot-path requests do not load SKILL.md; delegated paths do.",
+    "excluded": "Codex/Pi/AGY engine system prompts and built-in tool schemas are engine baselines, not Worker-plugin cost, and are excluded from main-model totals."
+  },
+  "manifest": {
+    "entryPointer": {
+      "source": "plugins/worker/install-instructions.sh (printf block)",
+      "rev": "bf808b79",
+      "sha256": "30755f170135d9539ac90daf4c6ba86e6f90cb8f2ed4891c0d9665ef857070d4",
+      "bytes": 281,
+      "tokens": 71
+    },
+    "globalEntry": {
+      "source": "plugins/worker/CLOUDCLI-WORKERS.md",
+      "rev": "bf808b79",
+      "sha256": "21174af03a59953107ea01b3e67cba8d71c244add0d947a8ddf76e9584eb97cf",
+      "bytes": 3317,
+      "tokens": 850
+    },
+    "skill": {
+      "source": "plugins/worker/skills/cloudcli-workers/SKILL.md",
+      "rev": "bf808b79",
+      "sha256": "bd273764559cf9215477b4baaf3178610365912d9e1e8e6bb347887189d490e0",
+      "bytes": 7182,
+      "tokens": 1987
+    },
+    "skillRoutingRef": {
+      "source": "plugins/worker/skills/cloudcli-workers/references/routing.md",
+      "rev": "bf808b79",
+      "sha256": "8c1e151fa56931b104621f5a4969650f0f606ecbd51806c7551f0b362339524e",
+      "bytes": 3101,
+      "tokens": 886
+    },
+    "skillWorkflowsRef": {
+      "source": "plugins/worker/skills/cloudcli-workers/references/workflows.md",
+      "rev": "bf808b79",
+      "sha256": "fd757b5e8c43bd572638920e79760241ab21a0edf5d3ec6a566348dee2310986",
+      "bytes": 6018,
+      "tokens": 1737
+    },
+    "projectAgents": {
+      "source": "AGENTS.md",
+      "rev": "bf808b79",
+      "sha256": "8869d7efab9e62cae9aa75497bc427cde65143d7de85b2dc3eca369c8cbf1101",
+      "bytes": 6237,
+      "tokens": 1326
+    },
+    "installScript": {
+      "source": "plugins/worker/install-instructions.sh",
+      "rev": "bf808b79",
+      "sha256": "aad66a39f57b979d8b9e597b4621eab7aa437cc2b8cc33fc6d4b41baac270bfe",
+      "bytes": 2126,
+      "tokens": 646
+    },
+    "repoAgentsForWorker": {
+      "source": "AGENTS.md",
+      "rev": "bf808b79",
+      "sha256": "8869d7efab9e62cae9aa75497bc427cde65143d7de85b2dc3eca369c8cbf1101",
+      "bytes": 6237,
+      "tokens": 1326
+    }
+  },
+  "texts": {
+    "entryPointer": "<!-- cloudcli-workers:start -->\n开始任务时，请先阅读并遵循 `/Users/agent/workspaces/tap/claudecodeui/plugins/worker/CLOUDCLI-WORKERS.md` 中的技能禁用、分流与回退规则。通过入口检查后加载 `cloudcli-workers` 技能。\n<!-- cloudcli-workers:end -->",
+    "globalEntry": "# CloudCLI Workers\n\n## Disabled skills\n\n- A skill's disabled state overrides instructions here or in repository documents to use it. Do not load or use it, search for another copy, or run its scripts to bypass that state. Use available tools directly instead.\n\n## cloudcli-workers 使用门槛\n\n本文是有全局入口时的分流、回退、角色与等待规则唯一来源；下文“主代理”指 Codex。\n\n- 按整个用户任务判断，默认委派 CloudCLI Worker。直接处理仅限极简单任务（已有信息回答、一次明确查询可确认，或在已知位置按明确指示做可直接核对的机械修改），难判时默认委派；用户明确指定直接、委派或部分委派时按其要求执行。\n- 需调研原因、评估影响、选择改法、代码审查或运行测试的任务都走 Worker，即使只涉单文件；范围取决于调研时可先派只读调研。\n- 工具齐备才委派：当前会话 Worker MCP 已连接且具备所需工具时，在开始实质工作前通过此门槛，再加载已启用技能。\n- 技能禁用/未启用/未安装、MCP 未连接或缺工具时，跳过 skill 直接用普通工具完成原任务，不要求先配 MCP。\n- 本轮 `worker_context` 返回 `projectWorkers.enabled` 为 false 时，由主会话直接完成本轮任务；已有 Worker 仍可通过 MCP 查看与管理。\n- 进入 Worker 流程后持续调用失败时，如实报告事实、原始错误与已尝试调用，不自行接管子任务；任何情况下不绕过 MCP 调用底层执行器或复制 runner。\n\n## 角色\n\n- 主代理负责需求、设计、计划、调度、review、集成与最终验收。采用 Worker 后，调研、实现、测试与修复（含返工和集成小修）均由 Worker 执行，主代理不接管未派发子任务；用户指定部分委派按其范围执行。\n- 子 Worker 只做本轮派发任务，不递归派发、不 commit/merge/push、不清理 worktree；其余限制随交接写明，不靠子会话推断。\n- 已有 Worker 用对应 MCP 工具管理。\n\n## 仅剩等待时结束回合\n\n- 只剩等待且工具列表有 `worker_yield` 时，把它作为本回合最后一次工具调用交还回合：请求被接受后宿主结束本回合，通知到达时自动唤醒下一轮，不再发最终回复；返回 `YIELD_DEFERRED` 表示当前回合暂不能交接：先处理收到的用户输入并继续，确认只剩等待后再申请。返回其他未交接（宿主不支持或当前没有可自动唤醒的 Worker 运行/待领取通知）时，按原方式发简短状态并立即结束当前回合。交接 RPC 无法明确确认或拒绝时，先按当前真实用户输入决定；只剩等待则简短结束当前轮。\n- 不用 `clock.sleep`、shell `sleep`，也不反复用 `worker_list`/`worker_logs` 轮询等结果。`worker_wait` 仅在用户明确要求本回合同步等待时单次调用 ≤25 秒。单次状态检查和通知到达后的验收照常。\n\n## 正常流程入口\n\n通过门槛后使用已启用的 `cloudcli-workers` 技能（源文件 [`skills/cloudcli-workers/SKILL.md`](skills/cloudcli-workers/SKILL.md)），不另找或加载同名副本。计划、派发、视图与验收见该技能，模板、路由与低频细则按需读其 `references/`，本文不重复。\n",
+    "skill": "---\nname: cloudcli-workers\ndescription: 通过 MCP 委派 CloudCLI Worker 或管理已有 Worker，在用户任务中执行调研、实现、测试与验收。\n---\n\n# CloudCLI Worker 协调\n\n有全局入口时，分流、回退、角色与等待以 `AGENTS.md` 指向的 `CLOUDCLI-WORKERS.md` 为唯一来源；本文只写门槛后的执行规则。常规操作不必先读参考。\n\n## 入口与回退\n\n仅装本 skill、无引用块时取最小回退：除用户指定或极简单任务（已有信息可答、单次查询、已知位置机械修改）外默认委派。主代理定方案、调度、review 与验收；Worker 只做本轮任务，不递归派发、不 commit/merge/push、不清理 worktree。技能禁用/未启用、MCP 未连或缺工具、`projectWorkers.enabled` 为 false 时用普通工具完成原任务（已有 Worker 仍走 MCP 管理），不为补装阻塞。已入流程后持续失败只报事实、原始错误与已试调用，不接管子任务、不绕过 MCP。\n\n## 计划\n\n- 委派后取一次 `worker_context`，同轮复用；范围变化或恢复时重取。工具支持 `view` 时常规传 `view: \"compact\"`；查配置/并发、核对其他 `writePaths` 或需计划全文时省略 `view` 读完整视图，并核对实际状态。视图不可用或缺字段时按回退视图或原调用重取。\n- 首次与追加需求都先列可分别验收的结果。能各自失败或返工的行为、测试场景、审核判断，按适用角色各建 W 并分别派 Worker；能分别通过或退回的审核各派只读 `code_review`，只有不可分的跨项判定才合审并写明。不强配三角色。\n- 同一页面、文件、输入或 diff 本身不能作为合并理由；共享输入由一项定契约，其余按约定或 fixture 开工。局部测试各等所需输入，审核等对应固定 diff。\n- 每父会话/项目一份 Markdown，记目标、规模/审核、每项范围/前置/验收、worker/run、状态与证据。初始化、增删或整体重排用 `worker_plan_save({ content, view: \"compact\" })`。schema 支持时，直接用 `worker_plan_save({ task: { id, content }, view: \"compact\" })` 更新已知 W，旧 schema 回整份。任务 ID 未知、整体重排或需整份写回但缺少最新全文时，先取完整 `worker_context`，保留其他任务与依赖。追加目标，已完成留结论与证据。仅在变更、派发、验收、阻塞或返工时保存，保存不触发执行。计划模式只定方案，保存和派发服从当前模式与授权。只启动就绪且工具与环境齐备的任务。计划格式、模板与复杂分工见 [workflows.md](references/workflows.md)。\n- 主代理验收每项前置产物并确认下游 cwd/`baseRef` 可读取后再派发。交接写路径、确切 commit/`baseRef`（或下游 cwd 已确认的文件版本）与验证结论；独立 worktree 不自动同步，队列无 `dependsOn`。\n- 方案审核仅在已授权计划阶段、整体方案定稿前进行，由只读 `plan_review`（`writePaths: []`）完成；中、大方案须审，实现与验收明确的小方案可免，`plan_review` 不可用时记录工具情况，按入口回退，不延后实施补审。输入为方案、基线、约束与验收条件，输出明确结论与可执行调整；主代理定稿并记录，实施后由 `code_review` 审代码与测试，不补方案审，用户明确指定优先，规模判定见 [routing.md](references/routing.md)。\n\n## 派发与续接\n\n- 先保存计划再派发，接受后回填 worker/run；就绪项同批派发，满额排队。交接写目标、基线、最小 `writePaths`、验收/停止条件及限制，附已有事实。每次启动/续接用新 `requestId`，仅相同操作与载荷复用原 ID。`worker_start` 选单一 `taskRole`；`writePaths` 相对 cwd，只读为 `[]`。\n- `worker_resume` 继承原 workerId/cwd/home/原生会话与模型/effort（除非用户覆盖），不传 `taskRole`，只交接变化；只读不能续接为写入，范围或契约变化由主代理决定。有后续答案时续接原 Worker，长详情按需读。\n- 带角色新建时服务端注入职责与短回报：首非空行无 Markdown，按 `结论 … | 验证 … | 证据 …` 短写，正文补改动与验证；无角色或 `worker_resume` 仍须在交接手写同款。交接写明命令预算：长命令后台，单次同步等待 ≤60 秒，超时停本任务进程并留日志。\n- `worker_start` 显式选 `workspace.mode`：`existing` 并行写入不重叠；同文件两项保留各自 W，前项结束并验收后串行交接其已验收版本；共用接线指定一人。`worktree` 按 `baseRef` 隔离，脏源仅在已授权、不依赖未提交改动且记录基线时传 `allowDirtySource: true`。\n- 常规派发只在用户明确选择时传配置；默认省略 `timeoutSeconds`（按配置硬超时，长任务按可验收阶段续接）。默认配置故障回退、显式超时/`null` 或路由疑问见 [routing.md](references/routing.md)。\n\n## 通知、验收与清理\n\n- `start`/`resume` 接受即返回（可能排队），并从紧凑回包回填实际 workerId/runId；不自动 steer/取消原 Worker；按 `notifications[].id` 批量 `worker_ack`（重试复用 ID），`completed` 与 `ack` 都不代表验收。用户明确要求查状态才用 `worker_list`；`compact` 只定位，完整视图省略 `view`，含当前 run 终态及文本。\n- 通知并非每条都要读日志；需补细节时，先以一次 `worker_context` 匹配通知中的 worker/run，再按 `runId` 读 `worker_logs`，更多用 `stream`/`cursor` 小页，近错可 `tail: true` 后按 `nextCursor`，日志不改执行边界。软提醒不自动停，需要核对时先看是否有新有效产出（running/步数/存活不算），无进展或偏离再确认停止并续接原 Worker。\n- 完成通知含结论、验证与证据路径；据此核对实际 diff 与证据（用路径与结论，不采信自述），缺内容再读日志。集成后做最终验收，结论、证据与交接写回计划；未验证项标注，旧计划不证明可续接。\n- 只剩等待时不 sleep 或轮询。记录 run、核对提醒后，最后调用 `worker_yield`；接受后由通知唤醒，不发 final。`YIELD_DEFERRED` 先处理用户输入，仍只待通知再申请。宿主无 `worker_yield` 或其他明确未交接时简短结束。RPC 结果不明先处理当前真实输入，仅余等待才简短结束。仅用户明确要求同步等时单次 `worker_wait` ≤25 秒。\n- Stop 后等明确继续；`unknown` 或取消未确认禁续接；反复失败停派发、不无据重试；超范围/契约/缺依赖交主代理；停止确认与恢复见 [workflows.md](references/workflows.md)。\n- 主代理 review 与必要验证后按授权合并；插件 worktree 合并后 `worker_cleanup`（须停止、干净、无占用；保留分支/会话/日志；清理后不可 resume，改用 `worker_start`）。\n- 仅因新改动、失败或未决问题重跑；基线已复现的同一失败记录限制后继续，不重复完整测试。向用户报告改动、验证、阻塞与 worker/run。\n",
+    "skillRoutingRef": "# 角色与配置路由\n\n按需读取：判规模与角色、查配置路由或超时时看。合法组合与默认值以 MCP schema 和服务端为准；命令预算与回报格式见 [SKILL.md](../SKILL.md)、[workflows.md](workflows.md)。\n\n## taskRole\n\n新建按主要交付物标单一 `taskRole`，不按提示词关键词推测；`worker_resume` 沿用原类型。技术方案、架构、拆分与决策修订由主代理负责。写入范围按任务裁剪、不绑定角色；只读任务不能续接为写入任务。\n\n| 角色 | 职责 |\n| --- | --- |\n| `development` | 实现改动并自测 |\n| `testing` | 编写并运行验证，覆盖验收条件 |\n| `ui_design` | 界面布局、视觉样式与交互 |\n| `code_review` | 审查已完成代码与测试，指出缺陷与风险 |\n| `plan_research` | 现状调研与方案对比，提供事实与建议 |\n| `plan_review` | 只读审核已有整体方案（`writePaths: []`） |\n\n## 方案规模\n\n- 小：局部改动，沿用既有架构与接口，实现和验收明确，可免审。\n- 中：计划中的完整功能、多模块联动。\n- 大：架构或核心流程调整、共享协议兼容、数据迁移、多线关键依赖、影响整体实现的未决取舍。\n\n中、大方案定稿前过 `plan_review`，不单凭文件数、行数、耗时或 Worker 数量判断；缺事实先只读调研，再由主代理成稿。\n\n## 配置路由\n\n配置来源是完整 `worker_context` 的 `settings.configs` 与 `defaultConfigId`（含兼容投影 `settings.enabled`/`roles`）。常规派发只在用户明确选择时传 `configId`、`type`、`model`、`provider`、`effort`；省略字段与模型默认值由服务端和所选配置决定。\n\n启用配置的候选顺序即设置页拖动顺序：\n\n1. 有 `configId` 时它最优先，须存在且启用，显式 `type` 须与之一致。\n2. 无 `configId` 时，`type` 先过滤引擎（只过滤、不替代配置）；未受显式 `type` 或原生选项锁定时可跨引擎。\n3. 再按 `taskRole` 依候选顺序取仍有并发空位的匹配项，满载则顺延；全部满载时在首个通过额度检查的匹配项排队，不占用不含该角色的配置。\n4. 仅当匹配项都因 AGY 额度不可用，才回退后续候选。\n5. 无匹配或未传角色时取 `defaultConfigId`（若在候选中），否则取首项。\n\n默认配置不覆盖排在前面的匹配项。`reasoning` 对应 `effort`。\n\n同一任务因故障回退到默认配置时，用完整 `worker_context` 的 `settings.defaultConfigId` 作为新 `worker_start` 的 `configId`，保留原 `taskRole`，使用新 `requestId`。\n\n## 超时\n\n- `start`/`resume` 默认省略 `timeoutSeconds`：按所选配置的硬超时执行，长任务按可验收阶段续接。\n- 仅当用户明确指定本轮硬超时为某时长：传对应整数覆盖本轮；普通提到秒数不算。\n- 用户明确要求取消硬超时：传 `null`，并在交接说明原因与停止条件。\n- 预计时长、快审、等待窗口、预算软提醒都不是硬超时，沿用配置默认，不自行估算秒数。\n",
+    "skillWorkflowsRef": "# 计划记录、交接与低频协作\n\n按需读取。常规派发、状态查询与验收见 [SKILL.md](../SKILL.md)；这里只写模板、复杂分工与纠偏恢复。\n\n## 计划记录\n\n字段按任务裁剪。`W1` 等任务 ID 独立于 `workerId`/`runId`，同一份计划内保持唯一、避免重号，便于按任务增量更新。\n\n~~~markdown\n# 当前目标：具体交付结果\n\n## 计划阶段\n- 方案规模：小/中/大。方案审核：需要/免审。一句依据。\n- 用户结果 → W：①<能分别验收的结果> → W1（<写入范围>）；②……。同一 W 打包多个交付时，写出分开后无法判定的业务条件。\n- 复杂改动另写最小写入、前置产物、局部验收与共享接口负责人；采用单 Worker 时说明比较过的拆法及原因。\n- 方案审核记录：workerId/runId、受审方案位置或版本、意见处理与定稿结论；实施阶段沿用，不为修复或调整补审方案。\n\n## W1：交付物\n- 依赖：前置任务及所需产物，或无。\n- 工作区与范围：cwd、基线、读写路径。\n- 验收：可观察或可验证的条件；每项独立交付各自给证据，测试场景与审核结论写明边界。\n- 关联与进度：workerId/runId 或未派发。执行中/待验收/返工/已验收/阻塞。\n- 证据与交接：命令及结果、产物路径、确切 commit/baseRef（或已确认的下游 cwd 版本）。\n\n## 待决定（可选，无则省略）\n- 问题；建议；影响：W1/runId、W2/runId。\n\n## 已完成目标\n- 简短结论、必要证据及 Worker/Run。\n~~~\n\n初始化、增删任务或整体重排用全量保存；确认工具 schema 暴露 `task` 后，更新既有任务只传 `task: { id, content }`（与顶层 `content` 互斥，严格匹配二级标题 `## W1：交付物`，保留原标题与其余 Markdown；正文不含 `#`/`##` 标题且代码围栏须闭合，子标题最低 `###`）：\n\n~~~json\n{\"task\": {\"id\": \"W1\", \"content\": \"- 依赖：无\\n- 关联与进度：w-1 / r-1，已验收\\n- 证据与交接：npm test 通过，产物路径与基线已核对。\"}, \"view\": \"compact\"}\n~~~\n\n## 派发交接\n\n~~~text\n目标：<本轮交付结果>。\n角色：<taskRole>；配置仅在用户明确选择时传。\n背景与约束：<入口、已确认事实、已有决定>。\n范围与基线：cwd <…>、基线 <…>、writePaths <…>；每条前置产物给路径 + 确切 commit/baseRef（或已确认的下游 cwd 版本）+ 验证结论。\n验收与停止：<检查项、中途交付>；范围/契约/验收变化或缺依赖时停止并回报事实。\n限制：不递归派发，不 commit/merge/push，不清理 worktree；<其他>。\n预算：长命令后台执行，单次同步等待不超过 60 秒；超时且进程未退出时停止本任务进程并保留日志。\n返回：最终回复首个非空行无 Markdown，按“结论 … | 验证 … | 证据 …”短写；正文补充改动、测试命令/结果、审查文件/行号、未完成或阻塞、下游产物位置。\n~~~\n\n带角色新建时服务端已注入同款短回报规则，可删“返回”行；省略角色或续接时保留。只读任务 `writePaths: []`，不能续接为写入任务。已有事实直接提供，长报告按文件附。需改变范围/契约/验收或缺依赖时，返回事实与缺口，由主代理决定。返工优先续接原 Worker，写明失败条件、保留结果和下一交付；运行未停止时先完成取消确认，受理续接后回填新 run（取消确认本身不产生新 run）。\n\n## 复杂分工与并行细则\n\n- 范围未定时，先派只读的 `plan_research`（`writePaths: []`）查明事实、复现条件、选项与缺口。主代理定稿后再新建写入任务。\n- 共用工作区并行前，确认各分片读取的输入稳定、写入路径不重叠，构建与测试产物互不干扰（共享 build/temp/DB 由一人负责或分环境隔离）。共享入口指定一人写入；同一文件两项都要改时保留各自任务，串行写入并交接已验收快照。\n- 开发按稳定接口与独立模块/变更拆片；共享契约（类型、接口、schema、迁移、fixture）能先确定时，把约定与样例写进交接，由一项独占写入，其余按样例或用 mock/fixture 并行；只有确须先产出才能开工才设前置，不一律另建契约 Worker 或依赖整个功能。\n- 测试按独立场景、套件或环境拆片，就各自所需产物开工，不等全量；同一交付内共享口径做局部验证，不同交付仅实际交叉时联动。审核按独立检查面或文件范围拆，可共用固定 diff，各自给对应检查面的证据与结论，不重复全量扫描。\n- 需要隔离时，从包含已验收前置产物的基线开独立 `worktree`。\n- 所需交付完成局部验收、对应版本进入集成工作区后，由指定 Worker 联调，主代理最终验收。\n- 并行任务出现需用户决定的事项时，记入“待决定”，合并提问；答案只续接相关 Worker，其余照常推进。\n\n## 纠偏、停止与恢复\n\n- 预算软提醒首次默认 600 秒或 20 步，投递后每 600 秒再提醒，未投递不叠加，不自动取消。收到先初筛：仅在需核对当前 run 或产出时查一次 `worker_context` 匹配该通知的 worker/run，并按 `runId` 读 `worker_logs`。`running`、步数和进程存活不算进展；有新有效产出就等下次提醒。\n- 偏离方向、持续无进展或重复无效工作时，对原 `workerId` 调 `worker_cancel(pause: false)`，确认停止后用 `worker_resume` 说明偏差、保留结果、下一交付及检查/停止条件。\n- 反复无进展或 MCP 持续失败时，报告事实、原始错误与已尝试调用，停止派发，无新证据不重试。\n- 用户或宿主 Stop 后等明确继续。状态 `unknown` 或取消未确认时不得续接；核实原生会话与进程已停止后才用 `worker_recover(notes, confirmedStopped: true)` 恢复，不重跑。\n",
+    "projectAgents": "# Repository guidance\n\n## Backend code\n\nFor every task that creates, modifies, refactors, or reviews backend code under `server/`, load and follow `$backend-module-standards` from `.agents/skills/backend-module-standards/SKILL.md`. Apply it only to backend code; do not impose those architecture rules on the frontend.\n\n## Frontend code\n\nFor every task that creates, modifies, refactors, or reviews frontend code under `src/`, load and follow `$frontend-module-standards` from `.agents/skills/frontend-module-standards/SKILL.md`. Apply it only to frontend code; do not impose those architecture rules on the backend.\n\n## Branch maintenance: main into codex-app-server\n\nThe long-lived integration branch is `codex-app-server`. Design changes so future updates from `main` can be merged **into `codex-app-server`** with minimal conflicts and clear behavior.\n\n- Before implementation, inspect the difference from `main` and identify shared files likely to change upstream. Keep provider code in its owning directory under `server/modules/providers/list/`.\n- Prefer small, additive changes to registries, capabilities, routes, shared contracts, and UI entry points. Reuse existing provider interfaces and normalized events. Add optional extension points only when required by real consumers, with existing providers retaining their behavior.\n- Keep Codex-specific protocol and controls inside the Codex adapter. Do not copy Codex's implementation or broadly rename/refactor shared code just to add a provider. Do not combine provider work with unrelated formatting, file moves, cleanup, or dependency upgrades.\n- Drive UI availability from actual provider capabilities. Unsupported plan, steer, history, permission, or model features must be reported explicitly rather than simulated as native support.\n- Preserve upstream database migrations. Add incremental, compatible migrations for new provider constraints or state, preserving existing data, columns, and indexes.\n- Separate provider implementation, necessary shared integration, and unrelated fixes into reviewable commits. Keep shared-file edits localized so upstream changes remain recognizable.\n- After bringing `main` into this branch, reconcile its provider/runtime/UI changes with Codex app-server behavior. Run the affected provider and shared-path regressions, plus the repository's applicable build, type, and lint checks.\n\n## DeepSeek Harness (`dsh`) status\n\nThe `dsh` app provider was removed: no registry entry, capability row, chat or\nsettings entry, model catalog, auth check, MCP writer, skills, runtime controls,\nsession watcher, retention sweep or transcript reader remain, and its HTTP\nendpoints answer `UNSUPPORTED_PROVIDER`. Do not reintroduce it without a new\nagreed plan; the repository guidance that described its ACP/headless scope is\nhistorical (see the git history of `server/modules/providers/list/dsh/`).\n\nStored `dsh` rows, transcripts, `provider_models` records,\n`session_runtime_settings` rows and `$DSH_HOME` credentials must be preserved:\nthey stay in the database, are excluded from the session lists and draft\ndispatch by the `RETIRED_SESSION_PROVIDERS` predicate, and are only ever archived\nor deleted without touching their native files.\n\nTwo independent DSH paths remain and must keep working:\n\n- The bundled Worker plugin keeps `dsh` only as a historical record type. Its\n  workers, runs, notifications and native data stay in SQLite/disk untouched,\n  but are hidden from every Worker list, history page and notification view.\n  Queued DSH runs are skipped by admission and recovery, while new dispatch and\n  resume are rejected with `WORKER_TYPE_UNSUPPORTED`. Executable Worker engines\n  are Pi, Codex and agy.\n- The project-scheduler plugin keeps `dsh` agent configuration readable. Native\n  scheduled prompt sessions and resident tasks are Codex-only, so the host\n  refuses a `dsh` job explicitly instead of starting a session it cannot read.\n\n## Android release APK\n\nBuild signed Android release APKs for `arm64-v8a` only.\n\n## Service restarts\n\n- Codex may restart the `dev` service (`localhost:3000`) as needed for testing.\n- Leave non-`dev` service restarts, including `tap` on port `3001`, to the user. Do not stop or restart those services during builds, deployment, or verification unless the user explicitly requests that specific restart.\n- For non-`dev` deployments, prepare the code and build artifacts, then report that the build is ready for the user to restart the service. A general request to deploy does not authorize a non-`dev` restart.\n\n## Local manual testing\n\nUse this flow when a change needs to be verified in a real browser:\n\n1. Codex runs `npm run build` from this repository and checks that it succeeds.\n2. Codex runs these commands directly, in order, without asking the user to run them or confirm:\n   - `/Users/agent/Projects/ops/cloudcli_init.sh 1`\n   - `/Users/agent/Projects/ops/cloudcli.sh dev`\n3. Codex confirms `http://localhost:3000` is ready and checks `/Users/agent/workspaces/tap/dev/cloudcli.log` for startup and plugin errors, then uses `$ego-browser` to open `http://localhost:3000` and verify the affected frontend functionality.\n\nThe `dev` command serves the existing build output in `dist-server/server/modules/cli/cli.js` using the home directory `/Users/agent/workspaces/tap/dev`, and starts it in the background with `nohup ... >$HOME/cloudcli.log 2>&1 &`. Run the startup commands in a persistent terminal session and keep that session open during testing; a short-lived execution can return successfully without leaving the background server running. If code changes during verification, Codex rebuilds, reruns both commands in order, confirms readiness, and then continues browser verification.\n\nCodex can stop the service directly with `/Users/agent/Projects/ops/cloudcli.sh dev stop`. The `stop` command only waits for the running service to shut down; it does not restart it.\n\nCredentials stay out of Git. The test username and password live in `.claude/local-testing.env` (untracked and gitignored) as `CLAUDECODEUI_TEST_USERNAME` and `CLAUDECODEUI_TEST_PASSWORD`; read them locally when you actually run a browser test. Never copy the password into tracked files or into this document.\n",
+    "installScript": "#!/bin/sh\n# Installer for the Codex global AGENTS.md entry point.\nset -eu\n\nif [ \"$#\" -ne 1 ]; then\n  printf 'usage: %s codex\\n' \"$0\" >&2\n  exit 1\nfi\ncase \"$1\" in\n  codex) worker_agents_dir=${CODEX_HOME:-${HOME:?HOME is not set}/.codex} ;;\n  *) printf 'unsupported provider: %s\\n' \"$1\" >&2; exit 1 ;;\nesac\n\nworker_start_marker='<!-- cloudcli-workers:start -->'\nworker_end_marker='<!-- cloudcli-workers:end -->'\n\nworker_agents_file=$worker_agents_dir/AGENTS.md\n\nworker_script_dir=$(CDPATH= cd -P \"$(dirname \"$0\")\" && pwd)\nworker_doc=$worker_script_dir/CLOUDCLI-WORKERS.md\n\nif [ ! -f \"$worker_doc\" ]; then\n  printf 'install-instructions: missing %s\\n' \"$worker_doc\" >&2\n  exit 1\nfi\n\nmkdir -p \"$worker_agents_dir\"\nif [ ! -e \"$worker_agents_file\" ]; then\n  : > \"$worker_agents_file\"\nfi\n\nworker_block_file=$worker_agents_file.cloudcli-workers-block.$$\nworker_tmp_file=$worker_agents_file.cloudcli-workers-tmp.$$\ntrap 'rm -f \"$worker_block_file\" \"$worker_tmp_file\"' 0\ntrap 'exit 1' HUP INT TERM\n\n{\n  printf '%s\\n' \"$worker_start_marker\"\n  printf '开始任务时，请先阅读并遵循 `%s` 中的技能禁用、分流与回退规则。通过入口检查后加载 `cloudcli-workers` 技能。\\n' \"$worker_doc\"\n  printf '%s\\n' \"$worker_end_marker\"\n} > \"$worker_block_file\"\n\nif awk -v start=\"$worker_start_marker\" -v end=\"$worker_end_marker\" -v blockfile=\"$worker_block_file\" '\nBEGIN {\n  block = \"\"\n  while ((getline line < blockfile) > 0) block = block line \"\\n\"\n  close(blockfile)\n}\n{\n  marker = $0\n  sub(/\\r$/, \"\", marker)\n}\nmarker == start {\n  seen = 1\n  inblock = 1\n  printf \"%s\", block\n  next\n}\nmarker == end {\n  inblock = 0\n  next\n}\n{\n  if (!inblock) print\n}\nEND {\n  if (inblock) {\n    print \"install-instructions: start marker without end marker\" > \"/dev/stderr\"\n    exit 1\n  }\n  if (!seen) {\n    if (NR) printf \"\\n\"\n    printf \"%s\", block\n  }\n}\n' \"$worker_agents_file\" > \"$worker_tmp_file\"; then\n  cat \"$worker_tmp_file\" > \"$worker_agents_file\"\n  printf 'updated %s\\n' \"$worker_agents_file\"\nelse\n  worker_status=$?\n  printf 'install-instructions: %s was left unchanged\\n' \"$worker_agents_file\" >&2\n  exit \"$worker_status\"\nfi\n",
+    "repoAgentsForWorker": "# Repository guidance\n\n## Backend code\n\nFor every task that creates, modifies, refactors, or reviews backend code under `server/`, load and follow `$backend-module-standards` from `.agents/skills/backend-module-standards/SKILL.md`. Apply it only to backend code; do not impose those architecture rules on the frontend.\n\n## Frontend code\n\nFor every task that creates, modifies, refactors, or reviews frontend code under `src/`, load and follow `$frontend-module-standards` from `.agents/skills/frontend-module-standards/SKILL.md`. Apply it only to frontend code; do not impose those architecture rules on the backend.\n\n## Branch maintenance: main into codex-app-server\n\nThe long-lived integration branch is `codex-app-server`. Design changes so future updates from `main` can be merged **into `codex-app-server`** with minimal conflicts and clear behavior.\n\n- Before implementation, inspect the difference from `main` and identify shared files likely to change upstream. Keep provider code in its owning directory under `server/modules/providers/list/`.\n- Prefer small, additive changes to registries, capabilities, routes, shared contracts, and UI entry points. Reuse existing provider interfaces and normalized events. Add optional extension points only when required by real consumers, with existing providers retaining their behavior.\n- Keep Codex-specific protocol and controls inside the Codex adapter. Do not copy Codex's implementation or broadly rename/refactor shared code just to add a provider. Do not combine provider work with unrelated formatting, file moves, cleanup, or dependency upgrades.\n- Drive UI availability from actual provider capabilities. Unsupported plan, steer, history, permission, or model features must be reported explicitly rather than simulated as native support.\n- Preserve upstream database migrations. Add incremental, compatible migrations for new provider constraints or state, preserving existing data, columns, and indexes.\n- Separate provider implementation, necessary shared integration, and unrelated fixes into reviewable commits. Keep shared-file edits localized so upstream changes remain recognizable.\n- After bringing `main` into this branch, reconcile its provider/runtime/UI changes with Codex app-server behavior. Run the affected provider and shared-path regressions, plus the repository's applicable build, type, and lint checks.\n\n## DeepSeek Harness (`dsh`) status\n\nThe `dsh` app provider was removed: no registry entry, capability row, chat or\nsettings entry, model catalog, auth check, MCP writer, skills, runtime controls,\nsession watcher, retention sweep or transcript reader remain, and its HTTP\nendpoints answer `UNSUPPORTED_PROVIDER`. Do not reintroduce it without a new\nagreed plan; the repository guidance that described its ACP/headless scope is\nhistorical (see the git history of `server/modules/providers/list/dsh/`).\n\nStored `dsh` rows, transcripts, `provider_models` records,\n`session_runtime_settings` rows and `$DSH_HOME` credentials must be preserved:\nthey stay in the database, are excluded from the session lists and draft\ndispatch by the `RETIRED_SESSION_PROVIDERS` predicate, and are only ever archived\nor deleted without touching their native files.\n\nTwo independent DSH paths remain and must keep working:\n\n- The bundled Worker plugin keeps `dsh` only as a historical record type. Its\n  workers, runs, notifications and native data stay in SQLite/disk untouched,\n  but are hidden from every Worker list, history page and notification view.\n  Queued DSH runs are skipped by admission and recovery, while new dispatch and\n  resume are rejected with `WORKER_TYPE_UNSUPPORTED`. Executable Worker engines\n  are Pi, Codex and agy.\n- The project-scheduler plugin keeps `dsh` agent configuration readable. Native\n  scheduled prompt sessions and resident tasks are Codex-only, so the host\n  refuses a `dsh` job explicitly instead of starting a session it cannot read.\n\n## Android release APK\n\nBuild signed Android release APKs for `arm64-v8a` only.\n\n## Service restarts\n\n- Codex may restart the `dev` service (`localhost:3000`) as needed for testing.\n- Leave non-`dev` service restarts, including `tap` on port `3001`, to the user. Do not stop or restart those services during builds, deployment, or verification unless the user explicitly requests that specific restart.\n- For non-`dev` deployments, prepare the code and build artifacts, then report that the build is ready for the user to restart the service. A general request to deploy does not authorize a non-`dev` restart.\n\n## Local manual testing\n\nUse this flow when a change needs to be verified in a real browser:\n\n1. Codex runs `npm run build` from this repository and checks that it succeeds.\n2. Codex runs these commands directly, in order, without asking the user to run them or confirm:\n   - `/Users/agent/Projects/ops/cloudcli_init.sh 1`\n   - `/Users/agent/Projects/ops/cloudcli.sh dev`\n3. Codex confirms `http://localhost:3000` is ready and checks `/Users/agent/workspaces/tap/dev/cloudcli.log` for startup and plugin errors, then uses `$ego-browser` to open `http://localhost:3000` and verify the affected frontend functionality.\n\nThe `dev` command serves the existing build output in `dist-server/server/modules/cli/cli.js` using the home directory `/Users/agent/workspaces/tap/dev`, and starts it in the background with `nohup ... >$HOME/cloudcli.log 2>&1 &`. Run the startup commands in a persistent terminal session and keep that session open during testing; a short-lived execution can return successfully without leaving the background server running. If code changes during verification, Codex rebuilds, reruns both commands in order, confirms readiness, and then continues browser verification.\n\nCodex can stop the service directly with `/Users/agent/Projects/ops/cloudcli.sh dev stop`. The `stop` command only waits for the running service to shut down; it does not restart it.\n\nCredentials stay out of Git. The test username and password live in `.claude/local-testing.env` (untracked and gitignored) as `CLAUDECODEUI_TEST_USERNAME` and `CLAUDECODEUI_TEST_PASSWORD`; read them locally when you actually run a browser test. Never copy the password into tracked files or into this document.\n"
+  },
+  "currentInputs": {
+    "capturedAt": "2026-12-03T04:04:15.935Z",
+    "note": "Current production docs read from the working tree. Regenerate freeze after any edit to these files; the report never mixes these counts with the historical bilingual sample.",
+    "files": {
+      "entry": {
+        "path": "plugins/worker/CLOUDCLI-WORKERS.md",
+        "sha256": "8eba8da14891779469d5b892fd8229bb84c0d1853c4881a683d96bc456c1c56d",
+        "bytes": 678,
+        "tokens": 132
+      },
+      "core": {
+        "path": "plugins/worker/skills/cloudcli-workers/SKILL.md",
+        "sha256": "6c3a062a1a670925eb9b3b8084f67253fb22c3e4aee53d8e333e731ef1c4ed70",
+        "bytes": 6868,
+        "tokens": 1617
+      },
+      "routing": {
+        "path": "plugins/worker/skills/cloudcli-workers/references/routing.md",
+        "sha256": "174a2a5b44f5e5a7c1fcb9fa5d6457beb5a1af7e9ec30aebb65abfd3a4b43c67",
+        "bytes": 6025,
+        "tokens": 1354
+      },
+      "workflows": {
+        "path": "plugins/worker/skills/cloudcli-workers/references/workflows.md",
+        "sha256": "cf8f24dff30048d302e86891fb96667d411c9c19705957ff4366b9b839d0b87d",
+        "bytes": 9800,
+        "tokens": 2340
+      },
+      "legacy": {
+        "path": "plugins/worker/skills/cloudcli-workers/references/legacy.md",
+        "sha256": "bb387e2981861b0004ded3be40f6e9ed03410d7d8188f8e2d5fdf4922cedcc38",
+        "bytes": 5781,
+        "tokens": 1335
+      }
+    },
+    "hot": 1749,
+    "total": 6778
+  },
+  "toolSurface": {
+    "label": "base-bf808b79",
+    "rev": "bf808b79",
+    "extractedAt": "2026-12-02T09:06:33.376Z",
+    "source": {
+      "path": "plugins/worker/server/mcp.ts",
+      "sha256": "20163f3312ec2b2dd1bc42016a013f9dc8d6d680c9bb42f89af0163aa7d51b58",
+      "bytes": 17557
+    },
+    "gitTracked": [
+      {
+        "path": "plugins/worker/server/mcp.ts",
+        "sha256": "20163f3312ec2b2dd1bc42016a013f9dc8d6d680c9bb42f89af0163aa7d51b58",
+        "bytes": 17557
+      },
+      {
+        "path": "plugins/worker/server/tasks.ts",
+        "sha256": "",
+        "bytes": -1
+      }
+    ],
+    "toolCount": 12,
+    "toolNames": [
+      "worker_ack",
+      "worker_cancel",
+      "worker_cleanup",
+      "worker_context",
+      "worker_list",
+      "worker_logs",
+      "worker_plan_save",
+      "worker_recover",
+      "worker_resume",
+      "worker_start",
+      "worker_wait",
+      "worker_yield"
+    ],
+    "fingerprint": "f9a8bb074c1fc9cbc4ace48b3a36cd35e03d19f354e10504ed03f2f437d4bf74",
+    "tools": [
+      {
+        "name": "worker_yield",
+        "description": "请求宿主在本次响应后结束当前回合：仅在没有独立工作、只剩等待 Worker 通知时作为最后一次工具调用。请求被接受后不再发最终回复，通知到达时自动唤醒下一轮；宿主不支持、当前暂不能交接（如用户插话尚未落定）或当前没有可唤醒的通知时明确返回未接受，此时先处理用户插话；若只剩等待则按原方式简短结束回合",
+        "inputSchema": {
+          "type": "object",
+          "properties": {},
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        },
+        "execution": {
+          "taskSupport": "forbidden"
+        }
+      },
+      {
+        "name": "worker_context",
+        "description": "获取 owner、计划、项目 Worker 可用性、配置与并发设置、活动任务与待确认通知；配置不含凭据。项目关闭 Worker 时会明确返回 projectWorkers，此时不要派发，自行完成原任务。计划须结合实际 Worker 状态核对，派发后由提醒或终态唤醒再检查进展或验收",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "view": {
+              "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+              "type": "string",
+              "enum": [
+                "compact"
+              ]
+            }
+          },
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        },
+        "execution": {
+          "taskSupport": "forbidden"
+        }
+      },
+      {
+        "name": "worker_plan_save",
+        "description": "保存当前父会话与项目的 Markdown 计划。整份替换传 {content,view?}；按任务增量更新传 {task:{id,content},view?}（与顶层 content 互斥，严格匹配对应 ## 任务标题并仅替换其正文、保留标题与其他内容，正文不含 #/## 标题且围栏须闭合，回包默认仅 updatedAt）；只记录，不派发任务或自动验收",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "content": {
+              "description": "完整 Markdown 计划（与 task 互斥）",
+              "type": "string"
+            },
+            "task": {
+              "description": "按任务增量更新（与顶层 content 互斥）",
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "唯一任务 ID（如 W1）"
+                },
+                "content": {
+                  "type": "string",
+                  "description": "替换对应 ## 任务标题下的正文，不能包含 #/## 标题（最低用 ###）或未闭合代码围栏"
+                }
+              },
+              "required": [
+                "id",
+                "content"
+              ]
+            },
+            "view": {
+              "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+              "type": "string",
+              "enum": [
+                "compact"
+              ]
+            }
+          },
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        },
+        "execution": {
+          "taskSupport": "forbidden"
+        }
+      },
+      {
+        "name": "worker_list",
+        "description": "列出当前 owner 的 worker 与待确认通知，可按状态过滤；这不是等待或保活机制，不要用它反复轮询",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "queued",
+                "starting",
+                "running",
+                "stopping",
+                "completed",
+                "failed",
+                "cancelled",
+                "interrupted",
+                "unknown"
+              ]
+            },
+            "view": {
+              "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+              "type": "string",
+              "enum": [
+                "compact"
+              ]
+            }
+          },
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        },
+        "execution": {
+          "taskSupport": "forbidden"
+        }
+      },
+      {
+        "name": "worker_start",
+        "description": "异步启动一个 Pi、Codex、Codex Magpie (codex-magpie) 或 Antigravity (agy) 子任务，必须显式选择 worktree 或 existing 工作区。接受后立即返回（可能仍在排队），运行提醒与终态通过 Worker outbox 自动通知父会话，不要轮询保活",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "taskName": {
+              "type": "string",
+              "description": "本轮的简短任务标题，用于列表与运行卡片"
+            },
+            "configId": {
+              "description": "指定配置 id，须存在且启用。故障后为同一任务回退默认配置时，传完整 worker_context 的 settings.defaultConfigId、原 taskRole 和新 requestId。省略 configId 时按已启用配置路由：角色匹配项按配置顺序取第一个尚有并发空位的匹配配置（可跨引擎），都满时在第一个匹配配置排队，不会为了容量改用不含该角色的配置；无角色匹配时默认配置优先。AGY 配置在 Gemini 额度耗尽时按其 Claude 备用模型派发，两个额度组都耗尽时跳过该配置，无可选配置时返回 AGY_QUOTA_REACHED",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "pi",
+                "codex",
+                "codex-magpie",
+                "agy"
+              ]
+            },
+            "taskRole": {
+              "description": "按主要交付物选一个角色；用于配置路由（优先选尚有并发空位的匹配配置），并在新建时前置内置职责与回报要求",
+              "type": "string",
+              "enum": [
+                "testing",
+                "development",
+                "ui_design",
+                "plan_research",
+                "plan_review",
+                "code_review"
+              ]
+            },
+            "prompt": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "worktree",
+                    "existing"
+                  ]
+                },
+                "cwd": {
+                  "type": "string"
+                },
+                "baseRef": {
+                  "type": "string"
+                },
+                "allowDirtySource": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            "writePaths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "model": {
+              "type": "string"
+            },
+            "provider": {
+              "description": "普通 codex 的可选独立模型服务；codex-magpie 固定为 magpie 不可覆盖，Pi/agy 请使用完整 model",
+              "type": "string"
+            },
+            "effort": {
+              "type": "string"
+            },
+            "timeoutSeconds": {
+              "description": "start/resume 默认省略，使用所选配置的硬超时。仅当用户明确指定本轮硬超时时传秒数。用户明确要求本轮取消硬超时时传 null",
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "requestId": {
+              "type": "string"
+            },
+            "view": {
+              "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+              "type": "string",
+              "enum": [
+                "compact"
+              ]
+            }
+          },
+          "required": [
+            "taskName",
+            "prompt",
+            "workspace",
+            "writePaths",
+            "requestId"
+          ],
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        },
+        "execution": {
+          "taskSupport": "forbidden"
+        }
+      },
+      {
+        "name": "worker_resume",
+        "description": "异步续接已确认停止的 worker 原生会话，cwd、home 和原生身份保持不变；纠偏时用同一 workerId 和说明具体偏差、下一步交付物的新 prompt。接受后立即返回，运行提醒和终态自动通知，交还父回合而非轮询",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "workerId": {
+              "type": "string"
+            },
+            "prompt": {
+              "type": "string"
+            },
+            "taskName": {
+              "description": "本轮需求的简短标题；省略时取 prompt 首个非空行。不会重命名历史运行",
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "provider": {
+              "description": "普通 codex 的可选独立模型服务；codex-magpie 固定为 magpie 不可覆盖，Pi/agy 请使用完整 model",
+              "type": "string"
+            },
+            "effort": {
+              "type": "string"
+            },
+            "timeoutSeconds": {
+              "description": "start/resume 默认省略，使用所选配置的硬超时。仅当用户明确指定本轮硬超时时传秒数。用户明确要求本轮取消硬超时时传 null",
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "requestId": {
+              "type": "string"
+            },
+            "view": {
+              "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+              "type": "string",
+              "enum": [
+                "compact"
+              ]
+            }
+          },
+          "required": [
+            "workerId",
+            "prompt",
+            "requestId"
+          ],
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        },
+        "execution": {
+          "taskSupport": "forbidden"
+        }
+      },
+      {
+        "name": "worker_logs",
+        "description": "分页读取一次运行的原始事件或 stderr；无 cursor 时可传 tail 读末尾小窗口，用返回的 nextCursor 继续",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "workerId": {
+              "type": "string"
+            },
+            "runId": {
+              "type": "string"
+            },
+            "stream": {
+              "type": "string",
+              "enum": [
+                "events",
+                "stderr"
+              ]
+            },
+            "cursor": {
+              "type": "string"
+            },
+            "limit": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 262144
+            },
+            "tail": {
+              "description": "无 cursor 时从末尾读取小窗口；省略时从头读取，cursor 优先",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "workerId"
+          ],
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        },
+        "execution": {
+          "taskSupport": "forbidden"
+        }
+      },
+      {
+        "name": "worker_wait",
+        "description": "等待 Worker 进入终态，最长 25 秒。只在用户明确要求当前回合同步等待时调用一次。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "workerId": {
+              "type": "string"
+            },
+            "timeoutSeconds": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 25
+            }
+          },
+          "required": [
+            "workerId"
+          ],
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        },
+        "execution": {
+          "taskSupport": "forbidden"
+        }
+      },
+      {
+        "name": "worker_ack",
+        "description": "确认已收到运行提醒或终态通知；仅表示收到，不代表验收",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "eventIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "eventIds"
+          ],
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        },
+        "execution": {
+          "taskSupport": "forbidden"
+        }
+      },
+      {
+        "name": "worker_cancel",
+        "description": "取消当前 owner 的排队或活动运行并等待停止确认；纠偏时指定 workerIds、pause: false，确认停止后再用新提示词 resume。pause: true 会暂停 owner 的新任务与自动唤醒",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "workerIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "all": {
+              "type": "boolean"
+            },
+            "projectId": {
+              "type": "string"
+            },
+            "pause": {
+              "type": "boolean"
+            }
+          },
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        },
+        "execution": {
+          "taskSupport": "forbidden"
+        }
+      },
+      {
+        "name": "worker_recover",
+        "description": "在已核实原生会话停止后，将 unknown 运行恢复为 interrupted",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "workerId": {
+              "type": "string"
+            },
+            "notes": {
+              "type": "string"
+            },
+            "confirmedStopped": {
+              "type": "boolean",
+              "const": true
+            }
+          },
+          "required": [
+            "workerId",
+            "notes",
+            "confirmedStopped"
+          ],
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        },
+        "execution": {
+          "taskSupport": "forbidden"
+        }
+      },
+      {
+        "name": "worker_cleanup",
+        "description": "清理插件创建、干净且已停止的 worktree；保留分支、会话和日志",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "workerId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "workerId"
+          ],
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        },
+        "execution": {
+          "taskSupport": "forbidden"
+        }
+      }
+    ],
+    "violations": []
+  },
+  "toolSurfaces": {
+    "base": {
+      "label": "base-bf808b79",
+      "rev": "bf808b79",
+      "extractedAt": "2026-12-02T09:06:33.376Z",
+      "source": {
+        "path": "plugins/worker/server/mcp.ts",
+        "sha256": "20163f3312ec2b2dd1bc42016a013f9dc8d6d680c9bb42f89af0163aa7d51b58",
+        "bytes": 17557
+      },
+      "gitTracked": [
+        {
+          "path": "plugins/worker/server/mcp.ts",
+          "sha256": "20163f3312ec2b2dd1bc42016a013f9dc8d6d680c9bb42f89af0163aa7d51b58",
+          "bytes": 17557
+        },
+        {
+          "path": "plugins/worker/server/tasks.ts",
+          "sha256": "",
+          "bytes": -1
+        }
+      ],
+      "toolCount": 12,
+      "toolNames": [
+        "worker_ack",
+        "worker_cancel",
+        "worker_cleanup",
+        "worker_context",
+        "worker_list",
+        "worker_logs",
+        "worker_plan_save",
+        "worker_recover",
+        "worker_resume",
+        "worker_start",
+        "worker_wait",
+        "worker_yield"
+      ],
+      "fingerprint": "f9a8bb074c1fc9cbc4ace48b3a36cd35e03d19f354e10504ed03f2f437d4bf74",
+      "tools": [
+        {
+          "name": "worker_yield",
+          "description": "请求宿主在本次响应后结束当前回合：仅在没有独立工作、只剩等待 Worker 通知时作为最后一次工具调用。请求被接受后不再发最终回复，通知到达时自动唤醒下一轮；宿主不支持、当前暂不能交接（如用户插话尚未落定）或当前没有可唤醒的通知时明确返回未接受，此时先处理用户插话；若只剩等待则按原方式简短结束回合",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_context",
+          "description": "获取 owner、计划、项目 Worker 可用性、配置与并发设置、活动任务与待确认通知；配置不含凭据。项目关闭 Worker 时会明确返回 projectWorkers，此时不要派发，自行完成原任务。计划须结合实际 Worker 状态核对，派发后由提醒或终态唤醒再检查进展或验收",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "view": {
+                "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+                "type": "string",
+                "enum": [
+                  "compact"
+                ]
+              }
+            },
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_plan_save",
+          "description": "保存当前父会话与项目的 Markdown 计划。整份替换传 {content,view?}；按任务增量更新传 {task:{id,content},view?}（与顶层 content 互斥，严格匹配对应 ## 任务标题并仅替换其正文、保留标题与其他内容，正文不含 #/## 标题且围栏须闭合，回包默认仅 updatedAt）；只记录，不派发任务或自动验收",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "content": {
+                "description": "完整 Markdown 计划（与 task 互斥）",
+                "type": "string"
+              },
+              "task": {
+                "description": "按任务增量更新（与顶层 content 互斥）",
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "唯一任务 ID（如 W1）"
+                  },
+                  "content": {
+                    "type": "string",
+                    "description": "替换对应 ## 任务标题下的正文，不能包含 #/## 标题（最低用 ###）或未闭合代码围栏"
+                  }
+                },
+                "required": [
+                  "id",
+                  "content"
+                ]
+              },
+              "view": {
+                "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+                "type": "string",
+                "enum": [
+                  "compact"
+                ]
+              }
+            },
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_list",
+          "description": "列出当前 owner 的 worker 与待确认通知，可按状态过滤；这不是等待或保活机制，不要用它反复轮询",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "queued",
+                  "starting",
+                  "running",
+                  "stopping",
+                  "completed",
+                  "failed",
+                  "cancelled",
+                  "interrupted",
+                  "unknown"
+                ]
+              },
+              "view": {
+                "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+                "type": "string",
+                "enum": [
+                  "compact"
+                ]
+              }
+            },
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_start",
+          "description": "异步启动一个 Pi、Codex、Codex Magpie (codex-magpie) 或 Antigravity (agy) 子任务，必须显式选择 worktree 或 existing 工作区。接受后立即返回（可能仍在排队），运行提醒与终态通过 Worker outbox 自动通知父会话，不要轮询保活",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "taskName": {
+                "type": "string",
+                "description": "本轮的简短任务标题，用于列表与运行卡片"
+              },
+              "configId": {
+                "description": "指定配置 id，须存在且启用。故障后为同一任务回退默认配置时，传完整 worker_context 的 settings.defaultConfigId、原 taskRole 和新 requestId。省略 configId 时按已启用配置路由：角色匹配项按配置顺序取第一个尚有并发空位的匹配配置（可跨引擎），都满时在第一个匹配配置排队，不会为了容量改用不含该角色的配置；无角色匹配时默认配置优先。AGY 配置在 Gemini 额度耗尽时按其 Claude 备用模型派发，两个额度组都耗尽时跳过该配置，无可选配置时返回 AGY_QUOTA_REACHED",
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "pi",
+                  "codex",
+                  "codex-magpie",
+                  "agy"
+                ]
+              },
+              "taskRole": {
+                "description": "按主要交付物选一个角色；用于配置路由（优先选尚有并发空位的匹配配置），并在新建时前置内置职责与回报要求",
+                "type": "string",
+                "enum": [
+                  "testing",
+                  "development",
+                  "ui_design",
+                  "plan_research",
+                  "plan_review",
+                  "code_review"
+                ]
+              },
+              "prompt": {
+                "type": "string"
+              },
+              "workspace": {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "worktree",
+                      "existing"
+                    ]
+                  },
+                  "cwd": {
+                    "type": "string"
+                  },
+                  "baseRef": {
+                    "type": "string"
+                  },
+                  "allowDirtySource": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "mode"
+                ]
+              },
+              "writePaths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "model": {
+                "type": "string"
+              },
+              "provider": {
+                "description": "普通 codex 的可选独立模型服务；codex-magpie 固定为 magpie 不可覆盖，Pi/agy 请使用完整 model",
+                "type": "string"
+              },
+              "effort": {
+                "type": "string"
+              },
+              "timeoutSeconds": {
+                "description": "start/resume 默认省略，使用所选配置的硬超时。仅当用户明确指定本轮硬超时时传秒数。用户明确要求本轮取消硬超时时传 null",
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "requestId": {
+                "type": "string"
+              },
+              "view": {
+                "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+                "type": "string",
+                "enum": [
+                  "compact"
+                ]
+              }
+            },
+            "required": [
+              "taskName",
+              "prompt",
+              "workspace",
+              "writePaths",
+              "requestId"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_resume",
+          "description": "异步续接已确认停止的 worker 原生会话，cwd、home 和原生身份保持不变；纠偏时用同一 workerId 和说明具体偏差、下一步交付物的新 prompt。接受后立即返回，运行提醒和终态自动通知，交还父回合而非轮询",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "workerId": {
+                "type": "string"
+              },
+              "prompt": {
+                "type": "string"
+              },
+              "taskName": {
+                "description": "本轮需求的简短标题；省略时取 prompt 首个非空行。不会重命名历史运行",
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "provider": {
+                "description": "普通 codex 的可选独立模型服务；codex-magpie 固定为 magpie 不可覆盖，Pi/agy 请使用完整 model",
+                "type": "string"
+              },
+              "effort": {
+                "type": "string"
+              },
+              "timeoutSeconds": {
+                "description": "start/resume 默认省略，使用所选配置的硬超时。仅当用户明确指定本轮硬超时时传秒数。用户明确要求本轮取消硬超时时传 null",
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "requestId": {
+                "type": "string"
+              },
+              "view": {
+                "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+                "type": "string",
+                "enum": [
+                  "compact"
+                ]
+              }
+            },
+            "required": [
+              "workerId",
+              "prompt",
+              "requestId"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_logs",
+          "description": "分页读取一次运行的原始事件或 stderr；无 cursor 时可传 tail 读末尾小窗口，用返回的 nextCursor 继续",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "workerId": {
+                "type": "string"
+              },
+              "runId": {
+                "type": "string"
+              },
+              "stream": {
+                "type": "string",
+                "enum": [
+                  "events",
+                  "stderr"
+                ]
+              },
+              "cursor": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 262144
+              },
+              "tail": {
+                "description": "无 cursor 时从末尾读取小窗口；省略时从头读取，cursor 优先",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "workerId"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_wait",
+          "description": "等待 Worker 进入终态，最长 25 秒。只在用户明确要求当前回合同步等待时调用一次。",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "workerId": {
+                "type": "string"
+              },
+              "timeoutSeconds": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 25
+              }
+            },
+            "required": [
+              "workerId"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_ack",
+          "description": "确认已收到运行提醒或终态通知；仅表示收到，不代表验收",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "eventIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "eventIds"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_cancel",
+          "description": "取消当前 owner 的排队或活动运行并等待停止确认；纠偏时指定 workerIds、pause: false，确认停止后再用新提示词 resume。pause: true 会暂停 owner 的新任务与自动唤醒",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "workerIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "all": {
+                "type": "boolean"
+              },
+              "projectId": {
+                "type": "string"
+              },
+              "pause": {
+                "type": "boolean"
+              }
+            },
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_recover",
+          "description": "在已核实原生会话停止后，将 unknown 运行恢复为 interrupted",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "workerId": {
+                "type": "string"
+              },
+              "notes": {
+                "type": "string"
+              },
+              "confirmedStopped": {
+                "type": "boolean",
+                "const": true
+              }
+            },
+            "required": [
+              "workerId",
+              "notes",
+              "confirmedStopped"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_cleanup",
+          "description": "清理插件创建、干净且已停止的 worktree；保留分支、会话和日志",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "workerId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workerId"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        }
+      ],
+      "violations": []
+    },
+    "current": {
+      "label": "current-worktree",
+      "toolCount": 16,
+      "toolNames": [
+        "worker_ack",
+        "worker_cancel",
+        "worker_cleanup",
+        "worker_context",
+        "worker_list",
+        "worker_logs",
+        "worker_plan_save",
+        "worker_recover",
+        "worker_resume",
+        "worker_start",
+        "worker_task_result",
+        "worker_task_snapshot",
+        "worker_task_submit",
+        "worker_task_update",
+        "worker_wait",
+        "worker_yield"
+      ],
+      "fingerprint": "c5a3c9f0b24c92050596d2e7c14f16ee6561f3aa5b239186eb16572e485442b5",
+      "source": {
+        "path": "plugins/worker/server/mcp.ts",
+        "sha256": "203ab8ef2f5702c0c03fb58a9760f405cb5b3e188e989f308310b8dd42c045d4",
+        "bytes": 16941
+      },
+      "sources": [
+        {
+          "path": "plugins/worker/server/mcp.ts",
+          "sha256": "203ab8ef2f5702c0c03fb58a9760f405cb5b3e188e989f308310b8dd42c045d4",
+          "bytes": 16941
+        },
+        {
+          "path": "plugins/worker/server/tasks.ts",
+          "sha256": "fcb22960ef2e3a1c414a28b4e084c7255c4fbc307c85c12715e3b898cb34ad24",
+          "bytes": 9116
+        }
+      ]
+    }
+  }
+}

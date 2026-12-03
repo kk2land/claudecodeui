@@ -1,0 +1,261 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-02T09:58:19.408Z",
+  "encoding": "o200k_base",
+  "model": "openai/gpt-6.2-sol",
+  "docs": {
+    "source": "等义英中历史候选（临时目录，未随仓保存）；当前生产文档见 fixtures/current-inputs.json",
+    "entry": {
+      "path": "plugins/worker/CLOUDCLI-WORKERS.md",
+      "sha256": "8eba8da14891779469d5b892fd8229bb84c0d1853c4881a683d96bc456c1c56d",
+      "bytes": 678,
+      "tokens": 132
+    },
+    "core": {
+      "path": "plugins/worker/skills/cloudcli-workers/SKILL.md",
+      "sha256": "8c247a326e2a9c659546addbe586ef20dcc1ede6b8dd64b69169d8f4f238a91b",
+      "bytes": 6456,
+      "tokens": 1513
+    },
+    "en": {
+      "entry": 132,
+      "core": 1513,
+      "routing": 1354,
+      "workflows": 2129,
+      "legacy": 1335,
+      "hot": 1645,
+      "total": 6463
+    },
+    "zh": {
+      "entry": 157,
+      "core": 1648,
+      "routing": 1276,
+      "workflows": 2242,
+      "legacy": 1417,
+      "hot": 1805,
+      "total": 6740
+    },
+    "winner": "en",
+    "versions": {
+      "measured": {
+        "measuredAt": "2026-12-02T09:58:19.408Z",
+        "entrySha256": "8eba8da14891779469d5b892fd8229bb84c0d1853c4881a683d96bc456c1c56d",
+        "coreSha256": "8c247a326e2a9c659546addbe586ef20dcc1ede6b8dd64b69169d8f4f238a91b",
+        "note": "Historical bilingual sample. The live production docs are re-read into fixtures/current-inputs.json by freeze and may have a newer core hash."
+      }
+    }
+  },
+  "mcp": {
+    "source": "工具与属性描述双语文案（临时目录，未随仓保存）",
+    "mcpSha256": "203ab8ef2f5702c0c03fb58a9760f405cb5b3e188e989f308310b8dd42c045d4",
+    "listedSha256": "45960095c2e8c2589c388b1a30fda52c89739c43af8b5b9e932c69cdbada4d3d",
+    "keys": [
+      {
+        "key": "ack",
+        "zh": 14,
+        "en": 13,
+        "cheaper": "en"
+      },
+      {
+        "key": "cancel",
+        "zh": 39,
+        "en": 33,
+        "cheaper": "en"
+      },
+      {
+        "key": "cleanup",
+        "zh": 24,
+        "en": 18,
+        "cheaper": "en"
+      },
+      {
+        "key": "configId",
+        "zh": 26,
+        "en": 22,
+        "cheaper": "en"
+      },
+      {
+        "key": "context",
+        "zh": 48,
+        "en": 44,
+        "cheaper": "en"
+      },
+      {
+        "key": "contextView",
+        "zh": 25,
+        "en": 21,
+        "cheaper": "en"
+      },
+      {
+        "key": "planContent",
+        "zh": 12,
+        "en": 10,
+        "cheaper": "en"
+      },
+      {
+        "key": "planSave",
+        "zh": 42,
+        "en": 35,
+        "cheaper": "en"
+      },
+      {
+        "key": "planTaskContent",
+        "zh": 22,
+        "en": 16,
+        "cheaper": "en"
+      },
+      {
+        "key": "planTaskField",
+        "zh": 15,
+        "en": 13,
+        "cheaper": "en"
+      },
+      {
+        "key": "planTaskId",
+        "zh": 8,
+        "en": 10,
+        "cheaper": "zh"
+      },
+      {
+        "key": "provider",
+        "zh": 25,
+        "en": 24,
+        "cheaper": "en"
+      },
+      {
+        "key": "recover",
+        "zh": 17,
+        "en": 13,
+        "cheaper": "en"
+      },
+      {
+        "key": "resumeTaskName",
+        "zh": 23,
+        "en": 21,
+        "cheaper": "en"
+      },
+      {
+        "key": "startTaskName",
+        "zh": 14,
+        "en": 9,
+        "cheaper": "en"
+      },
+      {
+        "key": "startTaskRole",
+        "zh": 17,
+        "en": 14,
+        "cheaper": "en"
+      },
+      {
+        "key": "tail",
+        "zh": 20,
+        "en": 20,
+        "cheaper": "zh"
+      },
+      {
+        "key": "taskResult",
+        "zh": 41,
+        "en": 37,
+        "cheaper": "en"
+      },
+      {
+        "key": "taskSnapshot",
+        "zh": 34,
+        "en": 25,
+        "cheaper": "en"
+      },
+      {
+        "key": "taskSubmit",
+        "zh": 92,
+        "en": 77,
+        "cheaper": "en"
+      },
+      {
+        "key": "taskUpdate",
+        "zh": 64,
+        "en": 57,
+        "cheaper": "en"
+      },
+      {
+        "key": "timeoutSeconds",
+        "zh": 26,
+        "en": 24,
+        "cheaper": "en"
+      },
+      {
+        "key": "view",
+        "zh": 15,
+        "en": 13,
+        "cheaper": "en"
+      },
+      {
+        "key": "workerList",
+        "zh": 21,
+        "en": 19,
+        "cheaper": "en"
+      },
+      {
+        "key": "workerLogs",
+        "zh": 27,
+        "en": 22,
+        "cheaper": "en"
+      },
+      {
+        "key": "workerResume",
+        "zh": 41,
+        "en": 35,
+        "cheaper": "en"
+      },
+      {
+        "key": "workerStart",
+        "zh": 44,
+        "en": 40,
+        "cheaper": "en"
+      },
+      {
+        "key": "workerWait",
+        "zh": 25,
+        "en": 25,
+        "cheaper": "zh"
+      },
+      {
+        "key": "workspace",
+        "zh": 17,
+        "en": 13,
+        "cheaper": "en"
+      },
+      {
+        "key": "writePaths",
+        "zh": 11,
+        "en": 9,
+        "cheaper": "en"
+      },
+      {
+        "key": "yield",
+        "zh": 51,
+        "en": 48,
+        "cheaper": "en"
+      }
+    ],
+    "total": {
+      "zh": 900,
+      "en": 780
+    },
+    "note": "描述文案增量，不是工具表总量；工具表原生口径见 calibration.toolSurfaces"
+  },
+  "wake": {
+    "source": "自动唤醒文案（2 条完成 + 1 条软提醒）",
+    "completed": {
+      "en": 121,
+      "zh": 127,
+      "old": 156
+    },
+    "soft": {
+      "en": 44,
+      "zh": 51,
+      "old": 76
+    },
+    "hostFile": "server/modules/workers/worker-host.service.ts",
+    "hostLines": "102-121, 412-415"
+  }
+}

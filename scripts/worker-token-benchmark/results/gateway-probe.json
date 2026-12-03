@@ -1,0 +1,26 @@
+{
+  "at": "2026-12-02T09:12:51.761Z",
+  "model": "openai/gpt-6.2-sol",
+  "maxOutputTokens": 16,
+  "tokenizerTokens": 7,
+  "httpStatus": 200,
+  "requestId": "req_9c2d70d74ded48519104c64704766f59",
+  "responseStatus": "completed",
+  "usage": {
+    "input_tokens": 13,
+    "input_tokens_details": {
+      "cache_write_tokens": 0,
+      "cache_write_tokens_details": {
+        "ttl_12h_tokens": 0,
+        "ttl_30m_tokens": 0
+      },
+      "cached_tokens": 0
+    },
+    "output_tokens": 5,
+    "output_tokens_details": {
+      "reasoning_tokens": 0
+    },
+    "total_tokens": 18
+  },
+  "error": null
+}

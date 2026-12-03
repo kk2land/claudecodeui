@@ -1,0 +1,180 @@
+{
+  "ranAt": "2026-12-02T09:13:33.809Z",
+  "model": "openai/gpt-6.2-sol",
+  "gateway": "http://127.0.0.1:3425/v1",
+  "encoder": "o200k_base",
+  "base": {
+    "tokenizer": 441,
+    "native": 456,
+    "framing": 15
+  },
+  "deltaEquality": {
+    "english": {
+      "text": "The worker finished the task and reported the verification evidence.",
+      "tokenizerDelta": 11,
+      "nativeDelta": 11
+    },
+    "chinese": {
+      "text": "Worker 完成了任务并报告了验证证据。",
+      "tokenizerDelta": 12,
+      "nativeDelta": 12
+    },
+    "mixed": {
+      "text": "Worker 完成 task 并报告 verification evidence。",
+      "tokenizerDelta": 10,
+      "nativeDelta": 10
+    }
+  },
+  "framing": {
+    "text": "Reply with the single word: ok",
+    "tokenizer": 7,
+    "native": 13,
+    "framing": 6
+  },
+  "toolDelta": {
+    "tokenizerJson": 46,
+    "nativeDelta": 47
+  },
+  "toolSurface": {
+    "label": "base:bf808b79",
+    "count": 12,
+    "fingerprint": "f9a8bb074c1fc9cbc4ace48b3a36cd35e03d19f354e10504ed03f2f437d4bf74",
+    "tokenizerJson": 2388,
+    "tokenizerApiJson": 2316,
+    "instructionTokens": {
+      "tokenizer": 2908,
+      "native": 2919
+    },
+    "nativeToolTokens": 1937
+  },
+  "toolSurfaces": {
+    "base": {
+      "label": "base:bf808b79",
+      "count": 12,
+      "fingerprint": "f9a8bb074c1fc9cbc4ace48b3a36cd35e03d19f354e10504ed03f2f437d4bf74",
+      "tokenizerJson": 2388,
+      "tokenizerApiJson": 2316,
+      "instructionTokens": {
+        "tokenizer": 2908,
+        "native": 2919
+      },
+      "nativeToolTokens": 1937
+    },
+    "current": {
+      "label": "current-worktree",
+      "count": 16,
+      "fingerprint": "f7a0045a5c9395829824ddbdc0394cbd1fad5a672d2a79ed3c8736eaace61650",
+      "tokenizerJson": 3262,
+      "tokenizerApiJson": 3166,
+      "instructionTokens": {
+        "tokenizer": 2908,
+        "native": 2919
+      },
+      "nativeToolTokens": 2614
+    }
+  },
+  "cache": [
+    {
+      "input": 1296,
+      "cached": 0,
+      "cacheWrite": 0
+    },
+    {
+      "input": 1296,
+      "cached": 0,
+      "cacheWrite": 0
+    },
+    {
+      "input": 1296,
+      "cached": 0,
+      "cacheWrite": 0
+    }
+  ],
+  "maxOutputTokens": 16,
+  "probeMeta": [
+    {
+      "status": 200,
+      "requestId": "req_c9918ad0b7ce4383bcb17fb039703a09",
+      "at": "2026-12-02T09:13:00.671Z",
+      "maxOutputTokens": 16
+    },
+    {
+      "status": 200,
+      "requestId": "req_53c4ce187b5d4eefa72dad15c3668f61",
+      "at": "2026-12-02T09:13:03.347Z",
+      "maxOutputTokens": 16
+    },
+    {
+      "status": 200,
+      "requestId": "req_9f1941d450014080b145680b6b65d32c",
+      "at": "2026-12-02T09:13:05.101Z",
+      "maxOutputTokens": 16
+    },
+    {
+      "status": 200,
+      "requestId": "req_662e5b3c20514648844e02fb4516b5d8",
+      "at": "2026-12-02T09:13:07.119Z",
+      "maxOutputTokens": 16
+    },
+    {
+      "status": 200,
+      "requestId": "req_27ea5a5f9b084c35b8988eac5f42283f",
+      "at": "2026-12-02T09:13:09.426Z",
+      "maxOutputTokens": 16
+    },
+    {
+      "status": 200,
+      "requestId": "req_75d05a6e1942441eb422b92c91a27957",
+      "at": "2026-12-02T09:13:11.144Z",
+      "maxOutputTokens": 16
+    },
+    {
+      "status": 200,
+      "requestId": "req_f17be639a38340cb9ec0b749027e7318",
+      "at": "2026-12-02T09:13:14.759Z",
+      "maxOutputTokens": 16
+    },
+    {
+      "status": 200,
+      "requestId": "req_b0c73c62c50b45eca7b22c0eff54a46f",
+      "at": "2026-12-02T09:13:17.828Z",
+      "maxOutputTokens": 16
+    },
+    {
+      "status": 200,
+      "requestId": "req_e12b1a5b1cf6498394453f797d4fb137",
+      "at": "2026-12-02T09:13:19.622Z",
+      "maxOutputTokens": 16
+    },
+    {
+      "status": 200,
+      "requestId": "req_d13d133be94d441ca5ff4faec80eec4f",
+      "at": "2026-12-02T09:13:22.004Z",
+      "maxOutputTokens": 16
+    },
+    {
+      "status": 200,
+      "requestId": "req_d345c54d51d6407d97c324189887e58b",
+      "at": "2026-12-02T09:13:24.759Z",
+      "maxOutputTokens": 16
+    },
+    {
+      "status": 200,
+      "requestId": "req_02c602365ed84f819e458d66174b2efd",
+      "at": "2026-12-02T09:13:28.058Z",
+      "maxOutputTokens": 16
+    },
+    {
+      "status": 200,
+      "requestId": "req_d7f0e32fdba34b9f85841637abf72f2a",
+      "at": "2026-12-02T09:13:29.878Z",
+      "maxOutputTokens": 16
+    },
+    {
+      "status": 200,
+      "requestId": "req_267f7b1b435e4fbda2112d1b21136e57",
+      "at": "2026-12-02T09:13:33.809Z",
+      "maxOutputTokens": 16
+    }
+  ]
+}

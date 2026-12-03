@@ -1,0 +1,38 @@
+{
+  "capturedAt": "2026-12-03T04:04:15.935Z",
+  "note": "Current production docs read from the working tree. Regenerate freeze after any edit to these files; the report never mixes these counts with the historical bilingual sample.",
+  "files": {
+    "entry": {
+      "path": "plugins/worker/CLOUDCLI-WORKERS.md",
+      "sha256": "8eba8da14891779469d5b892fd8229bb84c0d1853c4881a683d96bc456c1c56d",
+      "bytes": 678,
+      "tokens": 132
+    },
+    "core": {
+      "path": "plugins/worker/skills/cloudcli-workers/SKILL.md",
+      "sha256": "6c3a062a1a670925eb9b3b8084f67253fb22c3e4aee53d8e333e731ef1c4ed70",
+      "bytes": 6868,
+      "tokens": 1617
+    },
+    "routing": {
+      "path": "plugins/worker/skills/cloudcli-workers/references/routing.md",
+      "sha256": "174a2a5b44f5e5a7c1fcb9fa5d6457beb5a1af7e9ec30aebb65abfd3a4b43c67",
+      "bytes": 6025,
+      "tokens": 1354
+    },
+    "workflows": {
+      "path": "plugins/worker/skills/cloudcli-workers/references/workflows.md",
+      "sha256": "cf8f24dff30048d302e86891fb96667d411c9c19705957ff4366b9b839d0b87d",
+      "bytes": 9800,
+      "tokens": 2340
+    },
+    "legacy": {
+      "path": "plugins/worker/skills/cloudcli-workers/references/legacy.md",
+      "sha256": "bb387e2981861b0004ded3be40f6e9ed03410d7d8188f8e2d5fdf4922cedcc38",
+      "bytes": 5781,
+      "tokens": 1335
+    }
+  },
+  "hot": 1749,
+  "total": 6778
+}

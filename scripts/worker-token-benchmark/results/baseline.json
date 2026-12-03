@@ -1,0 +1,2196 @@
+{
+  "schemaVersion": 3,
+  "generatedAt": "2026-12-03T04:26:10.010Z",
+  "baseRev": "bf808b79",
+  "target": {
+    "model": "openai/gpt-6.2-sol",
+    "modelFamily": "gpt-6.2",
+    "encoding": "o200k_base",
+    "gateway": "http://127.0.0.1:3425/v1",
+    "contextWindow": 500000,
+    "reasoningEffort": "max",
+    "codexConfig": "~/.codex/config.toml model=\"gpt-6.2-sol\", model_provider=\"openai\", model_context_window=500000, model_reasoning_effort=\"max\""
+  },
+  "layers": {
+    "A": "deterministic tokenizer estimate over frozen texts; no protocol framing",
+    "B": "native replay input_tokens; complete paths only, missing = null",
+    "C": "real end-to-end run, read from scripts/worker-benchmark-usage.json"
+  },
+  "tokenizer": {
+    "encoding": "o200k_base",
+    "calibration": {
+      "deltaEquality": {
+        "english": {
+          "text": "The worker finished the task and reported the verification evidence.",
+          "tokenizerDelta": 11,
+          "nativeDelta": 11
+        },
+        "chinese": {
+          "text": "Worker 完成了任务并报告了验证证据。",
+          "tokenizerDelta": 12,
+          "nativeDelta": 12
+        },
+        "mixed": {
+          "text": "Worker 完成 task 并报告 verification evidence。",
+          "tokenizerDelta": 10,
+          "nativeDelta": 10
+        }
+      },
+      "framing": {
+        "text": "Reply with the single word: ok",
+        "tokenizer": 7,
+        "native": 13,
+        "framing": 6
+      },
+      "toolSurfaces": {
+        "base": {
+          "label": "base:bf808b79",
+          "count": 12,
+          "fingerprint": "f9a8bb074c1fc9cbc4ace48b3a36cd35e03d19f354e10504ed03f2f437d4bf74",
+          "tokenizerJson": 2388,
+          "tokenizerApiJson": 2316,
+          "instructionTokens": {
+            "tokenizer": 2908,
+            "native": 2919
+          },
+          "nativeToolTokens": 1937
+        },
+        "current": {
+          "label": "current-worktree",
+          "count": 16,
+          "fingerprint": "f7a0045a5c9395829824ddbdc0394cbd1fad5a672d2a79ed3c8736eaace61650",
+          "tokenizerJson": 3262,
+          "tokenizerApiJson": 3166,
+          "instructionTokens": {
+            "tokenizer": 2908,
+            "native": 2919
+          },
+          "nativeToolTokens": 2614
+        }
+      }
+    }
+  },
+  "frozenManifest": {
+    "entryPointer": {
+      "source": "plugins/worker/install-instructions.sh (printf block)",
+      "rev": "bf808b79",
+      "sha256": "30755f170135d9539ac90daf4c6ba86e6f90cb8f2ed4891c0d9665ef857070d4",
+      "bytes": 281,
+      "tokens": 71
+    },
+    "globalEntry": {
+      "source": "plugins/worker/CLOUDCLI-WORKERS.md",
+      "rev": "bf808b79",
+      "sha256": "21174af03a59953107ea01b3e67cba8d71c244add0d947a8ddf76e9584eb97cf",
+      "bytes": 3317,
+      "tokens": 850
+    },
+    "skill": {
+      "source": "plugins/worker/skills/cloudcli-workers/SKILL.md",
+      "rev": "bf808b79",
+      "sha256": "bd273764559cf9215477b4baaf3178610365912d9e1e8e6bb347887189d490e0",
+      "bytes": 7182,
+      "tokens": 1987
+    },
+    "skillRoutingRef": {
+      "source": "plugins/worker/skills/cloudcli-workers/references/routing.md",
+      "rev": "bf808b79",
+      "sha256": "8c1e151fa56931b104621f5a4969650f0f606ecbd51806c7551f0b362339524e",
+      "bytes": 3101,
+      "tokens": 886
+    },
+    "skillWorkflowsRef": {
+      "source": "plugins/worker/skills/cloudcli-workers/references/workflows.md",
+      "rev": "bf808b79",
+      "sha256": "fd757b5e8c43bd572638920e79760241ab21a0edf5d3ec6a566348dee2310986",
+      "bytes": 6018,
+      "tokens": 1737
+    },
+    "projectAgents": {
+      "source": "AGENTS.md",
+      "rev": "bf808b79",
+      "sha256": "8869d7efab9e62cae9aa75497bc427cde65143d7de85b2dc3eca369c8cbf1101",
+      "bytes": 6237,
+      "tokens": 1326
+    },
+    "installScript": {
+      "source": "plugins/worker/install-instructions.sh",
+      "rev": "bf808b79",
+      "sha256": "aad66a39f57b979d8b9e597b4621eab7aa437cc2b8cc33fc6d4b41baac270bfe",
+      "bytes": 2126,
+      "tokens": 646
+    },
+    "repoAgentsForWorker": {
+      "source": "AGENTS.md",
+      "rev": "bf808b79",
+      "sha256": "8869d7efab9e62cae9aa75497bc427cde65143d7de85b2dc3eca369c8cbf1101",
+      "bytes": 6237,
+      "tokens": 1326
+    }
+  },
+  "currentInputs": {
+    "capturedAt": "2026-12-03T04:04:15.935Z",
+    "note": "Current production docs read from the working tree. Regenerate freeze after any edit to these files; the report never mixes these counts with the historical bilingual sample.",
+    "files": {
+      "entry": {
+        "path": "plugins/worker/CLOUDCLI-WORKERS.md",
+        "sha256": "8eba8da14891779469d5b892fd8229bb84c0d1853c4881a683d96bc456c1c56d",
+        "bytes": 678,
+        "tokens": 132
+      },
+      "core": {
+        "path": "plugins/worker/skills/cloudcli-workers/SKILL.md",
+        "sha256": "6c3a062a1a670925eb9b3b8084f67253fb22c3e4aee53d8e333e731ef1c4ed70",
+        "bytes": 6868,
+        "tokens": 1617
+      },
+      "routing": {
+        "path": "plugins/worker/skills/cloudcli-workers/references/routing.md",
+        "sha256": "174a2a5b44f5e5a7c1fcb9fa5d6457beb5a1af7e9ec30aebb65abfd3a4b43c67",
+        "bytes": 6025,
+        "tokens": 1354
+      },
+      "workflows": {
+        "path": "plugins/worker/skills/cloudcli-workers/references/workflows.md",
+        "sha256": "cf8f24dff30048d302e86891fb96667d411c9c19705957ff4366b9b839d0b87d",
+        "bytes": 9800,
+        "tokens": 2340
+      },
+      "legacy": {
+        "path": "plugins/worker/skills/cloudcli-workers/references/legacy.md",
+        "sha256": "bb387e2981861b0004ded3be40f6e9ed03410d7d8188f8e2d5fdf4922cedcc38",
+        "bytes": 5781,
+        "tokens": 1335
+      }
+    },
+    "hot": 1749,
+    "total": 6778
+  },
+  "toolSurfaces": {
+    "base": {
+      "label": "base-bf808b79",
+      "rev": "bf808b79",
+      "extractedAt": "2026-12-02T09:06:33.376Z",
+      "source": {
+        "path": "plugins/worker/server/mcp.ts",
+        "sha256": "20163f3312ec2b2dd1bc42016a013f9dc8d6d680c9bb42f89af0163aa7d51b58",
+        "bytes": 17557
+      },
+      "gitTracked": [
+        {
+          "path": "plugins/worker/server/mcp.ts",
+          "sha256": "20163f3312ec2b2dd1bc42016a013f9dc8d6d680c9bb42f89af0163aa7d51b58",
+          "bytes": 17557
+        },
+        {
+          "path": "plugins/worker/server/tasks.ts",
+          "sha256": "",
+          "bytes": -1
+        }
+      ],
+      "toolCount": 12,
+      "toolNames": [
+        "worker_ack",
+        "worker_cancel",
+        "worker_cleanup",
+        "worker_context",
+        "worker_list",
+        "worker_logs",
+        "worker_plan_save",
+        "worker_recover",
+        "worker_resume",
+        "worker_start",
+        "worker_wait",
+        "worker_yield"
+      ],
+      "fingerprint": "f9a8bb074c1fc9cbc4ace48b3a36cd35e03d19f354e10504ed03f2f437d4bf74",
+      "tools": [
+        {
+          "name": "worker_yield",
+          "description": "请求宿主在本次响应后结束当前回合：仅在没有独立工作、只剩等待 Worker 通知时作为最后一次工具调用。请求被接受后不再发最终回复，通知到达时自动唤醒下一轮；宿主不支持、当前暂不能交接（如用户插话尚未落定）或当前没有可唤醒的通知时明确返回未接受，此时先处理用户插话；若只剩等待则按原方式简短结束回合",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_context",
+          "description": "获取 owner、计划、项目 Worker 可用性、配置与并发设置、活动任务与待确认通知；配置不含凭据。项目关闭 Worker 时会明确返回 projectWorkers，此时不要派发，自行完成原任务。计划须结合实际 Worker 状态核对，派发后由提醒或终态唤醒再检查进展或验收",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "view": {
+                "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+                "type": "string",
+                "enum": [
+                  "compact"
+                ]
+              }
+            },
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_plan_save",
+          "description": "保存当前父会话与项目的 Markdown 计划。整份替换传 {content,view?}；按任务增量更新传 {task:{id,content},view?}（与顶层 content 互斥，严格匹配对应 ## 任务标题并仅替换其正文、保留标题与其他内容，正文不含 #/## 标题且围栏须闭合，回包默认仅 updatedAt）；只记录，不派发任务或自动验收",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "content": {
+                "description": "完整 Markdown 计划（与 task 互斥）",
+                "type": "string"
+              },
+              "task": {
+                "description": "按任务增量更新（与顶层 content 互斥）",
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "唯一任务 ID（如 W1）"
+                  },
+                  "content": {
+                    "type": "string",
+                    "description": "替换对应 ## 任务标题下的正文，不能包含 #/## 标题（最低用 ###）或未闭合代码围栏"
+                  }
+                },
+                "required": [
+                  "id",
+                  "content"
+                ]
+              },
+              "view": {
+                "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+                "type": "string",
+                "enum": [
+                  "compact"
+                ]
+              }
+            },
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_list",
+          "description": "列出当前 owner 的 worker 与待确认通知，可按状态过滤；这不是等待或保活机制，不要用它反复轮询",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "queued",
+                  "starting",
+                  "running",
+                  "stopping",
+                  "completed",
+                  "failed",
+                  "cancelled",
+                  "interrupted",
+                  "unknown"
+                ]
+              },
+              "view": {
+                "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+                "type": "string",
+                "enum": [
+                  "compact"
+                ]
+              }
+            },
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_start",
+          "description": "异步启动一个 Pi、Codex、Codex Magpie (codex-magpie) 或 Antigravity (agy) 子任务，必须显式选择 worktree 或 existing 工作区。接受后立即返回（可能仍在排队），运行提醒与终态通过 Worker outbox 自动通知父会话，不要轮询保活",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "taskName": {
+                "type": "string",
+                "description": "本轮的简短任务标题，用于列表与运行卡片"
+              },
+              "configId": {
+                "description": "指定配置 id，须存在且启用。故障后为同一任务回退默认配置时，传完整 worker_context 的 settings.defaultConfigId、原 taskRole 和新 requestId。省略 configId 时按已启用配置路由：角色匹配项按配置顺序取第一个尚有并发空位的匹配配置（可跨引擎），都满时在第一个匹配配置排队，不会为了容量改用不含该角色的配置；无角色匹配时默认配置优先。AGY 配置在 Gemini 额度耗尽时按其 Claude 备用模型派发，两个额度组都耗尽时跳过该配置，无可选配置时返回 AGY_QUOTA_REACHED",
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "pi",
+                  "codex",
+                  "codex-magpie",
+                  "agy"
+                ]
+              },
+              "taskRole": {
+                "description": "按主要交付物选一个角色；用于配置路由（优先选尚有并发空位的匹配配置），并在新建时前置内置职责与回报要求",
+                "type": "string",
+                "enum": [
+                  "testing",
+                  "development",
+                  "ui_design",
+                  "plan_research",
+                  "plan_review",
+                  "code_review"
+                ]
+              },
+              "prompt": {
+                "type": "string"
+              },
+              "workspace": {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "worktree",
+                      "existing"
+                    ]
+                  },
+                  "cwd": {
+                    "type": "string"
+                  },
+                  "baseRef": {
+                    "type": "string"
+                  },
+                  "allowDirtySource": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "mode"
+                ]
+              },
+              "writePaths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "model": {
+                "type": "string"
+              },
+              "provider": {
+                "description": "普通 codex 的可选独立模型服务；codex-magpie 固定为 magpie 不可覆盖，Pi/agy 请使用完整 model",
+                "type": "string"
+              },
+              "effort": {
+                "type": "string"
+              },
+              "timeoutSeconds": {
+                "description": "start/resume 默认省略，使用所选配置的硬超时。仅当用户明确指定本轮硬超时时传秒数。用户明确要求本轮取消硬超时时传 null",
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "requestId": {
+                "type": "string"
+              },
+              "view": {
+                "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+                "type": "string",
+                "enum": [
+                  "compact"
+                ]
+              }
+            },
+            "required": [
+              "taskName",
+              "prompt",
+              "workspace",
+              "writePaths",
+              "requestId"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_resume",
+          "description": "异步续接已确认停止的 worker 原生会话，cwd、home 和原生身份保持不变；纠偏时用同一 workerId 和说明具体偏差、下一步交付物的新 prompt。接受后立即返回，运行提醒和终态自动通知，交还父回合而非轮询",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "workerId": {
+                "type": "string"
+              },
+              "prompt": {
+                "type": "string"
+              },
+              "taskName": {
+                "description": "本轮需求的简短标题；省略时取 prompt 首个非空行。不会重命名历史运行",
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "provider": {
+                "description": "普通 codex 的可选独立模型服务；codex-magpie 固定为 magpie 不可覆盖，Pi/agy 请使用完整 model",
+                "type": "string"
+              },
+              "effort": {
+                "type": "string"
+              },
+              "timeoutSeconds": {
+                "description": "start/resume 默认省略，使用所选配置的硬超时。仅当用户明确指定本轮硬超时时传秒数。用户明确要求本轮取消硬超时时传 null",
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "requestId": {
+                "type": "string"
+              },
+              "view": {
+                "description": "省略返回完整形状；\"compact\" 只返回定位与验收所需字段",
+                "type": "string",
+                "enum": [
+                  "compact"
+                ]
+              }
+            },
+            "required": [
+              "workerId",
+              "prompt",
+              "requestId"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_logs",
+          "description": "分页读取一次运行的原始事件或 stderr；无 cursor 时可传 tail 读末尾小窗口，用返回的 nextCursor 继续",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "workerId": {
+                "type": "string"
+              },
+              "runId": {
+                "type": "string"
+              },
+              "stream": {
+                "type": "string",
+                "enum": [
+                  "events",
+                  "stderr"
+                ]
+              },
+              "cursor": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 262144
+              },
+              "tail": {
+                "description": "无 cursor 时从末尾读取小窗口；省略时从头读取，cursor 优先",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "workerId"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_wait",
+          "description": "等待 Worker 进入终态，最长 25 秒。只在用户明确要求当前回合同步等待时调用一次。",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "workerId": {
+                "type": "string"
+              },
+              "timeoutSeconds": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 25
+              }
+            },
+            "required": [
+              "workerId"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_ack",
+          "description": "确认已收到运行提醒或终态通知；仅表示收到，不代表验收",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "eventIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "eventIds"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_cancel",
+          "description": "取消当前 owner 的排队或活动运行并等待停止确认；纠偏时指定 workerIds、pause: false，确认停止后再用新提示词 resume。pause: true 会暂停 owner 的新任务与自动唤醒",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "workerIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "all": {
+                "type": "boolean"
+              },
+              "projectId": {
+                "type": "string"
+              },
+              "pause": {
+                "type": "boolean"
+              }
+            },
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_recover",
+          "description": "在已核实原生会话停止后，将 unknown 运行恢复为 interrupted",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "workerId": {
+                "type": "string"
+              },
+              "notes": {
+                "type": "string"
+              },
+              "confirmedStopped": {
+                "type": "boolean",
+                "const": true
+              }
+            },
+            "required": [
+              "workerId",
+              "notes",
+              "confirmedStopped"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        },
+        {
+          "name": "worker_cleanup",
+          "description": "清理插件创建、干净且已停止的 worktree；保留分支、会话和日志",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "workerId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workerId"
+            ],
+            "$schema": "http://json-schema.org/draft-07/schema#"
+          },
+          "execution": {
+            "taskSupport": "forbidden"
+          }
+        }
+      ],
+      "violations": []
+    },
+    "current": {
+      "label": "current-worktree",
+      "toolCount": 16,
+      "toolNames": [
+        "worker_ack",
+        "worker_cancel",
+        "worker_cleanup",
+        "worker_context",
+        "worker_list",
+        "worker_logs",
+        "worker_plan_save",
+        "worker_recover",
+        "worker_resume",
+        "worker_start",
+        "worker_task_result",
+        "worker_task_snapshot",
+        "worker_task_submit",
+        "worker_task_update",
+        "worker_wait",
+        "worker_yield"
+      ],
+      "fingerprint": "c5a3c9f0b24c92050596d2e7c14f16ee6561f3aa5b239186eb16572e485442b5",
+      "source": {
+        "path": "plugins/worker/server/mcp.ts",
+        "sha256": "203ab8ef2f5702c0c03fb58a9760f405cb5b3e188e989f308310b8dd42c045d4",
+        "bytes": 16941
+      },
+      "sources": [
+        {
+          "path": "plugins/worker/server/mcp.ts",
+          "sha256": "203ab8ef2f5702c0c03fb58a9760f405cb5b3e188e989f308310b8dd42c045d4",
+          "bytes": 16941
+        },
+        {
+          "path": "plugins/worker/server/tasks.ts",
+          "sha256": "fcb22960ef2e3a1c414a28b4e084c7255c4fbc307c85c12715e3b898cb34ad24",
+          "bytes": 9116
+        }
+      ]
+    }
+  },
+  "surfaceCalibration": {
+    "status": "uncalibrated",
+    "reason": "same-count-schema-changed",
+    "nativeToolTokens": null,
+    "currentFingerprint": "c5a3c9f0b24c92050596d2e7c14f16ee6561f3aa5b239186eb16572e485442b5",
+    "calibratedFingerprint": "f7a0045a5c9395829824ddbdc0394cbd1fad5a672d2a79ed3c8736eaace61650",
+    "calibratedToolCount": 16,
+    "historicalFingerprint": "f7a0045a5c9395829824ddbdc0394cbd1fad5a672d2a79ed3c8736eaace61650"
+  },
+  "prefix": {
+    "tokens": {
+      "entryPointer": 71,
+      "globalEntry": 850,
+      "skill": 1987,
+      "instructions": 2908,
+      "toolDefinitions": 1937,
+      "toolDefinitionsJson": 2388
+    },
+    "bytes": {
+      "entryPointer": 281,
+      "globalEntry": 3317,
+      "skill": 7182,
+      "toolDefinitions": 9612
+    }
+  },
+  "paths": [
+    {
+      "id": "direct",
+      "label": "直接处理（不派 Worker）",
+      "labelEn": "direct, no dispatch",
+      "task": "统计 plugins/worker/server/mcp.ts 中 server.registerTool( 的调用次数，并按注册顺序列出工具名。",
+      "skillLoaded": false,
+      "mainCalls": 2,
+      "wakeups": 0,
+      "toolCalls": 1,
+      "dispatches": 0,
+      "workerRuns": 0,
+      "input": {
+        "total": 5993,
+        "breakdown": {
+          "entryPointer": 142,
+          "globalEntry": 1700,
+          "skill": 0,
+          "toolDefinitions": 3874,
+          "user": 52,
+          "plan": 0,
+          "dispatch": 0,
+          "notificationEnvelope": 0,
+          "workerResult": 0,
+          "receipts": 0,
+          "commandOutput": 180,
+          "toolArgs": 45,
+          "assistantText": 0,
+          "readEntry": 0,
+          "readSkill": 0
+        },
+        "perCallPrefix": 2858
+      },
+      "output": {
+        "total": 139,
+        "byKind": {
+          "plan": 0,
+          "dispatch": 0,
+          "toolArgs": 45,
+          "assistantText": 94
+        }
+      },
+      "workerUsage": {
+        "input": 0,
+        "output": 0,
+        "runs": []
+      },
+      "coldStart": {
+        "mainCalls": 3,
+        "inputTotal": 10609,
+        "delta": 4616,
+        "deltaPerCall": 1
+      },
+      "calls": [
+        {
+          "id": "P1.r1",
+          "trigger": "user",
+          "inputTokens": 2884,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 0,
+            "toolDefinitions": 1937,
+            "user": 26,
+            "plan": 0,
+            "dispatch": 0,
+            "notificationEnvelope": 0,
+            "workerResult": 0,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 0,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 45,
+          "outputItems": [
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P1.r2",
+          "trigger": "tool_result",
+          "inputTokens": 3109,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 0,
+            "toolDefinitions": 1937,
+            "user": 26,
+            "plan": 0,
+            "dispatch": 0,
+            "notificationEnvelope": 0,
+            "workerResult": 0,
+            "receipts": 0,
+            "commandOutput": 180,
+            "toolArgs": 45,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 94,
+          "outputItems": [
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": "single",
+      "label": "单 Worker",
+      "labelEn": "single Worker",
+      "task": "在 docs/worker-token-benchmark.md 末尾追加一行 “baseline sample”，并用 rg 确认。",
+      "skillLoaded": true,
+      "mainCalls": 3,
+      "wakeups": 1,
+      "toolCalls": 4,
+      "dispatches": 1,
+      "workerRuns": 1,
+      "input": {
+        "total": 14991,
+        "breakdown": {
+          "entryPointer": 213,
+          "globalEntry": 2550,
+          "skill": 5961,
+          "toolDefinitions": 5811,
+          "user": 78,
+          "plan": 112,
+          "dispatch": 147,
+          "notificationEnvelope": 23,
+          "workerResult": 92,
+          "receipts": 0,
+          "commandOutput": 0,
+          "toolArgs": 4,
+          "assistantText": 0,
+          "readEntry": 0,
+          "readSkill": 0
+        },
+        "perCallPrefix": 4845
+      },
+      "output": {
+        "total": 268,
+        "byKind": {
+          "plan": 56,
+          "dispatch": 147,
+          "toolArgs": 16,
+          "assistantText": 49
+        }
+      },
+      "workerUsage": {
+        "input": 167,
+        "output": 55,
+        "runs": [
+          {
+            "id": "wrk-single-1",
+            "runId": "run-single-1",
+            "role": "development",
+            "prompt": "目标：在 docs/worker-token-benchmark.md 末尾追加一行 “baseline sample”。\n基线：文件当前末尾内容，不改其他行。\n验收：rg -n \"baseline sample\" docs/worker-token-benchmark.md 命中 1 行。\n限制：writePaths 仅 docs/worker-token-benchmark.md；局部验证；不 commit。",
+            "finalText": "结论 已在 docs/worker-token-benchmark.md 末尾追加 “baseline sample”。 | 验证 rg -n \"baseline sample\" docs/worker-token-benchmark.md 命中 1 行。 | 证据 docs/worker-token-benchmark.md",
+            "status": "completed",
+            "rolePromptTokens": 29,
+            "reportLineTokens": 59,
+            "promptTokens": 167,
+            "outputTokens": 55
+          }
+        ]
+      },
+      "coldStart": {
+        "mainCalls": 4,
+        "inputTotal": 28475,
+        "delta": 13484,
+        "deltaPerCall": 1
+      },
+      "calls": [
+        {
+          "id": "P2.r1",
+          "trigger": "user",
+          "inputTokens": 4871,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 26,
+            "plan": 0,
+            "dispatch": 0,
+            "notificationEnvelope": 0,
+            "workerResult": 0,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 0,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 56,
+          "outputItems": [
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P2.r2",
+          "trigger": "tool_result",
+          "inputTokens": 4927,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 26,
+            "plan": 56,
+            "dispatch": 0,
+            "notificationEnvelope": 0,
+            "workerResult": 0,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 0,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 151,
+          "outputItems": [
+            "tool_call",
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P2.r3",
+          "trigger": "notification",
+          "inputTokens": 5193,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 26,
+            "plan": 56,
+            "dispatch": 147,
+            "notificationEnvelope": 23,
+            "workerResult": 92,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 4,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 61,
+          "outputItems": [
+            "tool_call",
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": "parallel",
+      "label": "并行 3 Worker",
+      "labelEn": "three parallel Workers",
+      "task": "并行统计 plugins/worker/server/mcp.ts、plugins/worker/server/native.ts、plugins/worker/server/store.ts 各自的 export 数量，并汇总。",
+      "skillLoaded": true,
+      "mainCalls": 3,
+      "wakeups": 1,
+      "toolCalls": 6,
+      "dispatches": 3,
+      "workerRuns": 3,
+      "input": {
+        "total": 15442,
+        "breakdown": {
+          "entryPointer": 213,
+          "globalEntry": 2550,
+          "skill": 5961,
+          "toolDefinitions": 5811,
+          "user": 105,
+          "plan": 174,
+          "dispatch": 317,
+          "notificationEnvelope": 23,
+          "workerResult": 284,
+          "receipts": 0,
+          "commandOutput": 0,
+          "toolArgs": 4,
+          "assistantText": 0,
+          "readEntry": 0,
+          "readSkill": 0
+        },
+        "perCallPrefix": 4845
+      },
+      "output": {
+        "total": 482,
+        "byKind": {
+          "plan": 87,
+          "dispatch": 317,
+          "toolArgs": 16,
+          "assistantText": 62
+        }
+      },
+      "workerUsage": {
+        "input": 409,
+        "output": 221,
+        "runs": [
+          {
+            "id": "wrk-par-1",
+            "runId": "run-par-1",
+            "role": "plan_research",
+            "prompt": "目标：统计 plugins/worker/server/mcp.ts 中 `export ` 行数。\n验收：给出 rg -c 结果与 export 名称。\n限制：只读，writePaths []；不 commit。",
+            "finalText": "结论 mcp.ts 共 2 个 export：createWorkerMcpServer、uiError。 | 验证 rg -n \"^export \" plugins/worker/server/mcp.ts 命中 2 行。 | 证据 plugins/worker/server/mcp.ts",
+            "status": "completed",
+            "rolePromptTokens": 34,
+            "reportLineTokens": 59,
+            "promptTokens": 137,
+            "outputTokens": 55
+          },
+          {
+            "id": "wrk-par-2",
+            "runId": "run-par-2",
+            "role": "plan_research",
+            "prompt": "目标：统计 plugins/worker/server/native.ts 中 `export ` 行数。\n验收：给出 rg -c 结果与 export 名称。\n限制：只读，writePaths []；不 commit。",
+            "finalText": "结论 native.ts 共 17 个 export：PI_THINKING_LEVELS、ModelSelection、resolveExecutable、codexEnvironment、nativeHome、prepareLaunch、zeroCodexCounters、codexBaseline、findCodexSessionFile、parseDsh、parsePi、parseAgy、CodexUsageContext、parseCodex、ProgressTracker、newProgress、trackProgress。 | 验证 rg -c \"export \" plugins/worker/server/native.ts 命中 17。 | 证据 plugins/worker/server/native.ts",
+            "status": "completed",
+            "rolePromptTokens": 34,
+            "reportLineTokens": 59,
+            "promptTokens": 136,
+            "outputTokens": 109
+          },
+          {
+            "id": "wrk-par-3",
+            "runId": "run-par-3",
+            "role": "plan_research",
+            "prompt": "目标：统计 plugins/worker/server/store.ts 中 `export ` 行数。\n验收：给出 rg -c 结果与 export 名称。\n限制：只读，writePaths []；不 commit。",
+            "finalText": "结论 store.ts 共 4 个 export：DEFAULT_SETTINGS、WorkerHistoryCursor、WorkerHistoryPageResult、WorkerStore。 | 验证 rg -c \"export \" plugins/worker/server/store.ts 命中 4。 | 证据 plugins/worker/server/store.ts",
+            "status": "completed",
+            "rolePromptTokens": 34,
+            "reportLineTokens": 59,
+            "promptTokens": 136,
+            "outputTokens": 57
+          }
+        ]
+      },
+      "coldStart": {
+        "mainCalls": 4,
+        "inputTotal": 28935,
+        "delta": 13493,
+        "deltaPerCall": 1
+      },
+      "calls": [
+        {
+          "id": "P3.r1",
+          "trigger": "user",
+          "inputTokens": 4880,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 35,
+            "plan": 0,
+            "dispatch": 0,
+            "notificationEnvelope": 0,
+            "workerResult": 0,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 0,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 87,
+          "outputItems": [
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P3.r2",
+          "trigger": "tool_result",
+          "inputTokens": 4967,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 35,
+            "plan": 87,
+            "dispatch": 0,
+            "notificationEnvelope": 0,
+            "workerResult": 0,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 0,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 321,
+          "outputItems": [
+            "tool_call",
+            "tool_call",
+            "tool_call",
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P3.r3",
+          "trigger": "notification",
+          "inputTokens": 5595,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 35,
+            "plan": 87,
+            "dispatch": 317,
+            "notificationEnvelope": 23,
+            "workerResult": 284,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 4,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 74,
+          "outputItems": [
+            "tool_call",
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dependency",
+      "label": "依赖放行（W1 → W2）",
+      "labelEn": "dependency release (W1 → W2)",
+      "task": "先让 W1 查清 worker_start 的必填参数，再让 W2 依据结论写一个最小调用示例到 docs/worker-token-benchmark.md。",
+      "skillLoaded": true,
+      "mainCalls": 4,
+      "wakeups": 2,
+      "toolCalls": 7,
+      "dispatches": 2,
+      "workerRuns": 2,
+      "input": {
+        "total": 20543,
+        "breakdown": {
+          "entryPointer": 284,
+          "globalEntry": 3400,
+          "skill": 7948,
+          "toolDefinitions": 7748,
+          "user": 144,
+          "plan": 264,
+          "dispatch": 373,
+          "notificationEnvelope": 72,
+          "workerResult": 285,
+          "receipts": 0,
+          "commandOutput": 0,
+          "toolArgs": 25,
+          "assistantText": 0,
+          "readEntry": 0,
+          "readSkill": 0
+        },
+        "perCallPrefix": 4845
+      },
+      "output": {
+        "total": 433,
+        "byKind": {
+          "plan": 88,
+          "dispatch": 261,
+          "toolArgs": 34,
+          "assistantText": 50
+        }
+      },
+      "workerUsage": {
+        "input": 306,
+        "output": 111,
+        "runs": [
+          {
+            "id": "wrk-dep-1",
+            "runId": "run-dep-1",
+            "role": "plan_research",
+            "prompt": "目标：列出 worker_start 的必填参数与类型。\n来源：plugins/worker/server/mcp.ts 的 startShape。\n验收：每个必填参数给出来源行号。\n限制：只读；不 commit。",
+            "finalText": "结论 worker_start 必填 taskName、prompt、workspace；可选 taskRole、writePaths、requestId。 | 验证 对照 mcp.ts:32-77 的 startShape 逐项核对。 | 证据 plugins/worker/server/mcp.ts",
+            "status": "completed",
+            "rolePromptTokens": 34,
+            "reportLineTokens": 59,
+            "promptTokens": 141,
+            "outputTokens": 57
+          },
+          {
+            "id": "wrk-dep-2",
+            "runId": "run-dep-2",
+            "role": "development",
+            "prompt": "目标：在 docs/worker-token-benchmark.md 写一个 worker_start 最小调用示例。\n前置结论：必填 taskName、prompt、workspace；可选 taskRole、writePaths、requestId。\n验收：示例 JSON 可解析，字段与结论一致。\n限制：writePaths 仅 docs/worker-token-benchmark.md；不 commit。",
+            "finalText": "结论 已写入最小调用示例，含 taskName、prompt、workspace 与 requestId。 | 验证 node -e JSON.parse 通过，字段与 W1 结论一致。 | 证据 docs/worker-token-benchmark.md",
+            "status": "completed",
+            "rolePromptTokens": 29,
+            "reportLineTokens": 59,
+            "promptTokens": 165,
+            "outputTokens": 54
+          }
+        ]
+      },
+      "coldStart": {
+        "mainCalls": 5,
+        "inputTotal": 36908,
+        "delta": 16365,
+        "deltaPerCall": 1
+      },
+      "calls": [
+        {
+          "id": "P4.r1",
+          "trigger": "user",
+          "inputTokens": 4881,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 36,
+            "plan": 0,
+            "dispatch": 0,
+            "notificationEnvelope": 0,
+            "workerResult": 0,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 0,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 88,
+          "outputItems": [
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P4.r2",
+          "trigger": "tool_result",
+          "inputTokens": 4969,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 36,
+            "plan": 88,
+            "dispatch": 0,
+            "notificationEnvelope": 0,
+            "workerResult": 0,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 0,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 116,
+          "outputItems": [
+            "tool_call",
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P4.r3",
+          "trigger": "notification",
+          "inputTokens": 5205,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 36,
+            "plan": 88,
+            "dispatch": 112,
+            "notificationEnvelope": 24,
+            "workerResult": 96,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 4,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 166,
+          "outputItems": [
+            "tool_call",
+            "tool_call",
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P4.r4",
+          "trigger": "notification",
+          "inputTokens": 5488,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 36,
+            "plan": 88,
+            "dispatch": 261,
+            "notificationEnvelope": 48,
+            "workerResult": 189,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 21,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 63,
+          "outputItems": [
+            "tool_call",
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rework",
+      "label": "上游返工（resume）",
+      "labelEn": "upstream rework (resume)",
+      "task": "让 W1 编写 scripts/worker-token-benchmark/src/bytes-to-tokens.mjs 并运行自测；测试通过才算完成。",
+      "skillLoaded": true,
+      "mainCalls": 4,
+      "wakeups": 2,
+      "toolCalls": 7,
+      "dispatches": 2,
+      "workerRuns": 2,
+      "input": {
+        "total": 20487,
+        "breakdown": {
+          "entryPointer": 284,
+          "globalEntry": 3400,
+          "skill": 7948,
+          "toolDefinitions": 7748,
+          "user": 124,
+          "plan": 255,
+          "dispatch": 352,
+          "notificationEnvelope": 72,
+          "workerResult": 279,
+          "receipts": 0,
+          "commandOutput": 0,
+          "toolArgs": 25,
+          "assistantText": 0,
+          "readEntry": 0,
+          "readSkill": 0
+        },
+        "perCallPrefix": 4845
+      },
+      "output": {
+        "total": 387,
+        "byKind": {
+          "plan": 85,
+          "dispatch": 213,
+          "toolArgs": 34,
+          "assistantText": 55
+        }
+      },
+      "workerUsage": {
+        "input": 265,
+        "output": 118,
+        "runs": [
+          {
+            "id": "wrk-rework-1",
+            "runId": "run-rework-1",
+            "role": "development",
+            "prompt": "目标：实现 scripts/worker-token-benchmark/src/bytes-to-tokens.mjs，把 UTF-8 字节数换算为估算 token 数。\n验收：写出 node --test 命令与输出，测试必须通过。\n限制：writePaths 仅该文件；不 commit。",
+            "finalText": "结论 已创建 bytes-to-tokens.mjs 并导出 estimateTokens(bytes)。 | 验证 未运行测试。 | 证据 scripts/worker-token-benchmark/src/bytes-to-tokens.mjs",
+            "status": "completed",
+            "rolePromptTokens": 29,
+            "reportLineTokens": 59,
+            "promptTokens": 150,
+            "outputTokens": 44
+          },
+          {
+            "id": "wrk-rework-1",
+            "runId": "run-rework-2",
+            "role": "development",
+            "prompt": "补充：必须运行 node --test 并贴出输出；未实测不算完成。其余范围不变。",
+            "finalText": "结论 bytes-to-tokens.mjs 自测通过，4 字节/3 字节/ASCII 三组断言全绿。 | 验证 node --test scripts/worker-token-benchmark/tests/bytes-to-tokens.test.mjs 通过 3 项。 | 证据 scripts/worker-token-benchmark/src/bytes-to-tokens.mjs",
+            "status": "completed",
+            "rolePromptTokens": 29,
+            "reportLineTokens": 59,
+            "promptTokens": 115,
+            "outputTokens": 74
+          }
+        ]
+      },
+      "coldStart": {
+        "mainCalls": 5,
+        "inputTotal": 36847,
+        "delta": 16360,
+        "deltaPerCall": 1
+      },
+      "calls": [
+        {
+          "id": "P5.r1",
+          "trigger": "user",
+          "inputTokens": 4876,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 31,
+            "plan": 0,
+            "dispatch": 0,
+            "notificationEnvelope": 0,
+            "workerResult": 0,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 0,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 85,
+          "outputItems": [
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P5.r2",
+          "trigger": "tool_result",
+          "inputTokens": 4961,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 31,
+            "plan": 85,
+            "dispatch": 0,
+            "notificationEnvelope": 0,
+            "workerResult": 0,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 0,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 143,
+          "outputItems": [
+            "tool_call",
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P5.r3",
+          "trigger": "notification",
+          "inputTokens": 5211,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 31,
+            "plan": 85,
+            "dispatch": 139,
+            "notificationEnvelope": 24,
+            "workerResult": 83,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 4,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 91,
+          "outputItems": [
+            "tool_call",
+            "tool_call",
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P5.r4",
+          "trigger": "notification",
+          "inputTokens": 5439,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 31,
+            "plan": 85,
+            "dispatch": 213,
+            "notificationEnvelope": 48,
+            "workerResult": 196,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 21,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 68,
+          "outputItems": [
+            "tool_call",
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": "interrupt",
+      "label": "中断恢复",
+      "labelEn": "interrupt + resume",
+      "task": "让 W1 运行 scripts/worker-token-benchmark 的测试并修复失败；如果被用户停止，等我确认后恢复。",
+      "skillLoaded": true,
+      "mainCalls": 5,
+      "wakeups": 2,
+      "toolCalls": 8,
+      "dispatches": 3,
+      "workerRuns": 2,
+      "input": {
+        "total": 25529,
+        "breakdown": {
+          "entryPointer": 355,
+          "globalEntry": 4250,
+          "skill": 9935,
+          "toolDefinitions": 9685,
+          "user": 147,
+          "plan": 268,
+          "dispatch": 424,
+          "notificationEnvelope": 96,
+          "workerResult": 265,
+          "receipts": 0,
+          "commandOutput": 0,
+          "toolArgs": 42,
+          "assistantText": 62,
+          "readEntry": 0,
+          "readSkill": 0
+        },
+        "perCallPrefix": 4845
+      },
+      "output": {
+        "total": 371,
+        "byKind": {
+          "plan": 67,
+          "dispatch": 190,
+          "toolArgs": 34,
+          "assistantText": 80
+        }
+      },
+      "workerUsage": {
+        "input": 245,
+        "output": 65,
+        "runs": [
+          {
+            "id": "wrk-resume-1",
+            "runId": "run-resume-1",
+            "role": "testing",
+            "prompt": "目标：运行 scripts/worker-token-benchmark/tests 下的测试，修复失败。\n验收：node --test 全绿，贴出结果。\n限制：writePaths 仅 scripts/worker-token-benchmark/**；不 commit。",
+            "finalText": "运行被用户停止：已完成 2 项测试，第 3 项断言失败未修复。",
+            "status": "interrupted",
+            "rolePromptTokens": 29,
+            "reportLineTokens": 59,
+            "promptTokens": 136,
+            "outputTokens": 22
+          },
+          {
+            "id": "wrk-resume-1",
+            "runId": "run-resume-2",
+            "role": "testing",
+            "prompt": "用户已确认继续：完成剩余失败修复并重跑全部测试；范围不变。",
+            "finalText": "结论 修复后 3 项测试全部通过。 | 验证 node --test scripts/worker-token-benchmark/tests 通过 3 项。 | 证据 scripts/worker-token-benchmark/tests",
+            "status": "completed",
+            "rolePromptTokens": 29,
+            "reportLineTokens": 59,
+            "promptTokens": 109,
+            "outputTokens": 43
+          }
+        ]
+      },
+      "coldStart": {
+        "mainCalls": 6,
+        "inputTotal": 44758,
+        "delta": 19229,
+        "deltaPerCall": 1
+      },
+      "calls": [
+        {
+          "id": "P6.r1",
+          "trigger": "user",
+          "inputTokens": 4874,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 29,
+            "plan": 0,
+            "dispatch": 0,
+            "notificationEnvelope": 0,
+            "workerResult": 0,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 0,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 67,
+          "outputItems": [
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P6.r2",
+          "trigger": "tool_result",
+          "inputTokens": 4941,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 29,
+            "plan": 67,
+            "dispatch": 0,
+            "notificationEnvelope": 0,
+            "workerResult": 0,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 0,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 121,
+          "outputItems": [
+            "tool_call",
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P6.r3",
+          "trigger": "notification",
+          "inputTokens": 5147,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 29,
+            "plan": 67,
+            "dispatch": 117,
+            "notificationEnvelope": 24,
+            "workerResult": 61,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 4,
+            "assistantText": 0,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 44,
+          "outputItems": [
+            "tool_call",
+            null
+          ]
+        },
+        {
+          "id": "P6.r4",
+          "trigger": "user_continue",
+          "inputTokens": 5192,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 30,
+            "plan": 67,
+            "dispatch": 117,
+            "notificationEnvelope": 24,
+            "workerResult": 61,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 17,
+            "assistantText": 31,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 77,
+          "outputItems": [
+            "tool_call",
+            "tool_call",
+            "tool_call"
+          ]
+        },
+        {
+          "id": "P6.r5",
+          "trigger": "notification",
+          "inputTokens": 5375,
+          "inputBreakdown": {
+            "entryPointer": 71,
+            "globalEntry": 850,
+            "skill": 1987,
+            "toolDefinitions": 1937,
+            "user": 30,
+            "plan": 67,
+            "dispatch": 190,
+            "notificationEnvelope": 48,
+            "workerResult": 143,
+            "receipts": 0,
+            "commandOutput": 0,
+            "toolArgs": 21,
+            "assistantText": 31,
+            "readEntry": 0,
+            "readSkill": 0
+          },
+          "outputTokens": 62,
+          "outputItems": [
+            "tool_call",
+            null
+          ]
+        }
+      ]
+    }
+  ],
+  "replay": {
+    "ranAt": "2026-12-02T09:14:51.715Z",
+    "model": "openai/gpt-6.2-sol",
+    "gateway": "http://127.0.0.1:3425/v1",
+    "maxOutputTokens": 16,
+    "toolChoice": "none",
+    "total": 21,
+    "ok": 21,
+    "paths": [
+      {
+        "id": "direct",
+        "calls": [
+          {
+            "request": "P1.r1",
+            "trigger": "user",
+            "httpStatus": 200,
+            "requestId": "req_7b7386dad9e14cd0a6f59749a06adb4e",
+            "responseStatus": "incomplete",
+            "contentTokens": 2884,
+            "nativeInputTokens": 2894,
+            "residual": 10,
+            "cachedTokens": 1864,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 2910,
+            "ms": 4305
+          },
+          {
+            "request": "P1.r2",
+            "trigger": "tool_result",
+            "httpStatus": 200,
+            "requestId": "req_6602b3d144d54a31ae33cd473573c8cd",
+            "responseStatus": "incomplete",
+            "contentTokens": 3109,
+            "nativeInputTokens": 3141,
+            "residual": 32,
+            "cachedTokens": 1894,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 3157,
+            "ms": 2105
+          }
+        ],
+        "complete": true,
+        "responses": [
+          "incomplete",
+          "incomplete"
+        ],
+        "missingRequests": [],
+        "nativeInputTotal": 6035,
+        "contentInputTotal": 5993,
+        "cachedTotal": 3758,
+        "cachedReported": true,
+        "nativeOutputTotal": 32,
+        "ok": true
+      },
+      {
+        "id": "single",
+        "calls": [
+          {
+            "request": "P2.r1",
+            "trigger": "user",
+            "httpStatus": 200,
+            "requestId": "req_db4bb1bb5a024dfdb096b1f770b5e56c",
+            "responseStatus": "incomplete",
+            "contentTokens": 4871,
+            "nativeInputTokens": 4881,
+            "residual": 10,
+            "cachedTokens": 1864,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 4897,
+            "ms": 2172
+          },
+          {
+            "request": "P2.r2",
+            "trigger": "tool_result",
+            "httpStatus": 200,
+            "requestId": "req_04009e22045d43b59c44c9ba792ecb00",
+            "responseStatus": "incomplete",
+            "contentTokens": 4927,
+            "nativeInputTokens": 4975,
+            "residual": 48,
+            "cachedTokens": 1894,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 4991,
+            "ms": 2213
+          },
+          {
+            "request": "P2.r3",
+            "trigger": "notification",
+            "httpStatus": 200,
+            "requestId": "req_5f1df6d058e44eaab11c0be37f38cd47",
+            "responseStatus": "incomplete",
+            "contentTokens": 5193,
+            "nativeInputTokens": 5326,
+            "residual": 133,
+            "cachedTokens": 1894,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 5342,
+            "ms": 1776
+          }
+        ],
+        "complete": true,
+        "responses": [
+          "incomplete",
+          "incomplete",
+          "incomplete"
+        ],
+        "missingRequests": [],
+        "nativeInputTotal": 15182,
+        "contentInputTotal": 14991,
+        "cachedTotal": 5652,
+        "cachedReported": true,
+        "nativeOutputTotal": 48,
+        "ok": true
+      },
+      {
+        "id": "parallel",
+        "calls": [
+          {
+            "request": "P3.r1",
+            "trigger": "user",
+            "httpStatus": 200,
+            "requestId": "req_4a39c2bdf6be4a33940797acda1f96f2",
+            "responseStatus": "incomplete",
+            "contentTokens": 4880,
+            "nativeInputTokens": 4890,
+            "residual": 10,
+            "cachedTokens": 1864,
+            "outputTokens": 16,
+            "reasoningTokens": 16,
+            "totalTokens": 4906,
+            "ms": 2625
+          },
+          {
+            "request": "P3.r2",
+            "trigger": "tool_result",
+            "httpStatus": 200,
+            "requestId": "req_f7d4e712687b4a0186231fde92e0625a",
+            "responseStatus": "incomplete",
+            "contentTokens": 4967,
+            "nativeInputTokens": 5015,
+            "residual": 48,
+            "cachedTokens": 1903,
+            "outputTokens": 16,
+            "reasoningTokens": 16,
+            "totalTokens": 5031,
+            "ms": 2174
+          },
+          {
+            "request": "P3.r3",
+            "trigger": "notification",
+            "httpStatus": 200,
+            "requestId": "req_c67a0d7d109648aaa29b6fd8111f8ef6",
+            "responseStatus": "incomplete",
+            "contentTokens": 5595,
+            "nativeInputTokens": 5790,
+            "residual": 195,
+            "cachedTokens": 1903,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 5806,
+            "ms": 2079
+          }
+        ],
+        "complete": true,
+        "responses": [
+          "incomplete",
+          "incomplete",
+          "incomplete"
+        ],
+        "missingRequests": [],
+        "nativeInputTotal": 15695,
+        "contentInputTotal": 15442,
+        "cachedTotal": 5670,
+        "cachedReported": true,
+        "nativeOutputTotal": 48,
+        "ok": true
+      },
+      {
+        "id": "dependency",
+        "calls": [
+          {
+            "request": "P4.r1",
+            "trigger": "user",
+            "httpStatus": 200,
+            "requestId": "req_4e158ae8efb547498451c02c23b1b5df",
+            "responseStatus": "incomplete",
+            "contentTokens": 4881,
+            "nativeInputTokens": 4891,
+            "residual": 10,
+            "cachedTokens": 1864,
+            "outputTokens": 16,
+            "reasoningTokens": 16,
+            "totalTokens": 4907,
+            "ms": 2066
+          },
+          {
+            "request": "P4.r2",
+            "trigger": "tool_result",
+            "httpStatus": 200,
+            "requestId": "req_8746a10178474da28949ee306bb5e184",
+            "responseStatus": "incomplete",
+            "contentTokens": 4969,
+            "nativeInputTokens": 5017,
+            "residual": 48,
+            "cachedTokens": 1904,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 5033,
+            "ms": 1670
+          },
+          {
+            "request": "P4.r3",
+            "trigger": "notification",
+            "httpStatus": 200,
+            "requestId": "req_85830fdc3d0d4167ab7c15e12fbe5a03",
+            "responseStatus": "incomplete",
+            "contentTokens": 5205,
+            "nativeInputTokens": 5338,
+            "residual": 133,
+            "cachedTokens": 1904,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 5354,
+            "ms": 2827
+          },
+          {
+            "request": "P4.r4",
+            "trigger": "notification",
+            "httpStatus": 200,
+            "requestId": "req_95b410c3e67d480397eebd325cfefd1b",
+            "responseStatus": "incomplete",
+            "contentTokens": 5488,
+            "nativeInputTokens": 5743,
+            "residual": 255,
+            "cachedTokens": 2351,
+            "outputTokens": 16,
+            "reasoningTokens": 16,
+            "totalTokens": 5759,
+            "ms": 2088
+          }
+        ],
+        "complete": true,
+        "responses": [
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete"
+        ],
+        "missingRequests": [],
+        "nativeInputTotal": 20989,
+        "contentInputTotal": 20543,
+        "cachedTotal": 8023,
+        "cachedReported": true,
+        "nativeOutputTotal": 64,
+        "ok": true
+      },
+      {
+        "id": "rework",
+        "calls": [
+          {
+            "request": "P5.r1",
+            "trigger": "user",
+            "httpStatus": 200,
+            "requestId": "req_46f2d15987b1424bbcd4fe8df4978dd2",
+            "responseStatus": "incomplete",
+            "contentTokens": 4876,
+            "nativeInputTokens": 4886,
+            "residual": 10,
+            "cachedTokens": 1864,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 4902,
+            "ms": 1654
+          },
+          {
+            "request": "P5.r2",
+            "trigger": "tool_result",
+            "httpStatus": 200,
+            "requestId": "req_25fa0e9d50ca4d5bb1389088cf3ce8ec",
+            "responseStatus": "incomplete",
+            "contentTokens": 4961,
+            "nativeInputTokens": 5009,
+            "residual": 48,
+            "cachedTokens": 1899,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 5025,
+            "ms": 1915
+          },
+          {
+            "request": "P5.r3",
+            "trigger": "notification",
+            "httpStatus": 200,
+            "requestId": "req_b2f52f1a1e3c4be2b1a46cdd4dade739",
+            "responseStatus": "incomplete",
+            "contentTokens": 5211,
+            "nativeInputTokens": 5344,
+            "residual": 133,
+            "cachedTokens": 1899,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 5360,
+            "ms": 1570
+          },
+          {
+            "request": "P5.r4",
+            "trigger": "notification",
+            "httpStatus": 200,
+            "requestId": "req_10e88abdc92b4e859f6d4301c7fcfcd3",
+            "responseStatus": "incomplete",
+            "contentTokens": 5439,
+            "nativeInputTokens": 5694,
+            "residual": 255,
+            "cachedTokens": 2357,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 5710,
+            "ms": 2287
+          }
+        ],
+        "complete": true,
+        "responses": [
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete"
+        ],
+        "missingRequests": [],
+        "nativeInputTotal": 20933,
+        "contentInputTotal": 20487,
+        "cachedTotal": 8019,
+        "cachedReported": true,
+        "nativeOutputTotal": 64,
+        "ok": true
+      },
+      {
+        "id": "interrupt",
+        "calls": [
+          {
+            "request": "P6.r1",
+            "trigger": "user",
+            "httpStatus": 200,
+            "requestId": "req_a9053074084742d6a5d64645bb787364",
+            "responseStatus": "incomplete",
+            "contentTokens": 4874,
+            "nativeInputTokens": 4884,
+            "residual": 10,
+            "cachedTokens": 1864,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 4900,
+            "ms": 1661
+          },
+          {
+            "request": "P6.r2",
+            "trigger": "tool_result",
+            "httpStatus": 200,
+            "requestId": "req_f23643c66732411e993ebc3c6ef2eedf",
+            "responseStatus": "incomplete",
+            "contentTokens": 4941,
+            "nativeInputTokens": 4989,
+            "residual": 48,
+            "cachedTokens": 1897,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 5005,
+            "ms": 2046
+          },
+          {
+            "request": "P6.r3",
+            "trigger": "notification",
+            "httpStatus": 200,
+            "requestId": "req_aba3385ae40946dfb699eed25ae477eb",
+            "responseStatus": "incomplete",
+            "contentTokens": 5147,
+            "nativeInputTokens": 5280,
+            "residual": 133,
+            "cachedTokens": 1897,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 5296,
+            "ms": 3510
+          },
+          {
+            "request": "P6.r4",
+            "trigger": "user_continue",
+            "httpStatus": 200,
+            "requestId": "req_0c40070c9ac94a7a8f8d906b884237f2",
+            "responseStatus": "incomplete",
+            "contentTokens": 5192,
+            "nativeInputTokens": 5372,
+            "residual": 180,
+            "cachedTokens": 2293,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 5388,
+            "ms": 2176
+          },
+          {
+            "request": "P6.r5",
+            "trigger": "notification",
+            "httpStatus": 200,
+            "requestId": "req_89517d9adbb54b4a9036350373df1d22",
+            "responseStatus": "incomplete",
+            "contentTokens": 5375,
+            "nativeInputTokens": 5678,
+            "residual": 303,
+            "cachedTokens": 2385,
+            "outputTokens": 16,
+            "reasoningTokens": 0,
+            "totalTokens": 5694,
+            "ms": 1974
+          }
+        ],
+        "complete": true,
+        "responses": [
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete"
+        ],
+        "missingRequests": [],
+        "nativeInputTotal": 26203,
+        "contentInputTotal": 25529,
+        "cachedTotal": 10336,
+        "cachedReported": true,
+        "nativeOutputTotal": 80,
+        "ok": true
+      }
+    ]
+  },
+  "boundaries": [
+    "A layer excludes protocol framing; B layer residual reports it per request",
+    "MCP receipts excluded from A: shapes unverified",
+    "engine system prompts and built-in tools excluded",
+    "Worker-side tool round trips not modelled",
+    "warm prefix; cold-start variant reported separately; direct does not load the skill",
+    "one compliant batched trace per path",
+    "frozen output text for reproducibility",
+    "micro tasks only",
+    "cached is a subset of input and is never added twice",
+    "percentages only for matched passing pairs; failures and missing data are N/A",
+    "native tool tokens are only cited while the tool-surface fingerprint matches the calibration",
+    "current docs counts come from fixtures/current-inputs.json; the historical bilingual sample is never relabelled"
+  ]
+}
