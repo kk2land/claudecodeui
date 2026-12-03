@@ -1,68 +1,164 @@
-# 计划记录、交接与低频协作
+# Batch plans, handoff, and low-frequency collaboration
 
-按需读取。常规派发、状态查询与验收见 [SKILL.md](../SKILL.md)；这里只写模板、复杂分工与纠偏恢复。
+Read on demand. Normal dispatch, status, and acceptance are in [SKILL.md](../SKILL.md). This file
+covers the batch record, submit example, actions, complex decomposition, and recovery. The old
+Markdown protocol is in [legacy.md](legacy.md), used only for an old host or an existing plan.
 
-## 计划记录
+## Batch record
 
-字段按任务裁剪。`W1` 等任务 ID 独立于 `workerId`/`runId`，同一份计划内保持唯一、避免重号，便于按任务增量更新。
+The ledger is the source of truth. If a Markdown record is kept for a batch, write only the goal and
+decisions with reasons; do not copy versions, status, dependencies, evidence, or run IDs, and do not
+save after every submit/ack/update.
 
 ~~~markdown
-# 当前目标：具体交付结果
+# Goal: concrete deliverable
 
-## 计划阶段
-- 方案规模：小/中/大。方案审核：需要/免审。一句依据。
-- 用户结果 → W：①<能分别验收的结果> → W1（<写入范围>）；②……。同一 W 打包多个交付时，写出分开后无法判定的业务条件。
-- 复杂改动另写最小写入、前置产物、局部验收与共享接口负责人；采用单 Worker 时说明比较过的拆法及原因。
-- 方案审核记录：workerId/runId、受审方案位置或版本、意见处理与定稿结论；实施阶段沿用，不为修复或调整补审方案。
-
-## W1：交付物
-- 依赖：前置任务及所需产物，或无。
-- 工作区与范围：cwd、基线、读写路径。
-- 验收：可观察或可验证的条件；每项独立交付各自给证据，测试场景与审核结论写明边界。
-- 关联与进度：workerId/runId 或未派发。执行中/待验收/返工/已验收/阻塞。
-- 证据与交接：命令及结果、产物路径、确切 commit/baseRef（或已确认的下游 cwd 版本）。
-
-## 待决定（可选，无则省略）
-- 问题；建议；影响：W1/runId、W2/runId。
-
-## 已完成目标
-- 简短结论、必要证据及 Worker/Run。
+## Decisions
+- Change scope: reason and affected tasks.
+- Rework: failed condition, preserved result, next deliverable.
 ~~~
 
-初始化、增删任务或整体重排用全量保存；确认工具 schema 暴露 `task` 后，更新既有任务只传 `task: { id, content }`（与顶层 `content` 互斥，严格匹配二级标题 `## W1：交付物`，保留原标题与其余 Markdown；正文不含 `#`/`##` 标题且代码围栏须闭合，子标题最低 `###`）：
+Task IDs are stable across the parent/project scope, not just one plan. `rework` keeps the ID; a new
+unrelated task gets a new ID. Task IDs are independent of run IDs.
+
+## Batch submit
+
+Call `worker_task_submit` once for the whole graph. Shared context goes at the top level; tasks
+carry only their differences:
 
 ~~~json
-{"task": {"id": "W1", "content": "- 依赖：无\n- 关联与进度：w-1 / r-1，已验收\n- 证据与交接：npm test 通过，产物路径与基线已核对。"}, "view": "compact"}
+{
+  "planId": "checkout-hardening-1",
+  "baseline": "main@<commit>; existing API and fixtures unchanged",
+  "constraints": "no new dependencies; no commit/merge/push; one sync wait <=60s",
+  "checks": "npm test -- <suite>; build and typecheck via repo scripts",
+  "tasks": [
+    {
+      "taskId": "W1",
+      "taskName": "Define shared contract",
+      "prompt": "Implement per the handoff and self-test; report changes, commands, results.",
+      "acceptance": "Contract tests pass, caller fixture compiles, other write scopes untouched.",
+      "workspace": {"mode": "existing", "cwd": "/abs/project"},
+      "writePaths": ["src/contract.ts", "src/contract.test.ts"],
+      "taskRole": "development",
+      "verificationKey": "contract-v1"
+    },
+    {
+      "taskId": "W2",
+      "taskName": "Integrate caller",
+      "prompt": "Integrate against the accepted W1 contract; do not change the contract.",
+      "acceptance": "Caller tests pass, W1 artifact is in the current baseline, contract untouched.",
+      "dependsOn": ["W1"],
+      "workspace": {"mode": "existing", "cwd": "/abs/project"},
+      "writePaths": ["src/client.ts", "src/client.test.ts"],
+      "taskRole": "development"
+    }
+  ]
+}
 ~~~
 
-## 派发交接
+The submission is atomic and idempotent for the same payload. The server launches ready tasks and
+holds dependency-waiting tasks without consuming concurrency; acceptance releases downstream. Do not
+start the same batch with `worker_start` or poll for it.
 
-~~~text
-目标：<本轮交付结果>。
-角色：<taskRole>；配置仅在用户明确选择时传。
-背景与约束：<入口、已确认事实、已有决定>。
-范围与基线：cwd <…>、基线 <…>、writePaths <…>；每条前置产物给路径 + 确切 commit/baseRef（或已确认的下游 cwd 版本）+ 验证结论。
-验收与停止：<检查项、中途交付>；范围/契约/验收变化或缺依赖时停止并回报事实。
-限制：不递归派发，不 commit/merge/push，不清理 worktree；<其他>。
-预算：长命令后台执行，单次同步等待不超过 60 秒；超时且进程未退出时停止本任务进程并保留日志。
-返回：最终回复首个非空行无 Markdown，按“结论 … | 验证 … | 证据 …”短写；正文补充改动、测试命令/结果、审查文件/行号、未完成或阻塞、下游产物位置。
+Each child prompt/constraints block must also say: do not recursively delegate; do not commit,
+merge, or push; do not clean worktrees; run long commands in the background and keep one synchronous
+wait at or below 60 seconds; report changes, commands, results, and artifact paths.
+
+## Notification and acceptance
+
+A notification with `taskId`, `version`, `reason`, and sufficient `evidence` can be verified directly:
+check the actual diff/artifact and make a CAS `worker_task_update`, then `ack`. Routine completion
+does not require `worker_task_result`, `worker_task_snapshot`, or `worker_logs`; use the summary,
+full report, pagination, or logs only when the evidence is insufficient.
+
+~~~json
+{"taskId": "W1", "version": 1, "runId": "r-1", "action": "accept",
+ "notes": "contract tests and caller fixture checked",
+ "artifacts": [{"path": "src/contract.ts", "commit": "<commit>"}]}
 ~~~
 
-带角色新建时服务端已注入同款短回报规则，可删“返回”行；省略角色或续接时保留。只读任务 `writePaths: []`，不能续接为写入任务。已有事实直接提供，长报告按文件附。需改变范围/契约/验收或缺依赖时，返回事实与缺口，由主代理决定。返工优先续接原 Worker，写明失败条件、保留结果和下一交付；运行未停止时先完成取消确认，受理续接后回填新 run（取消确认本身不产生新 run）。
+- `accept`: only `review`, with a successful attempt and accepted dependencies. Duplicate accept is
+  idempotent.
+- `rework`: `review` or `accepted`; state the failed condition, preserved result, and next
+  deliverable. It keeps the same `taskId`, increments the version, starts a new attempt, and
+  invalidates downstream. If the run is still active, stop it first (`worker_cancel` with its
+  `workerIds` and `pause: false`) and confirm the stop; an unconfirmed stop blocks rework.
+- `handoff`: for an existing result (`running`/`review`/`accepted`), supplement `artifacts` (path
+  plus optional commit, the evidence reference) and `notes` (explanation) for the same
+  `taskId`/`version`/`runId`. There is no separate `evidence` input. It does not start a new attempt
+  or run and does not invalidate downstream. For an independent worktree the authorized main
+  session verifies and commits/merges first, then hands off the path plus the commit that contains
+  it. Resolve the path from the producer's actual cwd (a run in a repository subdirectory stays
+  relative to that subdirectory), then map it into the target repo; after a managed worktree is
+  cleaned, pass the full commit OID for that attempt. Workers do not commit by default.
+- `abandon`: terminate the task, stop its active run with the same confirmed stop, mark the active
+  attempt abandoned, and invalidate downstream. It closes that side branch; to continue the work,
+  rework it before abandoning or submit a new task, not a reuse of the abandoned ID.
+- `reuse`: `waiting`/`ready`/`review` with a prior success after upstream invalidation. It starts no
+  run, reuses the result, and re-accepts downstream after the new version is reviewed.
 
-## 复杂分工与并行细则
+### 任务图错误码（中文速查）
 
-- 范围未定时，先派只读的 `plan_research`（`writePaths: []`）查明事实、复现条件、选项与缺口。主代理定稿后再新建写入任务。
-- 共用工作区并行前，确认各分片读取的输入稳定、写入路径不重叠，构建与测试产物互不干扰（共享 build/temp/DB 由一人负责或分环境隔离）。共享入口指定一人写入；同一文件两项都要改时保留各自任务，串行写入并交接已验收快照。
-- 开发按稳定接口与独立模块/变更拆片；共享契约（类型、接口、schema、迁移、fixture）能先确定时，把约定与样例写进交接，由一项独占写入，其余按样例或用 mock/fixture 并行；只有确须先产出才能开工才设前置，不一律另建契约 Worker 或依赖整个功能。
-- 测试按独立场景、套件或环境拆片，就各自所需产物开工，不等全量；同一交付内共享口径做局部验证，不同交付仅实际交叉时联动。审核按独立检查面或文件范围拆，可共用固定 diff，各自给对应检查面的证据与结论，不重复全量扫描。
-- 需要隔离时，从包含已验收前置产物的基线开独立 `worktree`。
-- 所需交付完成局部验收、对应版本进入集成工作区后，由指定 Worker 联调，主代理最终验收。
-- 并行任务出现需用户决定的事项时，记入“待决定”，合并提问；答案只续接相关 Worker，其余照常推进。
+- 提交：`TASK_INVALID_INPUT` 输入或角色非法；`TASK_CONTENT_CONFLICT` 同 `taskId` 内容冲突；
+  `TASK_DEPENDENCY_MISSING` 依赖不存在；`TASK_DEPENDENCY_CYCLE` 依赖成环。
+- 更新：`TASK_STALE` `version` 已过期；`TASK_NOT_READY` 当前状态不允许该动作；
+  `TASK_DEPENDENCIES_UNMET` 依赖尚未验收；`TASK_ALREADY_CLOSED` 任务已接收或终止；
+  `TASK_RUN_NOT_SUCCEEDED` 尝试未成功，不能 `accept`；`TASK_NOTHING_TO_REUSE` 没有可复用成功尝试；
+  `TASK_REUSE_UNAVAILABLE` 复用条件不满足；`TASK_ATTEMPT_MISSING` 找不到对应尝试。
+- 查询：`TASK_NOT_FOUND` 当前父会话/项目范围无此任务。
+- 交接：`YIELD_DEFERRED` 当前回合暂不能交接，先处理用户输入；`YIELD_UNSUPPORTED` 宿主不支持；
+  `YIELD_IDLE` 没有可唤醒的运行或待领取通知。
 
-## 纠偏、停止与恢复
+~~~json
+{"taskId": "W1", "version": 1, "runId": "r-1", "action": "handoff",
+ "notes": "add the missing verification artifact",
+ "artifacts": [{"path": "reports/w1.log", "commit": "<commit>"}]}
+~~~
 
-- 预算软提醒首次默认 600 秒或 20 步，投递后每 600 秒再提醒，未投递不叠加，不自动取消。收到先初筛：仅在需核对当前 run 或产出时查一次 `worker_context` 匹配该通知的 worker/run，并按 `runId` 读 `worker_logs`。`running`、步数和进程存活不算进展；有新有效产出就等下次提醒。
-- 偏离方向、持续无进展或重复无效工作时，对原 `workerId` 调 `worker_cancel(pause: false)`，确认停止后用 `worker_resume` 说明偏差、保留结果、下一交付及检查/停止条件。
-- 反复无进展或 MCP 持续失败时，报告事实、原始错误与已尝试调用，停止派发，无新证据不重试。
-- 用户或宿主 Stop 后等明确继续。状态 `unknown` 或取消未确认时不得续接；核实原生会话与进程已停止后才用 `worker_recover(notes, confirmedStopped: true)` 恢复，不重跑。
+If upstream changes after downstream B has started, let B finish. The old receipt must not release
+its dependents. B becomes `review` with a bumped version; after the new upstream version is reviewed,
+explicitly `reuse` B's prior result or `rework` it under the same `taskId`; do not create a new ID for
+the same task. On a version/run mismatch, refetch the result/snapshot and decide; never accept an old
+attempt. An invalidated current version may have no run yet: address it with the returned `version`
+and `runId: null`; never borrow the old run ID. An accepted version may still be reworked in place;
+new unrelated work uses a new `taskId`.
+
+`worker_task_snapshot` defaults to unresolved tasks and is paged with `nextCursor`.
+`worker_task_result` returns a summary by default; `full: true` returns the report. Reconcile old
+Markdown against the ledger, not self-reports.
+
+## Complex decomposition
+
+- When scope is unclear, dispatch read-only `plan_research` (`writePaths: []`) to establish facts,
+  repro conditions, options, and gaps. The main agent finalizes before writer tasks.
+- Before parallel work in a shared workspace, confirm stable inputs, non-overlapping write paths,
+  and independent build/test artifacts (shared build/temp/DB has one owner or isolated
+  environments). One writer owns shared entry points. If two tasks must edit one file, keep separate
+  tasks, serialize, and hand off the accepted snapshot.
+- Split development by stable interfaces and independent modules/changes. When a shared contract can
+  be fixed first, put the agreement and sample in the handoff, let one writer own it, and let others
+  parallelize against the sample or mock/fixture. Add dependencies only when the artifact must exist
+  first; do not always create a separate contract task.
+- Split tests by independent scenario, suite, or environment, starting from needed artifacts rather
+  than waiting for full integration. For one deliverable, use local verification on shared criteria;
+  for different deliverables, link only real cross-effects. Split review by independent check surface
+  or file range; reviewers may share a fixed diff, each giving evidence/conclusion for its surface,
+  without repeating a full scan.
+- For isolation, start a `worktree` from a baseline containing accepted prerequisite artifacts. The
+  ledger releases by dependency and write range; record user decisions under “Decisions”, ask in one
+  batch, and resume only affected tasks with the answer.
+
+## Artifacts, dirty worktrees, and history
+
+- Handoff includes artifact path + exact commit (or `baseRef`) + verification conclusion; “done/
+  tested” without evidence is insufficient. Before downstream work, confirm the artifact is in its
+  cwd/baseline; independent worktrees are not auto-synced.
+- `existing` shares a directory and allows parallelism but has no file lock; write ranges must not
+  overlap. `worktree` rejects a dirty source by default. Only with authorization, no dependency on
+  uncommitted changes, and a recorded baseline may you pass `allowDirtySource: true`; dirty/
+  unresolved input versions are untrusted and do not participate in `verificationKey` reuse.
+- Do not clean the user's or other tasks' worktrees during acceptance. Clean only a plugin-created,
+  stopped, clean, unoccupied worktree; keep branches, sessions, and logs.
+- On recovery, old Markdown may be stale. Trust unresolved snapshot status and result acceptance
+  records. Do not skip the actual diff/evidence check because an old plan says “accepted”.

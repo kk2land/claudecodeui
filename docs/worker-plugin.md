@@ -8,7 +8,9 @@
 支持 Codex app-server 父会话，插件在现有「插件」页签中运行，把父会话拆出的任务交给 Pi、Codex 或
 Antigravity（`agy`）子任务执行，
 并在独立进程中记录运行、原始事件与结果。插件负责执行与记录；任务拆分、review 和 Git 集成仍由父会话
-与用户授权的主代理负责。插件保存主会话维护的计划与依赖记录，不提供自动依赖调度或 Git 集成。
+与用户授权的主代理负责。插件保存主会话维护的 Markdown 计划；启用批任务工具时，另以内置任务账本
+记录版本、依赖、验收与产物，并按依赖自动放行就绪任务，但不做 Git 集成。旧宿主或未启用批任务时，
+仍使用原有计划与 `worker_start`/`worker_resume` 流程。
 
 ## 启用与 skill 部署
 
@@ -80,11 +82,11 @@ Worker 或后续 Worker。用户明确要求只委派部分工作时，按指定
 
 - `worktree`：插件创建隔离 worktree，并在接受请求时解析 Git 基线（默认 `HEAD`）。源目录脏默认拒绝；
   只有明确传 `allowDirtySource: true` 才放行。
-- `existing`：在已存在目录（默认项目根目录）中运行；共享目录允许并行，但插件不加文件写锁，调用方必须在
-  `writePaths` 中声明互不重叠的修改范围。
+- `existing`：在已存在目录（默认项目根目录）中运行。同项目共享目录下，已声明 `writePaths` 相交的
+  legacy 与批任务都会排队（FIFO，等待不占并发）；不相交的任务、独立 worktree 可并行。
 
-`writePaths` 是相对 cwd 的已声明范围，`[]` 表示只读任务；它约束任务与 review 范围，不是额外的文件系统
-权限。`worker_start`/`worker_resume` 是异步派发：接受请求（包括进入排队）后立即返回，Worker 在后台继续，
+`writePaths` 是相对 cwd 的已声明范围，`[]` 表示只读任务，不占用写范围。它只影响调度排队，不构成
+OS 文件权限，也不提供文件锁。`worker_start`/`worker_resume` 是异步派发：接受请求（包括进入排队）后立即返回，Worker 在后台继续，
 父会话可以接收新的用户提示词。父会话只剩等待 Worker 时，应报告「已派发/后台进行」并结束当前派发回合、
 交还输入权，不要用重复 `worker_list`/`worker_wait` 让回合保持 Processing，也不要把已派发
 说成验收完成。运行预算提醒与终态由 outbox 自动通知，届时再检查实际进展或验收。`worker_wait` 只在用户明确要求
@@ -122,7 +124,9 @@ configId)` 键下仍有并发空位的匹配项，前一个匹配项满载时顺
 主代理先核对当前 run，再对比上次的交付物、diff 和验证结果；有新有效产出则等待下一次自动提醒。持续无进展、重复检查或方向偏离时，
 可在原授权范围内 `worker_cancel` 指定该 Worker、`pause: false`，确认停止后用明确的新提示词 `worker_resume`
 同一个 `workerId`，保留原会话、cwd 与已有修改。取消未确认或状态为 `unknown` 时不能续接；反复纠偏无进展时
-报告阻塞，不机械重复提示词。运行结束后，尚未投递的提醒转为 `held`，只自动投递终态结果，已投递的提醒保留记录。
+报告阻塞，不机械重复提示词。批任务的运行中漂移也先 `worker_cancel` 指定实际 `workerIds` 并 `pause: false`，
+确认停止后再按当前可用动作处理：`rework` 创建下一尝试并保留 `taskId`，`abandon` 关闭该支线并使下游失效；
+两者都不在未确认停止时启动第二个运行。运行结束后，尚未投递的提醒转为 `held`，只自动投递终态结果，已投递的提醒保留记录。
 
 新建和续接默认省略 `timeoutSeconds`，使用对应 Worker 配置的硬超时（默认 300 秒）；
 仅需覆盖本轮预算时显式传入，传 `null` 可关闭本轮硬超时，并须说明原因和停止条件。长工作按可验收阶段续接。
@@ -130,11 +134,17 @@ configId)` 键下仍有并发空位的匹配项，前一个匹配项满载时顺
 停止该任务自己的进程并保留日志。同一失败已在未修改基线上复现后，记录限制并继续剩余交付，不再重复完整测试。
 
 父会话页面提供「当前会话 / 当前项目 / 全部」三种视图，显示 Pi/Codex/Antigravity 占额与排队数、阶段、耗时、软提醒、
-模型、cwd/worktree、真实原生 ID、结果和分页事件/stderr 日志。列表与详情显示任务记录的角色，历史记录缺少
-角色时详情显示未指定，列表不额外展示。设置页按每个 Worker 配置管理启用开关、并发、硬超时和倾向任务；配置
+模型、cwd/worktree、真实原生 ID、结果和分页事件/stderr 日志。主屏按当前范围显示未结的账本任务及其前置：箭头
+从前置指向后续，没有声明依赖的活动旧 Worker 作为独立节点。点节点或整行进入同一任务详情；无运行的任务也可
+查看依赖，老 Worker 进入对应运行详情，运行日志按需从历史尝试查看。原运行/历史详情仍显示任务记录的角色，
+缺少时显示未指定；新任务表五列不展示角色。设置页按每个 Worker 配置管理启用开关、并发、硬超时和倾向任务；配置
 停用后保留模型、角色等内容，重新启用后继续使用。页面只读状态并执行取消、暂停、恢复、清理和
 通知重试；不展示宿主认证令牌或 MCP 控制令牌。用户自行配置的 Codex 环境变量可在设置页编辑。
 没有会话时禁用会话视图，没有项目时仅保留全部视图。
+
+已批准的任务面板设计沿用现有界面说明：
+
+![任务列表与依赖图](design/worker-task-list.png)
 
 ### 运行详情的对话视图
 
@@ -179,14 +189,44 @@ configId)` 键下仍有并发空位的匹配项，前一个匹配项满载时顺
 `{ content, updatedAt }`。会话与项目身份取自已认证的 owner，调用方不填写；同一父会话重新连接或
 更换运行时 owner 后仍可读取原计划，不同父会话或项目相互隔离。
 
-计划记录任务编号与目标、依赖、工作区和修改范围、验收条件、Worker/Run 关联、进度与验收证据及产物交接。
+既有协议中，计划记录任务编号与目标、依赖、工作区和修改范围、验收条件、Worker/Run 关联、进度与验收证据及产物交接。
 新目标按章节追加，已完成部分保留简短结论。仅在计划调整、派发、验收、阻塞或返工时保存，
 无需随每次查询写入。主会话确认前置任务已验收，并确认所需产物实际进入下游 cwd 或基线后，才调用现有
 `worker_start` 或 `worker_resume`；请求接受后把实际 Worker/Run 标识写回计划。
 
-计划只是主会话维护的记录，不是运行状态来源：保存不启动或取消任务、不改变排队、不产生运行通知，
+Markdown 计划本身只是主会话维护的记录，不是运行状态来源：保存不启动或取消任务、不改变排队、不产生运行通知，
 也不自动判断依赖或验收。`completed` 和 `worker_ack` 均不代表验收通过，主会话检查实际 diff 和验证
 证据后更新结论。保存与派发均遵守当前模式和授权。
+
+### 批任务账本（可选）
+
+MCP 工具清单同时出现 `worker_task_submit`、`worker_task_update`、`worker_task_snapshot`、
+`worker_task_result` 时，先调用一次 `worker_context({ view: "capabilities" })`；`projectWorkers.enabled`
+为 false 时直接处理，`capabilities.taskGraph === true` 才使用批任务流程。工具存在本身不确认批支持。
+旧工具清单按上一节的计划与 `worker_start`/`worker_resume` 流程执行，需要时用 `view: "compact"`，
+并先检查 `projectWorkers.enabled`；不要因为旧 schema 没有 `capabilities` 而让 enabled 门槛失败。
+正常新会话在门槛后直接批提交，只在真实恢复、范围变化或缺少配置时查 snapshot 或完整 context。
+
+`worker_task_submit` 以 `planId`、共享的 `baseline`/`constraints`/`checks` 和任务数组原子提交整批任务；
+每项含 `taskId`、`taskName`、`prompt`、独立 `acceptance`、`workspace`、`writePaths`，可带
+`dependsOn`、`taskRole`、`configId` 与 `verificationKey`。插件按依赖自动放行就绪任务；等待依赖的任务
+不占并发，`accept` 后放行下游，`rework`/`abandon` 会使下游失效；`handoff` 只补交同一
+`taskId`/`version`/`runId` 的产物和证据，不新建尝试、不使下游失效。验收只针对 `review` 状态
+且使用当前 `version`/`runId`；`accept`/`rework`/`handoff`/`abandon`/`reuse` 的语义、CAS 冲突和
+`artifacts`（路径与可选 commit，即 handoff 的证据引用；`notes` 是说明，`update` 没有单独的
+`evidence` 输入）见 skill 的 workflows。通知携带充分 `evidence` 时，主会话直接核验
+实际 diff/产物并做 CAS 更新与 `ack`，正常完成不要求每次读取 result、snapshot 或日志。
+
+批任务的 Markdown 计划只记目标和决定理由（如范围调整、返工原因）；版本、状态、依赖、证据和运行号
+由账本管理，`submit`/`ack`/`update` 后无需保存 Markdown。
+`worker_task_snapshot` 默认分页返回未结任务，`worker_task_result` 默认摘要、`full: true` 才取完整报告；
+账本与插件页的 `/tasks` 面板共用同一数据，面板列表也包含已结任务。共享任务摘要至少含
+`planId`、`taskId`、`taskName`、`version`、`status`、`dependsOn`、`workerId`、`runId`、`reason`、
+`parentSessionId`、`projectId`；详情为 `{ task, attempts, ... }`，每次尝试按 `runId`/`workerId`/
+`version`/`status` 记录；列表分页统一为 `{ items, nextCursor }`。通知可带 `taskId`、`version`、
+`reason` 与 `evidence`，无需从文本解析。`taskId` 在父会话/项目范围内跨计划稳定：`rework`
+接受 `review` 或 `accepted` 并保留同一 `taskId`，只递增版本；新任务才用新 ID。上游变化后已开工的下游
+先收尾并进入 `review`，复审新上游版本后对同一 `taskId` 显式 `reuse` 或 `rework`，不要另建任务。
 
 计划随插件实例数据保留，不参与运行日志的到期清理；计划中的历史标识不保证对应 Worker 或日志仍可访问。
 保存前须保留仍需跟踪的任务与验收结论。恢复工作流、拆分案例及提示词模板见
@@ -557,7 +597,10 @@ Codex 的进程停止同样等待 Worker 清理确认；失败时保留暂停的
 
 `worker_cleanup` 只清理插件创建、工作区干净且已经停止的 worktree；保留分支、会话与日志，不清理 `existing`
 目录或用户手工创建的 worktree。主代理 review 并完成必要验证后，才在授权范围内合并；合并后必须执行
-`worker_cleanup`，且仅在没有其他任务占用时进行。清理后不能再用 `worker_resume` 续接，新任务应
+`worker_cleanup`，且仅在没有其他任务占用时进行。独立 worktree 的交接由获授权的主会话先核实并提交/合并，
+再以产物路径加上包含该产物的提交交接；路径按生产者本次实际 cwd 解析（运行在仓库子目录时相对该子目录），
+再映射到目标仓。清理插件管理的 worktree 后，交接需带该次尝试的完整 commit OID，下游按目标仓中的提交祖先
+关系与产物内容核实，不依赖已回收的生产目录；子任务默认不 commit。清理后不能再用 `worker_resume` 续接，新任务应
 `worker_start` 新建。
 
 Worker 设置中的“日志和运行记录保留天数”同时控制日志和运行记录，默认 1 天，按每次运行的结束时间计算，
@@ -571,9 +614,10 @@ Worker 设置中的“日志和运行记录保留天数”同时控制日志和�
 ## 数据与边界
 
 插件数据位于宿主分配的插件数据目录（通常为 `CLOUDCLI_PLUGIN_DATA_DIR`，按宿主数据库路径隔离），包含
-运行记录、计划、outbox 与实例会话目录 `sessions/pi`（`sessions/dsh` 仅保留历史数据，不参与列表展示）。日志与结果可能含敏感内容，只能通过
+运行记录、计划、任务账本、outbox 与实例会话目录 `sessions/pi`（`sessions/dsh` 仅保留历史数据，不参与列表展示）。日志与结果可能含敏感内容，只能通过
 受保护的 UI REST 与 MCP 读取；`worker_logs` 可传 `tail: true`：无 cursor 时从末尾读取默认 4 KiB 小窗口，
-显式 cursor 优先，运行中继续读时用返回的 `nextCursor`。计划仅通过所属父会话的 MCP 读取与保存。MCP token 不进入 CLI 环境，
+显式 cursor 优先，运行中继续读时用返回的 `nextCursor`。计划通过所属父会话的 MCP 读取与保存；任务账本
+另可经受保护 UI 的 `/tasks` 列表与详情读取，写操作仍只经 MCP。MCP token 不进入 CLI 环境，
 host UI token 不能调用 MCP 或 IPC 控制操作。宿主运行时不会自动改写用户全局配置与认证
 数据；安装脚本仅在用户主动运行时维护上述引用块。执行器按既有方式读取配置和认证，Worker 原生会话使用独立存储。
 
@@ -581,7 +625,9 @@ host UI token 不能调用 MCP 或 IPC 控制操作。宿主运行时不会自�
 `server/shared/index.ts` 重导出实际使用部分，插件模块直接从该文件导入，禁止重复定义。跨进程使用：
 
 - MCP 工具：`worker_context`、`worker_plan_save`、`worker_list`、`worker_start`、`worker_resume`、
-  `worker_logs`、`worker_wait`、`worker_ack`、`worker_cancel`、`worker_recover`、`worker_cleanup`、`worker_yield`。
+  `worker_logs`、`worker_wait`、`worker_ack`、`worker_cancel`、`worker_recover`、`worker_cleanup`、`worker_yield`；
+  启用批任务时另有 `worker_task_submit`、`worker_task_update`、`worker_task_snapshot`、`worker_task_result`。
+  `worker_context` 的 `capabilities.taskGraph` 为 `true` 表示宿主与插件支持任务账本。
   `worker_yield` 只在本回合没有独立工作、只剩等待 Worker 通知时作为最后一次工具调用使用：宿主接受后结束当前回合，
   通知到达时自动唤醒下一轮，它不代表任务完成，也不会宣称已空闲或已送达；宿主暂不能交接（如用户插话尚未落定）时先处理
   插话、只剩等待再交接，其他未接受情况按原方式简短结束回合。
@@ -594,14 +640,15 @@ Pi `models.json` 的静态解析（含凭据不外泄与 `!!js` 不执行）以�
 `ID<TAB>显示名` 解析（含执行失败、无法解析的错误路径、环境继承与 stderr 不外泄），不读取真实配置；另有
 真实 Codex app-server 连接本地 HTTP MCP、模型夹具的测试，不需要调用真实模型。DSH 仅保留历史解析与数据
 读取用例，并有 fixture 验证其从列表、历史与通知中隐藏且 SQLite 行不被改写；不再有执行、目录或 ACP 测试入口。
-Codex 版本按包分别锁定：app-server 经 compat alias（`@openai/codex-app-server-compat`）使用官方 CLI `0.169.0`
-（app-server 锁定该版本；旧线程不支持跨 provider resume，因此换服务改为带历史分支，并确认新 child 线程关闭后再应用新 Worker 配置）；根包 `@openai/codex` 与会话交接使用的 `@openai/codex-sdk` 仍为 `0.166.0`
-（SDK 依赖范围 `^0.166.0`，lock 固定 `0.166.0`），各自版本由 package 声明与锁文件确定。本地启动器被有意覆盖时，用
+Codex 版本按包分别锁定，当前均为 `0.169.1`，以 `package.json` 与 `package-lock.json` 为准：app-server 经 compat alias
+（`@openai/codex-app-server-compat`）使用官方 CLI，根包 `@openai/codex` 与会话交接使用的 `@openai/codex-sdk` 同版本。
+旧线程不支持跨 provider resume，因此换服务改为带历史分支，并确认新 child 线程关闭后再应用新 Worker 配置；升级时同步
+更新 package 声明与锁文件，避免文档先于实际锁定版本漂移。本地启动器被有意覆盖时，用
 `CLOUDCLI_CODEX_TEST_BINARY=/path/to/official-compatible-codex CLOUDCLI_CODEX_SDK_TEST_BINARY=/path/to/official-sdk-codex NODE_ENV=test npm test`
-跑完整后端测试：前者给 app-server、原生预测、模型服务切换与 Worker MCP，后者只在会话交接中为 SDK 选择独立的 `0.166.0` CLI，
+跑完整后端测试：前者给 app-server、原生预测、模型服务切换与 Worker MCP，后者只在会话交接中为 SDK 选择独立的 CLI，
 未设置时回退到前者。这些入口只影响测试启动的可执行文件，生产 runtime 与配置不变，目的是让原生协议回归运行在项目要求的版本组合上；
 默认 `npm ci` 环境按锁文件安装，不需要任何覆盖。
 CLI 状态冒烟（`provider-cli`）独立探测根包 `@openai/codex` 实际启动器的 `--version`；Worker 插件自己的 codex-cli 冒烟若同样读取
-`CLOUDCLI_CODEX_TEST_BINARY`，仍要求根 CLI `0.166.0`，不能改用上面 compat 的 `0.169.0` 命令。
+`CLOUDCLI_CODEX_TEST_BINARY`，仍要求根包锁定的 `0.169.1`，不能改用 compat alias 的其它版本命令。
 实际部署中的执行器、认证和模型联通仍需环境验收。浏览器验收先完成构建，
 再按 AGENTS.md 的本地手工测试流程由 Codex 直接启动或重启测试进程并检查日志，不要要求用户代为启动。

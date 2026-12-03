@@ -1,47 +1,94 @@
-# 角色与配置路由
+# Roles and configuration routing
 
-按需读取：判规模与角色、查配置路由或超时时看。合法组合与默认值以 MCP schema 和服务端为准；命令预算与回报格式见 [SKILL.md](../SKILL.md)、[workflows.md](workflows.md)。
+Read on demand: deciding scale/roles, checking config routing, batch dependencies, or timeouts.
+The MCP schema and server are authoritative for valid combinations and defaults; budgets and report
+format are in [SKILL.md](../SKILL.md) and [workflows.md](workflows.md).
 
 ## taskRole
 
-新建按主要交付物标单一 `taskRole`，不按提示词关键词推测；`worker_resume` 沿用原类型。技术方案、架构、拆分与决策修订由主代理负责。写入范围按任务裁剪、不绑定角色；只读任务不能续接为写入任务。
+Tag a new task with one `taskRole` by its main deliverable, not by prompt keywords. A resume keeps
+the original type. The main agent owns the technical plan, architecture, decomposition, and decision
+revisions. Trim write scope per task rather than binding it to a role; read-only tasks cannot resume
+as writers. Task IDs are stable across the parent/project scope for all plans; `rework` keeps the
+same ID, while a new unrelated task gets a new one.
 
-| 角色 | 职责 |
+| Role | Responsibility |
 | --- | --- |
-| `development` | 实现改动并自测 |
-| `testing` | 编写并运行验证，覆盖验收条件 |
-| `ui_design` | 界面布局、视觉样式与交互 |
-| `code_review` | 审查已完成代码与测试，指出缺陷与风险 |
-| `plan_research` | 现状调研与方案对比，提供事实与建议 |
-| `plan_review` | 只读审核已有整体方案（`writePaths: []`） |
+| `development` | Implement changes and self-test |
+| `testing` | Write and run verification covering acceptance |
+| `ui_design` | Layout, visual style, and interaction |
+| `code_review` | Review completed code/tests for defects and risks |
+| `plan_research` | Investigate current state and compare options |
+| `plan_review` | Read-only review of a complete plan (`writePaths: []`) |
 
-## 方案规模
+## Plan scale
 
-- 小：局部改动，沿用既有架构与接口，实现和验收明确，可免审。
-- 中：计划中的完整功能、多模块联动。
-- 大：架构或核心流程调整、共享协议兼容、数据迁移、多线关键依赖、影响整体实现的未决取舍。
+- Small: local change using existing architecture/interfaces with clear implementation and
+  acceptance; review may be skipped.
+- Medium: a complete feature in the plan with several linked modules.
+- Large: architecture/core-flow changes, shared protocol compatibility, data migration, multiple
+  critical parallel dependencies, or unresolved trade-offs that affect the whole implementation.
 
-中、大方案定稿前过 `plan_review`，不单凭文件数、行数、耗时或 Worker 数量判断；缺事实先只读调研，再由主代理成稿。
+Medium/large plans get `plan_review` before finalization. Do not decide by file/line count, elapsed
+time, or Worker count. Research missing facts read-only first; the main agent finalizes. Batch tasks
+do not change scale: confirm shared contracts, write ranges, and independently acceptable results
+before submitting.
 
-## 配置路由
+## Batch dependencies and concurrency
 
-配置来源是完整 `worker_context` 的 `settings.configs` 与 `defaultConfigId`（含兼容投影 `settings.enabled`/`roles`）。常规派发只在用户明确选择时传 `configId`、`type`、`model`、`provider`、`effort`；省略字段与模型默认值由服务端和所选配置决定。
+`dependsOn` means “must wait for this accepted artifact/fixed version”, not workflow decoration:
 
-启用配置的候选顺序即设置页拖动顺序：
+- Shared contracts (types, interfaces, schemas, migrations, fixtures): define the contract and
+  sample first, owned by one writer; others work in parallel against the sample/fixture. Do not
+  always create a separate contract task.
+- Tasks with overlapping `writePaths`, the same file, or shared build/temp/DB must serialize or be
+  split into disjoint ranges. Serialize with `dependsOn` after the previous acceptance; do not
+  assume a runtime lock.
+- Read-only review depends on a fixed diff/artifact version; tests depend on their required inputs,
+  not full integration. Independent items run in parallel.
+- Acceptance releases downstream work. `rework` (from `review` or `accepted`) and `abandon`
+  invalidate downstream; `handoff` only supplements the same attempt/version/run and does not. Do not
+  manually flip waiting tasks to running, and do not start the same batch with `worker_start`.
+- Give `verificationKey` only to tasks in the same plan, with the same trusted input version and a
+  reusable identical result. Dirty/unresolved workspaces do not participate. Different acceptance
+  targets are independent reviews.
 
-1. 有 `configId` 时它最优先，须存在且启用，显式 `type` 须与之一致。
-2. 无 `configId` 时，`type` 先过滤引擎（只过滤、不替代配置）；未受显式 `type` 或原生选项锁定时可跨引擎。
-3. 再按 `taskRole` 依候选顺序取仍有并发空位的匹配项，满载则顺延；全部满载时在首个通过额度检查的匹配项排队，不占用不含该角色的配置。
-4. 仅当匹配项都因 AGY 额度不可用，才回退后续候选。
-5. 无匹配或未传角色时取 `defaultConfigId`（若在候选中），否则取首项。
+## Configuration routing
 
-默认配置不覆盖排在前面的匹配项。`reasoning` 对应 `effort`。
+The source of truth is `settings.configs` and `defaultConfigId` from full `worker_context`
+(including the compatibility projection `settings.enabled`/`roles`). Normal dispatch passes
+`configId`, `type`, `model`, `provider`, or `effort` only when the user explicitly chooses them;
+omitted fields and model defaults come from the server and selected config.
 
-同一任务因故障回退到默认配置时，用完整 `worker_context` 的 `settings.defaultConfigId` 作为新 `worker_start` 的 `configId`，保留原 `taskRole`，使用新 `requestId`。
+Enabled configs are considered in the settings-page order:
 
-## 超时
+1. An explicit `configId` wins, must exist and be enabled, and an explicit `type` must match it.
+2. Without `configId`, `type` filters engines (filter only, not a replacement); unless locked by an
+   explicit `type` or native option, selection may cross engines.
+3. Among candidates, take the first matching `taskRole` with a free concurrency slot; if full, move
+   on. If all matching configs are full, queue on the first one passing quota checks; do not occupy
+   configs that do not include the role.
+4. Fall back to later candidates only when all matches are unavailable due to AGY quota.
+5. If nothing matches or no role was passed, use `defaultConfigId` when it is a candidate, otherwise
+   the first candidate.
 
-- `start`/`resume` 默认省略 `timeoutSeconds`：按所选配置的硬超时执行，长任务按可验收阶段续接。
-- 仅当用户明确指定本轮硬超时为某时长：传对应整数覆盖本轮；普通提到秒数不算。
-- 用户明确要求取消硬超时：传 `null`，并在交接说明原因与停止条件。
-- 预计时长、快审、等待窗口、预算软提醒都不是硬超时，沿用配置默认，不自行估算秒数。
+The default config does not override an earlier matching config. `reasoning` maps to `effort`.
+Batch tasks use the same rules per task's `taskRole`/`configId`; auto-scheduling does not change
+config preference. When a task falls back to the default config after a failure, pass
+`settings.defaultConfigId` as the new `worker_start` `configId`, keep the original `taskRole`, and
+use a new `requestId`.
+
+### 配置路由（中文速查）
+
+显式 `configId` 必须存在且启用；省略时按已启用配置路由：有角色匹配则按配置顺序取第一个尚有并发空位的匹配项（可跨引擎），都满时在第一个匹配项排队，不为了容量改用不含该角色的配置；无角色匹配时默认配置优先。AGY 配置在 Gemini 额度耗尽时按其 Claude 备用模型派发，两个额度组都耗尽时跳过该配置；无可选配置时返回 `AGY_QUOTA_REACHED`。故障后为同一任务回退默认配置时，传完整 `worker_context` 的 `settings.defaultConfigId`、原 `taskRole` 和新 `requestId`。
+
+## Timeouts
+
+- `start`/`resume` and batch tasks omit `timeoutSeconds` by default: the selected config's hard
+  timeout applies, and long tasks resume by acceptable stage.
+- Only when the user explicitly sets a hard timeout for this turn, pass that integer to override the
+  config for this run; a passing mention of seconds does not count.
+- If the user explicitly asks to remove the hard timeout, pass `null` and state the reason and stop
+  conditions in the handoff.
+- Estimated duration, quick review, waiting windows, and budget reminders are not hard timeouts; use
+  the config default instead of estimating seconds.
