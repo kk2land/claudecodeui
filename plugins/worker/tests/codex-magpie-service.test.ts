@@ -225,16 +225,16 @@ test("codex-magpie refuses a new app-server after an unconfirmed handshake exit"
   assert.equal(blockedWorker.latestRun!.error!.code, "ACP_TRANSPORT_CLOSED");
 });
 
-test("codex-magpie passes validated startup overrides to the app-server argv", async (t) => {
+test("codex-magpie passes arbitrary config overrides to the app-server argv", async (t) => {
   const root = temporaryRoot("worker-magpie-extra-args-");
-  const logFile = path.join(root, "app-server.log");
-  const { service, data } = createService(t, root, { TEST_LOG: logFile });
+  const bootLog = path.join(root, "boot.log");
+  const { service, data } = createService(t, root, { TEST_BOOT_LOG: bootLog });
+  const catalogOverride = 'model_catalog_json="/tmp/local models=custom.json"';
   const current = service.settings();
   service.updateSettings({
     configs: [...current.configs, magpieConfig()],
     defaultConfigId: current.defaultConfigId,
-    codexMagpieExtraArgs:
-      "model_context_window=950000\nmodel_auto_compact_token_limit=900000",
+    codexMagpieExtraArgs: "model_context_window=950000\n" + catalogOverride,
   });
   const started = await service.start(
     "owner-1",
@@ -249,14 +249,15 @@ test("codex-magpie passes validated startup overrides to the app-server argv", a
   assert.deepEqual(spec.argv.slice(1), [
     "app-server",
     "-c",
+    "model_context_window=950000",
+    "-c",
+    catalogOverride,
+    "-c",
     'model_provider="magpie"',
     "-c",
     "thread_unload_delay_secs=0",
-    "-c",
-    "model_context_window=950000",
-    "-c",
-    "model_auto_compact_token_limit=900000",
   ]);
+  assert.deepEqual(bootLogFor(bootLog)[0]?.argv, spec.argv.slice(1));
 });
 
 test("codex-magpie settles an unconfirmed turn from its guardian generation and keeps serving", async (t) => {

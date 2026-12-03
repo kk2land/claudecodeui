@@ -655,7 +655,7 @@ export type WorkerSettings = {
   acpIdleTimeoutSeconds: number;
   /**
    * Optional newline-delimited `key=value` extra `-c` overrides for dedicated `codex-magpie`
-   * app-server launches (`model_context_window` and `model_auto_compact_token_limit` only).
+   * app-server launches.
    * New backends always project a string defaulting to `""`; older backends omit it.
    */
   codexMagpieExtraArgs?: string;

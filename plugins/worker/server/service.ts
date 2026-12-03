@@ -2348,23 +2348,19 @@ export class WorkerService {
     executable: string;
     args: string[];
   } {
-    // A dedicated app-server always routes through the Magpie provider. The provider is fixed
-    // in argv at spawn time so no per-turn override can change it.
     const injected = this.options.executablePaths?.["codex-magpie"];
-    const args = [
-      "app-server",
-      "-c",
-      'model_provider="magpie"',
-      // The host reads thread/closed to finish a released thread; the official default keeps
-      // the thread loaded for a delay, so ask for immediate unload explicitly.
-      "-c",
-      "thread_unload_delay_secs=0",
-    ];
-    // Validated startup overrides are already normalized; fixed in argv next to the provider so a
-    // later settings save only affects a replacement app-server, never a running one.
+    const args = ["app-server"];
     for (const override of extraArgs.split("\n")) {
       if (override) args.push("-c", override);
     }
+    // These overrides come last to fix the provider and release threads immediately.
+    // The host waits for thread/closed when releasing a thread.
+    args.push(
+      "-c",
+      'model_provider="magpie"',
+      "-c",
+      "thread_unload_delay_secs=0",
+    );
     return {
       executable: injected
         ? path.resolve(injected)

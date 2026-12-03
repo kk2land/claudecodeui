@@ -51,10 +51,6 @@ export const SUPPORTED_WORKER_TYPES: SupportedWorkerType[] = [
 ];
 const CODEX_PROXY_BYPASS_ENV = "CODEX_PROXY_BYPASS";
 const DEFAULT_CONCURRENCY = 3;
-const CODEX_MAGPIE_EXTRA_ARG_KEYS = new Set([
-  "model_context_window",
-  "model_auto_compact_token_limit",
-]);
 
 /** True when a provider id names Magpie (case-insensitive, trimmed). */
 export function isMagpieProvider(value: unknown): boolean {
@@ -388,54 +384,14 @@ export function normalizeBlockedProjectIds(value: unknown): string[] | null {
   return ids;
 }
 
-/**
- * Validates and canonicalizes `codexMagpieExtraArgs` at the server boundary. Only
- * `model_context_window` and `model_auto_compact_token_limit` are allowed, at most once each,
- * one `key=value` assignment per line with a positive safe integer value. Blank lines and
- * surrounding spaces are trimmed; any unknown key, duplicate key, or malformed value/format throws
- * `WorkerFailure("INVALID_SETTINGS", ...)`.
- */
+/** Normalizes the line format and leaves configuration keys and values to Codex. */
 export function normalizeCodexMagpieExtraArgs(value: unknown): string {
   if (typeof value !== "string")
     throw new WorkerFailure("INVALID_SETTINGS", "codexMagpieExtraArgs 必须是字符串");
-  const seen = new Set<string>();
-  const normalized: string[] = [];
-  for (const rawLine of value.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const eq = line.indexOf("=");
-    if (eq <= 0)
-      throw new WorkerFailure(
-        "INVALID_SETTINGS",
-        "codexMagpieExtraArgs 每行必须是 key=value 格式，仅支持 model_context_window 和 model_auto_compact_token_limit",
-      );
-    const key = line.slice(0, eq).trim();
-    const rawValue = line.slice(eq + 1).trim();
-    if (!CODEX_MAGPIE_EXTRA_ARG_KEYS.has(key))
-      throw new WorkerFailure(
-        "INVALID_SETTINGS",
-        `codexMagpieExtraArgs 仅支持 model_context_window 和 model_auto_compact_token_limit，不支持: ${key}`,
-      );
-    if (seen.has(key))
-      throw new WorkerFailure(
-        "INVALID_SETTINGS",
-        `codexMagpieExtraArgs 的键不能重复: ${key}`,
-      );
-    if (!/^[1-9]\d*$/.test(rawValue))
-      throw new WorkerFailure(
-        "INVALID_SETTINGS",
-        `codexMagpieExtraArgs 中 ${key} 必须是正整数`,
-      );
-    const parsed = Number(rawValue);
-    if (!Number.isSafeInteger(parsed) || parsed <= 0)
-      throw new WorkerFailure(
-        "INVALID_SETTINGS",
-        `codexMagpieExtraArgs 中 ${key} 超出安全整数范围`,
-      );
-    seen.add(key);
-    normalized.push(`${key}=${parsed}`);
-  }
-  return normalized.join("\n");
+  const lines = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.some((line) => line.indexOf("=") <= 0))
+    throw new WorkerFailure("INVALID_SETTINGS", "codexMagpieExtraArgs 每行必须是 key=value 格式");
+  return lines.join("\n");
 }
 
 /**

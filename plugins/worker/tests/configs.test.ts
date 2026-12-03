@@ -1480,12 +1480,15 @@ test("codexMagpieExtraArgs normalizes at the server boundary, persists, keeps om
     }
   };
 
-  const normalized =
-    "model_auto_compact_token_limit=160000\nmodel_context_window=200000";
+  const normalized = [
+    'model_catalog_json="/tmp/local models=custom.json"',
+    "model_context_window=200000",
+    "model_context_window=300000",
+    'model_verbosity="low"',
+  ].join("\n");
   const saved = service.updateSettings({
     ...base,
-    codexMagpieExtraArgs:
-      "\n  model_auto_compact_token_limit=160000  \n\n model_context_window=200000 \n",
+    codexMagpieExtraArgs: "\r\n  " + normalized.replaceAll("\n", "  \r\n\r\n  ") + " \r\n",
   });
   assert.equal(saved.codexMagpieExtraArgs, normalized);
   assert.equal(persisted().codexMagpieExtraArgs, normalized);
@@ -1500,19 +1503,7 @@ test("codexMagpieExtraArgs normalizes at the server boundary, persists, keeps om
   assert.equal(reopened.settings().codexMagpieExtraArgs, normalized);
 
   // Every malformed shape is rejected atomically and never persisted.
-  const rejected: unknown[] = [
-    42,
-    "unknown_key=5",
-    "model_context_window=5\nmodel_context_window=6",
-    "model_context_window=0",
-    "model_context_window=-1",
-    "model_context_window=1.5",
-    "model_context_window=abc",
-    "model_context_window",
-    "model_context_window=9007199254740992",
-    "=5",
-    "model_context_window=5=6",
-  ];
+  const rejected: unknown[] = [42, "model_context_window", "=5"];
   for (const value of rejected) {
     assert.throws(
       () =>
