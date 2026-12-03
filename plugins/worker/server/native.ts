@@ -14,6 +14,7 @@ import { WorkerFailure } from "./shared/index.js";
 import { trackAcpProgress } from "./acp.js";
 import { readEventLines } from "./logs.js";
 import { resolvePiTranscriptFile } from "./pi-history.js";
+import { codexWorkerSkillConfig } from "./settings.js";
 
 /** Thinking levels accepted by the Pi CLI. */
 export const PI_THINKING_LEVELS = [
@@ -259,6 +260,7 @@ function prepareCodex(input: PrepareInput): NativeLaunch {
     argv.push("-c", "model_provider=" + JSON.stringify(provider));
   if (effort)
     argv.push("-c", "model_reasoning_effort=" + JSON.stringify(effort));
+  argv.push("-c", codexWorkerSkillConfig(input.baseEnvironment, argv));
   if (sessionId) argv.push("resume", sessionId);
   argv.push("-");
   return {

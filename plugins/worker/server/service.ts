@@ -73,6 +73,7 @@ import {
   LEGACY_WORKER_TYPES,
   SUPPORTED_WORKER_TYPES,
   configById,
+  codexWorkerSkillConfig,
   extractCodexLaunch,
   normalizeBlockedProjectIds,
   normalizeCodexMagpieExtraArgs,
@@ -2353,14 +2354,17 @@ export class WorkerService {
     for (const override of extraArgs.split("\n")) {
       if (override) args.push("-c", override);
     }
-    // These overrides come last to fix the provider and release threads immediately.
+    // These overrides come last to fix the provider, thread unload delay, and model catalog.
     // The host waits for thread/closed when releasing a thread.
     args.push(
       "-c",
       'model_provider="magpie"',
       "-c",
       "thread_unload_delay_secs=0",
+      "-c",
+      'model_catalog_json="/Users/agent/.codex/magpie-models.json"',
     );
+    args.push("-c", codexWorkerSkillConfig(environment, args));
     return {
       executable: injected
         ? path.resolve(injected)

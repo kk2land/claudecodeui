@@ -294,6 +294,7 @@ test("Codex launch uses exec json, configured args, explicit overrides, and stdi
   const root = temporaryRoot("worker-native-codex-launch-");
   const runDirectory = path.join(root, "run");
   fs.mkdirSync(runDirectory, { recursive: true });
+  const userHome = path.join(root, "home");
   const home = path.join(root, "codex-home");
   const current = run(root, {
     home,
@@ -313,6 +314,7 @@ test("Codex launch uses exec json, configured args, explicit overrides, and stdi
     executable: "/bin/fake-codex",
     baseEnvironment: {
       PATH: "/bin",
+      HOME: userHome,
       CODEX_PROXY_BYPASS: "1",
       CUSTOM: "value",
     },
@@ -337,6 +339,8 @@ test("Codex launch uses exec json, configured args, explicit overrides, and stdi
     'model_provider="explicit-provider"',
     "-c",
     'model_reasoning_effort="high"',
+    "-c",
+    `skills.config=[\n  { path = ${JSON.stringify(path.join(userHome, ".agents", "skills", "cloudcli-workers", "SKILL.md"))}, enabled = false }\n]`,
     "-",
   ]);
   assert.equal(launch.cwd, path.join(root, "project"));
@@ -352,7 +356,14 @@ test("Codex launch uses exec json, configured args, explicit overrides, and stdi
 
 test("Codex resume keeps the thread id and places every option before resume", () => {
   const root = temporaryRoot("worker-native-codex-resume-");
+  const userHome = path.join(root, "home");
   const home = path.join(root, "codex-home");
+  const skillPath = path.join(userHome, ".agents", "skills", "cloudcli-workers", "SKILL.md");
+  const unrelatedSkillPath = path.join(root, "skills", "review", "SKILL.md");
+  const existingSkills =
+    `skills.config=[\n  { path = ${JSON.stringify(unrelatedSkillPath)}, enabled = true },\n  { path = ${JSON.stringify(skillPath)}, enabled = true }\n]`;
+  const mergedSkills =
+    `skills.config=[\n  { path = ${JSON.stringify(unrelatedSkillPath)}, enabled = true },\n  { path = ${JSON.stringify(skillPath)}, enabled = false }\n]`;
   const current = run(root, {
     home,
     sessionsRoot: path.join(home, "sessions"),
@@ -367,14 +378,18 @@ test("Codex resume keeps the thread id and places every option before resume", (
     dataDirectory: path.join(root, "data"),
     runDirectory: path.join(root, "run"),
     executable: "/bin/fake-codex",
-    baseEnvironment: { PATH: "/bin" },
-    codexExtraArgs: ["--sandbox", "read-only"],
+    baseEnvironment: { PATH: "/bin", HOME: userHome },
+    codexExtraArgs: ["--sandbox", "read-only", "-c", existingSkills],
   });
   assert.deepEqual(launch.argv.slice(1), [
     "exec",
     "--json",
     "--sandbox",
     "read-only",
+    "-c",
+    existingSkills,
+    "-c",
+    mergedSkills,
     "resume",
     "thread-1",
     "-",

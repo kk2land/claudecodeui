@@ -1585,9 +1585,8 @@ export function SettingsView({
               onChange={(event) => setMagpieExtraArgs(event.target.value)}
             />
             <small>
-              每行填写一项 Codex 配置，例如 model_catalog_json="/path/to/models.json"。
+              模型目录由启动参数固定。额外参数每行一项，可留空。
               所有 Codex Magpie 配置共用这些参数，在下一次启动 app-server 时生效。
-              清空后保存可沿用 Codex 自身设置。
             </small>
           </label>
         </section>

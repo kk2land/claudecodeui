@@ -1,3 +1,6 @@
+import os from "node:os";
+import path from "node:path";
+import TOML from "@iarna/toml";
 import { WorkerFailure } from "./shared/index.js";
 import type {
   LegacyWorkerType,
@@ -131,6 +134,33 @@ function codexConfigOptionAt(
     return { assignment: arg.slice(2), consumed: 1 };
   }
   return null;
+}
+
+/** Supplies the same worker skill override to Codex exec and Magpie app-server. */
+export function codexWorkerSkillConfig(
+  environment: NodeJS.ProcessEnv,
+  args: string[],
+): string {
+  const userHome = environment.HOME || environment.USERPROFILE || os.homedir();
+  const skillPath = path.join(userHome, ".agents", "skills", "cloudcli-workers", "SKILL.md");
+  let skillsAssignment: string | undefined;
+  for (let index = 0; index < args.length;) {
+    const option = codexConfigOptionAt(args, index);
+    index += option?.consumed ?? 1;
+    if (!option) continue;
+    const key = option.assignment.split("=", 1)[0]?.trim();
+    if (key === "skills.config" || key === "skills") skillsAssignment = option.assignment;
+  }
+
+  // Codex applies file settings separately, but a CLI array replaces earlier CLI arrays.
+  const skills = skillsAssignment ? TOML.parse(skillsAssignment).skills : undefined;
+  const entries = isRecord(skills) && Array.isArray(skills.config)
+    ? skills.config as ReturnType<typeof TOML.parse>[]
+    : [];
+  return "skills.config=" + TOML.stringify.value([
+    ...entries.filter((entry) => entry.path !== skillPath),
+    { path: skillPath, enabled: false },
+  ]);
 }
 
 /**

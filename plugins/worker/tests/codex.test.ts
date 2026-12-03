@@ -70,7 +70,22 @@ test("Codex starts with default settings, confirmed thread, usage, and counts", 
   assert.equal(service.state().counts.total.completed, 1);
 
   const spec = specFor(data, worker.id, run);
-  assert.deepEqual(spec.argv, [codexFixture, "exec", "--json", "-"]);
+  const skillPath = path.join(
+    root,
+    "home",
+    ".agents",
+    "skills",
+    "cloudcli-workers",
+    "SKILL.md",
+  );
+  assert.deepEqual(spec.argv, [
+    codexFixture,
+    "exec",
+    "--json",
+    "-c",
+    `skills.config=[\n  { path = ${JSON.stringify(skillPath)}, enabled = false }\n]`,
+    "-",
+  ]);
   assert.equal(spec.cwd, project);
   assert.equal(spec.prompt, "do the fixture work");
   const observed = capture(captureFile);
@@ -87,6 +102,19 @@ test("Codex settings replace env/args, explicit selection wins, and secrets stay
   const { service, project, data } = createService(t, root, {
     TEST_CAPTURE_FILE: captureFile,
   });
+  const unrelatedSkillPath = path.join(root, "skills", "review", "SKILL.md");
+  const skillPath = path.join(
+    root,
+    "home",
+    ".agents",
+    "skills",
+    "cloudcli-workers",
+    "SKILL.md",
+  );
+  const existingSkills =
+    `skills.config=[\n  { path = ${JSON.stringify(unrelatedSkillPath)}, enabled = true },\n  { path = ${JSON.stringify(skillPath)}, enabled = true }\n]`;
+  const mergedSkills =
+    `skills.config=[\n  { path = ${JSON.stringify(unrelatedSkillPath)}, enabled = true },\n  { path = ${JSON.stringify(skillPath)}, enabled = false }\n]`;
   service.updateSettings({
     concurrency: { pi: 3, codex: 3 },
     codex: {
@@ -104,6 +132,8 @@ test("Codex settings replace env/args, explicit selection wins, and secrets stay
         "model_provider=args-provider",
         "-c",
         "model_reasoning_effort=low",
+        "-c",
+        existingSkills,
       ],
     },
   });
@@ -143,6 +173,8 @@ test("Codex settings replace env/args, explicit selection wins, and secrets stay
   );
   assert.ok(explicitProvider > explicitModel);
   assert.ok(explicitEffort > explicitProvider);
+  assert.ok(spec.argv.includes(existingSkills));
+  assert.deepEqual(spec.argv.slice(-3), ["-c", mergedSkills, "-"]);
 
   const observed = capture(captureFile);
   assert.equal(observed.cwd, project);
@@ -243,14 +275,22 @@ test("Codex resume keeps the recorded thread, home, cwd, and re-reads settings",
   assert.equal(run.sessionsRoot, firstRun.sessionsRoot);
   assert.equal(run.finalText, "codex answer session-fixture-1");
   const spec = specFor(data, first.id, run);
-  assert.deepEqual(spec.argv.slice(0, 5), [
+  const skillPath = path.join(
+    root,
+    "home",
+    ".agents",
+    "skills",
+    "cloudcli-workers",
+    "SKILL.md",
+  );
+  assert.deepEqual(spec.argv, [
     codexFixture,
     "exec",
     "--json",
     "--sandbox",
     "read-only",
-  ]);
-  assert.deepEqual(spec.argv.slice(-3), [
+    "-c",
+    `skills.config=[\n  { path = ${JSON.stringify(skillPath)}, enabled = false }\n]`,
     "resume",
     "session-fixture-1",
     "-",

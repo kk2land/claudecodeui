@@ -99,6 +99,14 @@ function guardianDirectories(data: string): string[] {
 test("codex-magpie launches a dedicated app-server with fixed argv and run-scoped usage", async (t) => {
   const root = temporaryRoot("worker-magpie-launch-");
   const logFile = path.join(root, "app-server.log");
+  const skillPath = path.join(
+    root,
+    "home",
+    ".agents",
+    "skills",
+    "cloudcli-workers",
+    "SKILL.md",
+  );
   const { service, project, data } = createService(t, root, { TEST_LOG: logFile });
   settingsWithMagpie(service);
   const started = await service.start(
@@ -134,6 +142,10 @@ test("codex-magpie launches a dedicated app-server with fixed argv and run-scope
     'model_provider="magpie"',
     "-c",
     "thread_unload_delay_secs=0",
+    "-c",
+    'model_catalog_json="/Users/agent/.codex/magpie-models.json"',
+    "-c",
+    `skills.config=[\n  { path = ${JSON.stringify(skillPath)}, enabled = false }\n]`,
   ]);
   assert.equal(spec.cwd, project);
   assert.deepEqual(spec.codexAppServer, {
@@ -225,16 +237,25 @@ test("codex-magpie refuses a new app-server after an unconfirmed handshake exit"
   assert.equal(blockedWorker.latestRun!.error!.code, "ACP_TRANSPORT_CLOSED");
 });
 
-test("codex-magpie passes arbitrary config overrides to the app-server argv", async (t) => {
+test("codex-magpie passes saved overrides with the fixed catalog before the worker skill", async (t) => {
   const root = temporaryRoot("worker-magpie-extra-args-");
   const bootLog = path.join(root, "boot.log");
+  const skillPath = path.join(
+    root,
+    "home",
+    ".agents",
+    "skills",
+    "cloudcli-workers",
+    "SKILL.md",
+  );
   const { service, data } = createService(t, root, { TEST_BOOT_LOG: bootLog });
   const catalogOverride = 'model_catalog_json="/tmp/local models=custom.json"';
+  const extraArgs = "model_context_window=950000\n" + catalogOverride;
   const current = service.settings();
   service.updateSettings({
     configs: [...current.configs, magpieConfig()],
     defaultConfigId: current.defaultConfigId,
-    codexMagpieExtraArgs: "model_context_window=950000\n" + catalogOverride,
+    codexMagpieExtraArgs: extraArgs,
   });
   const started = await service.start(
     "owner-1",
@@ -256,8 +277,13 @@ test("codex-magpie passes arbitrary config overrides to the app-server argv", as
     'model_provider="magpie"',
     "-c",
     "thread_unload_delay_secs=0",
+    "-c",
+    'model_catalog_json="/Users/agent/.codex/magpie-models.json"',
+    "-c",
+    `skills.config=[\n  { path = ${JSON.stringify(skillPath)}, enabled = false }\n]`,
   ]);
   assert.deepEqual(bootLogFor(bootLog)[0]?.argv, spec.argv.slice(1));
+  assert.equal(service.settings().codexMagpieExtraArgs, extraArgs);
 });
 
 test("codex-magpie settles an unconfirmed turn from its guardian generation and keeps serving", async (t) => {
