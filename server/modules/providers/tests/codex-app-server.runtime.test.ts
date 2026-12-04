@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import test, { afterEach, beforeEach } from 'node:test';
 
 import { VOICE_INPUT_CUE } from '@/modules/providers/list/codex/codex-app-server.events.js';
-import { CodexAppServerRuntime } from '@/modules/providers/list/codex/codex-app-server.runtime.js';
+import {
+  CODEX_COMMAND_OUTPUT_OMISSION_MARKER,
+  CODEX_LIVE_COMMAND_OUTPUT_LIMIT,
+  CodexAppServerRuntime,
+} from '@/modules/providers/list/codex/codex-app-server.runtime.js';
 import { createCodexRuntimeRouter } from '@/modules/providers/list/codex/codex-runtime-router.provider.js';
 import { AppError } from '@/shared/index.js';
 import type { AnyRecord, CodexRpcClient, CodexRpcFrame, NormalizedMessage, ProviderRuntimeContext, ProviderRuntimeWriter, SessionRuntimeSettings } from '@/shared/index.js';
@@ -1880,4 +1884,180 @@ test('the session-held options never keep a run callback, for a new and an exist
   await second;
   assert.equal(secondAccepted, 1);
   assert.equal('onInputAccepted' in sessions.get('app-session')!.options, false);
+});
+
+/** The command result snapshots the live runtime emitted, in order. */
+function commandResults(events: AnyRecord[]): AnyRecord[] {
+  return events.filter((event) => event.kind === 'tool_result' && event.toolId === 'cmd-1');
+}
+
+test('a thousand command deltas coalesce and an oversized final snapshot stays bounded', async (t) => {
+  const h = harness(500);
+  t.after(() => h.runtime.close());
+  const running = h.run('run a noisy command');
+  await eventually(() => h.runtime.getState('app-session').turnId === 'turn-1');
+  h.event('item/started', { turnId: 'turn-1', item: {
+    type: 'commandExecution', id: 'cmd-1', command: 'yes', status: 'inProgress',
+  } });
+
+  let expected = '';
+  for (let index = 0; index < 1000; index++) {
+    const delta = `chunk-${String(index).padStart(4, '0')};`;
+    expected += delta;
+    h.event('item/commandExecution/outputDelta', { turnId: 'turn-1', itemId: 'cmd-1', delta });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 80));
+
+  const coalesced = commandResults(h.events);
+  assert.ok(coalesced.length >= 1 && coalesced.length <= 4, `expected coalesced snapshots, got ${coalesced.length}`);
+  const liveBytes = coalesced.reduce((total, event) => total + JSON.stringify(event).length, 0);
+  assert.ok(liveBytes <= 256 * 1024, `live command snapshots used ${liveBytes} bytes`);
+  assert.equal(coalesced.at(-1)?.content, expected, 'normal output below the cap is unchanged');
+
+  const huge = expected + 'x'.repeat(CODEX_LIVE_COMMAND_OUTPUT_LIMIT * 2);
+  h.event('item/completed', { turnId: 'turn-1', item: {
+    type: 'commandExecution', id: 'cmd-1', command: 'yes', aggregatedOutput: huge, status: 'completed', exitCode: 0,
+  } });
+  const final = commandResults(h.events).at(-1)!;
+  assert.equal(
+    final.content,
+    expected + 'x'.repeat(CODEX_LIVE_COMMAND_OUTPUT_LIMIT - expected.length) + CODEX_COMMAND_OUTPUT_OMISSION_MARKER,
+  );
+  assert.ok(String(final.content).length <= CODEX_LIVE_COMMAND_OUTPUT_LIMIT + CODEX_COMMAND_OUTPUT_OMISSION_MARKER.length);
+
+  h.finish('turn-1');
+  await running;
+  assert.equal(h.events.at(-1)?.kind, 'complete');
+});
+
+test('small command output is emitted exactly without an omission marker', async (t) => {
+  const h = harness(500);
+  t.after(() => h.runtime.close());
+  const running = h.run('run a small command');
+  await eventually(() => h.runtime.getState('app-session').turnId === 'turn-1');
+  h.event('item/started', { turnId: 'turn-1', item: {
+    type: 'commandExecution', id: 'cmd-1', command: 'printf abc', status: 'inProgress',
+  } });
+  for (const delta of ['a', 'b', 'c']) {
+    h.event('item/commandExecution/outputDelta', { turnId: 'turn-1', itemId: 'cmd-1', delta });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(commandResults(h.events).at(-1)?.content, 'abc');
+
+  h.event('item/completed', { turnId: 'turn-1', item: {
+    type: 'commandExecution', id: 'cmd-1', command: 'printf abc', aggregatedOutput: 'abc', status: 'completed', exitCode: 0,
+  } });
+  const final = commandResults(h.events).at(-1)!;
+  assert.equal(final.content, 'abc');
+  assert.equal(String(final.content).includes(CODEX_COMMAND_OUTPUT_OMISSION_MARKER), false);
+
+  h.finish('turn-1');
+  await running;
+});
+
+test('one oversized delta is shortened without retaining or emitting the full chunk', async (t) => {
+  const h = harness(500);
+  t.after(() => h.runtime.close());
+  const running = h.run('run one huge chunk');
+  await eventually(() => h.runtime.getState('app-session').turnId === 'turn-1');
+  h.event('item/started', { turnId: 'turn-1', item: {
+    type: 'commandExecution', id: 'cmd-1', command: 'yes', status: 'inProgress',
+  } });
+  h.event('item/commandExecution/outputDelta', {
+    turnId: 'turn-1', itemId: 'cmd-1', delta: 'z'.repeat(CODEX_LIVE_COMMAND_OUTPUT_LIMIT * 2),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+
+  const snapshot = commandResults(h.events).at(-1)!;
+  assert.equal(
+    snapshot.content,
+    'z'.repeat(CODEX_LIVE_COMMAND_OUTPUT_LIMIT) + CODEX_COMMAND_OUTPUT_OMISSION_MARKER,
+  );
+  assert.ok(JSON.stringify(snapshot).length <= CODEX_LIVE_COMMAND_OUTPUT_LIMIT + CODEX_COMMAND_OUTPUT_OMISSION_MARKER.length + 512);
+
+  h.finish('turn-1');
+  await running;
+});
+
+test('a late command completion supersedes its pending snapshot and stays final', async (t) => {
+  const h = harness(500);
+  t.after(() => h.runtime.close());
+  const running = h.run('run a command');
+  await eventually(() => h.runtime.getState('app-session').turnId === 'turn-1');
+  h.event('item/started', { turnId: 'turn-1', item: {
+    type: 'commandExecution', id: 'cmd-1', command: 'printf partial-final', status: 'inProgress',
+  } });
+  h.event('item/commandExecution/outputDelta', { turnId: 'turn-1', itemId: 'cmd-1', delta: 'par' });
+  h.event('item/commandExecution/outputDelta', { turnId: 'turn-1', itemId: 'cmd-1', delta: 'tial' });
+  h.event('item/completed', { turnId: 'turn-1', item: {
+    type: 'commandExecution', id: 'cmd-1', command: 'printf partial-final', aggregatedOutput: 'partial-final',
+    status: 'completed', exitCode: 0,
+  } });
+  const emittedAtCompletion = commandResults(h.events).length;
+  assert.equal(commandResults(h.events).at(-1)?.content, 'partial-final');
+
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(commandResults(h.events).length, emittedAtCompletion, 'the cleared timer emits no late snapshot');
+  assert.equal(commandResults(h.events).at(-1)?.content, 'partial-final');
+
+  h.finish('turn-1');
+  await running;
+  assert.equal(h.events.at(-1)?.kind, 'complete');
+});
+
+test('completing short commands does not flush another command\'s coalesced output early', async (t) => {
+  const h = harness(500);
+  t.after(() => h.runtime.close());
+  const running = h.run('run many short commands');
+  await eventually(() => h.runtime.getState('app-session').turnId === 'turn-1');
+  h.event('item/started', { turnId: 'turn-1', item: {
+    type: 'commandExecution', id: 'cmd-long', command: 'long', status: 'inProgress',
+  } });
+  h.event('item/commandExecution/outputDelta', { turnId: 'turn-1', itemId: 'cmd-long', delta: 'long-output' });
+
+  // Many short commands complete inside one tick. None of them may drain the
+  // long command's pending snapshot; only the 50 ms timer should emit it.
+  for (let index = 0; index < 50; index++) {
+    const id = `cmd-${index}`;
+    const output = `short-${index}`;
+    h.event('item/started', { turnId: 'turn-1', item: {
+      type: 'commandExecution', id, command: 'true', status: 'inProgress',
+    } });
+    h.event('item/commandExecution/outputDelta', { turnId: 'turn-1', itemId: id, delta: output });
+    h.event('item/completed', { turnId: 'turn-1', item: {
+      type: 'commandExecution', id, command: 'true', aggregatedOutput: output, status: 'completed', exitCode: 0,
+    } });
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const longSnapshots = h.events.filter((event) => event.kind === 'tool_result' && event.toolId === 'cmd-long');
+  assert.equal(longSnapshots.length, 1, 'only the coalescing timer emits the long command');
+  assert.equal(longSnapshots[0]?.content, 'long-output');
+
+  h.finish('turn-1');
+  await running;
+});
+
+test('interruption flushes pending command output before the terminal frame', async (t) => {
+  const h = harness(500);
+  t.after(() => h.runtime.close());
+  const running = h.run('run until interrupted');
+  await eventually(() => h.runtime.getState('app-session').turnId === 'turn-1');
+  h.event('item/started', { turnId: 'turn-1', item: {
+    type: 'commandExecution', id: 'cmd-1', command: 'sleep 60', status: 'inProgress',
+  } });
+  for (const delta of ['still ', 'running']) {
+    h.event('item/commandExecution/outputDelta', { turnId: 'turn-1', itemId: 'cmd-1', delta });
+  }
+
+  h.finish('turn-1', 'interrupted');
+  await running;
+  const lastResult = commandResults(h.events).at(-1);
+  assert.equal(lastResult?.content, 'still running');
+  const terminal = h.events.at(-1)!;
+  assert.equal(terminal.kind, 'complete');
+  assert.equal(terminal.aborted, true);
+
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(h.events.at(-1)?.kind, 'complete', 'no command snapshot arrives after the terminal frame');
 });

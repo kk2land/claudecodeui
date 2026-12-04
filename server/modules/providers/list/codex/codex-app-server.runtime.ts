@@ -38,6 +38,68 @@ import type {
   WorkerYieldHandoff,
 } from '@/shared/index.js';
 
+/**
+ * Maximum command output length (UTF-16 code units, i.e. `String.length`, not
+ * bytes) kept in memory and sent for live rendering. 65536 code units keeps
+ * ordinary build/test output intact while making one runaway command's live
+ * cost predictable; non-ASCII text can occupy up to ~3 bytes per unit.
+ * Codex history files keep the full transcript; only the live adapter snapshot
+ * is shortened.
+ *
+ * Exported for the focused output-burst tests.
+ */
+export const CODEX_LIVE_COMMAND_OUTPUT_LIMIT = 64 * 1024;
+
+/**
+ * Appended only when live command output was actually shortened, so the UI can
+ * tell a partial snapshot from the command's canonical small output.
+ *
+ * Exported for the focused output-burst tests.
+ */
+export const CODEX_COMMAND_OUTPUT_OMISSION_MARKER = '\n\n[output truncated for live view]';
+
+/**
+ * Coalesces command-output deltas before normalization and JSON serialization.
+ * 50 ms is fast enough to look live but turns hundreds of deltas per second
+ * into at most twenty latest-state snapshots per second.
+ */
+const COMMAND_OUTPUT_FLUSH_MS = 50;
+const COMMAND_OUTPUT_TRUNCATED = '__codexCommandOutputTruncated';
+
+/**
+ * Returns an owned copy of the first `limit` code units. A bare `slice` can be
+ * a V8 sliced string that keeps the entire oversized source alive, so encode
+ * through a Buffer to detach it from that backing store. UTF-16LE preserves
+ * code units exactly, including lone surrogates, instead of replacement.
+ */
+function copyBoundedPrefix(value: string, limit: number): string {
+  return Buffer.from(value.slice(0, limit), 'utf16le').toString('utf16le');
+}
+
+/** Keeps an oversized command snapshot bounded without concatenating the whole delta. */
+function boundCommandOutput(item: AnyRecord): void {
+  const output = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : '';
+  if (output.length <= CODEX_LIVE_COMMAND_OUTPUT_LIMIT) return;
+  item.aggregatedOutput = copyBoundedPrefix(output, CODEX_LIVE_COMMAND_OUTPUT_LIMIT) + CODEX_COMMAND_OUTPUT_OMISSION_MARKER;
+  item[COMMAND_OUTPUT_TRUNCATED] = true;
+}
+
+/**
+ * Appends one delta and stops retaining bytes once the live limit is reached.
+ * Callers skip deltas once the item is capped, so this always consumes one.
+ */
+function appendCommandOutput(item: AnyRecord, delta: string): void {
+  const current = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : '';
+  const room = CODEX_LIVE_COMMAND_OUTPUT_LIMIT - current.length;
+  if (delta.length <= room) {
+    item.aggregatedOutput = current + delta;
+    return;
+  }
+  const kept = current + delta.slice(0, Math.max(0, room));
+  item.aggregatedOutput = copyBoundedPrefix(kept, kept.length) + CODEX_COMMAND_OUTPUT_OMISSION_MARKER;
+  item[COMMAND_OUTPUT_TRUNCATED] = true;
+}
+
 
 type NativeTurn = {
   id: string | null;
@@ -96,6 +158,10 @@ type NativeTurn = {
    * user Stops, failures, and continued turn activity flush it intact.
    */
   pendingYieldItemId?: string | null;
+  /** Command item IDs with deltas waiting for the next coalesced snapshot. */
+  pendingCommandOutputs: Set<string>;
+  /** The single turn-wide timer that emits those command snapshots. */
+  commandOutputTimer: ReturnType<typeof setTimeout> | null;
 };
 
 type NativeSubmittedInput = {
@@ -744,7 +810,12 @@ export class CodexAppServerRuntime implements IProviderRuntime {
   private newTurn(session: NativeSession, writer: ProviderRuntimeWriter, id: string | null, composerPredictions = false, workerBatchId?: string): NativeTurn {
     let finish!: () => void;
     const done = new Promise<void>((resolve) => { finish = resolve; });
-    const turn: NativeTurn = { id, writer, done, finish, terminal: false, items: new Map(), composerPredictions, workerBatchId, pendingSteers: new Set() };
+    const previous = session.turn;
+    if (previous) this.discardPendingCommandOutput(previous);
+    const turn: NativeTurn = {
+      id, writer, done, finish, terminal: false, items: new Map(), composerPredictions, workerBatchId,
+      pendingSteers: new Set(), pendingCommandOutputs: new Set(), commandOutputTimer: null,
+    };
     // Anything still pending belongs to the turn this one replaces, including
     // a suggestion already shown for it, and a handoff captured for it.
     this.clearPrediction(session);
@@ -963,6 +1034,9 @@ export class CodexAppServerRuntime implements IProviderRuntime {
   private complete(session: NativeSession, status: string, error?: string): void {
     const turn = session.turn;
     if (!turn || turn.terminal) return;
+    // A coalesced command snapshot is part of this turn's output, so it must
+    // precede the terminal frame; the timer cannot outlive the turn.
+    this.flushPendingCommandOutput(session, turn, turn.id ?? 'starting');
     turn.terminal = true;
     session.yieldTurnId = null;
     if (turn.id) session.completedTurns.add(turn.id);
@@ -1032,6 +1106,9 @@ export class CodexAppServerRuntime implements IProviderRuntime {
       this.requestPredictionAfterWorkers(session, turn);
     }
     turn.finish();
+    // The turn is terminal and history is on disk; its item snapshots are no
+    // longer needed for live aggregation or replay.
+    turn.items.clear();
   }
 
   /**
@@ -1395,11 +1472,28 @@ export class CodexAppServerRuntime implements IProviderRuntime {
         toolInput: { todos: (p.plan ?? []).map((step: AnyRecord) => ({ content: step.step, status: step.status === 'inProgress' ? 'in_progress' : step.status })) } }));
       return;
     }
+    // A completion is the authoritative final snapshot for this one command,
+    // so it supersedes that command's pending snapshot. Only that id is
+    // dropped: flushing every pending command here would let a burst of short
+    // commands defeat the coalescing timer for unrelated long output.
+    const completedCommandId = frame.method === 'item/completed' && p.item?.type === 'commandExecution'
+      ? String(p.item.id ?? '')
+      : '';
+    if (completedCommandId) turn.pendingCommandOutputs.delete(completedCommandId);
     let item: AnyRecord | undefined;
     if (frame.method === 'item/started' || frame.method === 'item/completed') {
-      item = { ...p.item, completed: frame.method === 'item/completed' };
+      const snapshot: AnyRecord = { ...p.item, completed: frame.method === 'item/completed' };
+      if (snapshot.type === 'commandExecution') boundCommandOutput(snapshot);
+      item = snapshot;
     } else if (p.itemId && typeof p.delta === 'string') {
-      item = { ...turn.items.get(p.itemId), id: p.itemId };
+      const existing = turn.items.get(p.itemId);
+      // Once the live prefix is capped, further deltas cannot change the
+      // snapshot; discard them without copying or scheduling another flush.
+      if (frame.method === 'item/commandExecution/outputDelta'
+        && existing?.[COMMAND_OUTPUT_TRUNCATED] === true) {
+        return;
+      }
+      item = { ...existing, id: p.itemId };
       if (frame.method === 'item/agentMessage/delta' || frame.method === 'item/plan/delta') {
         item.type = frame.method.includes('/plan/') ? 'plan' : 'agentMessage';
         item.text = (item.text ?? '') + p.delta;
@@ -1411,7 +1505,7 @@ export class CodexAppServerRuntime implements IProviderRuntime {
         item[field][index] = (item[field][index] ?? '') + p.delta;
       } else if (frame.method === 'item/commandExecution/outputDelta') {
         item.type = 'commandExecution';
-        item.aggregatedOutput = (item.aggregatedOutput ?? '') + p.delta;
+        appendCommandOutput(item, p.delta);
       } else return;
     }
     if (item?.id) {
@@ -1427,6 +1521,10 @@ export class CodexAppServerRuntime implements IProviderRuntime {
       turn.items.set(item.id, item);
       const effectiveTurnId = turn.id ?? turnId ?? 'starting';
       const itemId = String(item.id);
+      if (frame.method === 'item/commandExecution/outputDelta') {
+        this.scheduleCommandOutputFlush(session, turn, itemId);
+        return;
+      }
       if (isPureCodexWorkerYieldAppServerItem(item)) {
         if (turn.pendingYieldItemId && turn.pendingYieldItemId !== itemId) {
           this.flushPendingYieldItem(session, turn, effectiveTurnId);
@@ -1449,6 +1547,47 @@ export class CodexAppServerRuntime implements IProviderRuntime {
     const held = turn.items.get(itemId);
     if (!held) return;
     for (const message of normalizeAppServerItem(held, session.id, turnId)) turn.writer.send(message);
+  }
+
+  /** Coalesces a command's deltas into one latest-state snapshot per cadence. */
+  private scheduleCommandOutputFlush(session: NativeSession, turn: NativeTurn, itemId: string): void {
+    turn.pendingCommandOutputs.add(itemId);
+    if (turn.commandOutputTimer) return;
+    turn.commandOutputTimer = setTimeout(() => {
+      turn.commandOutputTimer = null;
+      this.flushPendingCommandOutput(session, turn, turn.id ?? 'starting');
+    }, COMMAND_OUTPUT_FLUSH_MS);
+    turn.commandOutputTimer.unref?.();
+  }
+
+  /**
+   * Emits the latest coalesced snapshot for every dirty command. Called by the
+   * cadence timer and at turn completion or interruption; a terminal turn
+   * never emits afterwards.
+   */
+  private flushPendingCommandOutput(session: NativeSession, turn: NativeTurn, turnId: string): void {
+    if (turn.commandOutputTimer) {
+      clearTimeout(turn.commandOutputTimer);
+      turn.commandOutputTimer = null;
+    }
+    if (turn.terminal || turn.pendingCommandOutputs.size === 0) {
+      turn.pendingCommandOutputs.clear();
+      return;
+    }
+    const itemIds = [...turn.pendingCommandOutputs];
+    turn.pendingCommandOutputs.clear();
+    for (const itemId of itemIds) {
+      const item = turn.items.get(itemId);
+      if (!item || item.completed) continue;
+      for (const message of normalizeAppServerItem(item, session.id, turnId)) turn.writer.send(message);
+    }
+  }
+
+  /** Drops a replaced turn's un-emitted command snapshots and timer. */
+  private discardPendingCommandOutput(turn: NativeTurn): void {
+    if (turn.commandOutputTimer) clearTimeout(turn.commandOutputTimer);
+    turn.commandOutputTimer = null;
+    turn.pendingCommandOutputs.clear();
   }
 
   /**
