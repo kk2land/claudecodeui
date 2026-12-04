@@ -77,6 +77,7 @@ function fakeAppServerSource(
   pluginIds: string[] = [],
   appsConfig: Record<string, unknown> = {},
   projectOnlyMcpServerNames: string[] = [],
+  sourceModelProvider: string | null = null,
 ): string {
   return `
 const fs = require('node:fs');
@@ -90,6 +91,7 @@ const APPS_CONFIG = ${JSON.stringify(appsConfig)};
 // binary only reads a project's .codex/config.toml when it knows which
 // project — this is what the "cwd-aware config/read" tests are checking for.
 const PROJECT_ONLY_MCP_SERVER_NAMES = ${JSON.stringify(projectOnlyMcpServerNames)};
+const SOURCE_MODEL_PROVIDER = ${JSON.stringify(sourceModelProvider)};
 fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
 setTimeout(() => process.exit(0), 15000);
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
@@ -174,6 +176,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       ? [{ name: 'fake', path: null, interface: null, plugins: PLUGIN_IDS.map((id) => ({ id })) }]
       : [];
     send({ jsonrpc: '2.0', id: message.id, result: { marketplaces, marketplaceLoadErrors: [], featuredPluginIds: [] } });
+  } else if (message.method === 'thread/read') {
+    // The source route lookup that keeps an implicit fork on its service.
+    send({ jsonrpc: '2.0', id: message.id, result: { thread: { id: message.params.threadId,
+      modelProvider: SOURCE_MODEL_PROVIDER, model: SOURCE_MODEL_PROVIDER ? 'source-model' : null } } });
   } else if (message.method === 'thread/fork') {
     if (MODE === 'fork-error') {
       send({ jsonrpc: '2.0', id: message.id, error: { code: -32600, message: 'thread not found: ${PARENT_THREAD}' } });
@@ -221,6 +227,7 @@ async function withFakeAppServer(
   pluginIds: string[] = [],
   appsConfig: Record<string, unknown> = {},
   projectOnlyMcpServerNames: string[] = [],
+  sourceModelProvider: string | null = null,
 ): Promise<void> {
   assert.equal(typeof appServer.transport, 'function', 'codexAppServer.transport is missing (test seam for the shared connection)');
   assert.equal(typeof appServer.askSideQuestion, 'function', 'codexAppServer.askSideQuestion is missing (contract-server)');
@@ -231,7 +238,8 @@ async function withFakeAppServer(
   const script = path.join(dir, 'fake-app-server.cjs');
   await writeFile(
     script,
-    fakeAppServerSource(mode, log, pidFile, mcpServerNames, pluginIds, appsConfig, projectOnlyMcpServerNames),
+    fakeAppServerSource(mode, log, pidFile, mcpServerNames, pluginIds, appsConfig, projectOnlyMcpServerNames,
+      sourceModelProvider),
     'utf8',
   );
   await writeFile(log, '', 'utf8');
@@ -274,7 +282,7 @@ test('the fork is ephemeral, read-only and carries the side-conversation instruc
 
     assert.deepEqual(
       lines.slice(0, 5).map((line) => line.method).sort(),
-      ['config/read', 'initialize', 'initialized', 'plugin/list', 'thread/fork'].sort(),
+      ['config/read', 'initialize', 'initialized', 'plugin/list', 'thread/read'].sort(),
     );
     const fork = lines.find((line) => line.method === 'thread/fork');
     assert.deepEqual(fork?.params, {
@@ -294,6 +302,18 @@ test('the fork is ephemeral, read-only and carries the side-conversation instruc
       },
     });
   });
+});
+
+test('an implicit side question inherits the source thread route', { concurrency: false }, async () => {
+  await withFakeAppServer('complete', async ({ received }) => {
+    await appServer.askSideQuestion!(askInput(), () => {});
+    const lines = await received();
+    const read = lines.find((line) => line.method === 'thread/read');
+    assert.deepEqual(read?.params, { threadId: PARENT_THREAD });
+    const fork = lines.find((line) => line.method === 'thread/fork');
+    assert.equal(fork?.params.modelProvider, 'magpie');
+    assert.equal(fork?.params.model, 'gpt-5.6');
+  }, [], [], {}, [], 'magpie');
 });
 
 test('the fork disables every MCP server config/read names, by name, instead of replacing the table', { concurrency: false }, async () => {

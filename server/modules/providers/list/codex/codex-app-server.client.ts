@@ -50,6 +50,26 @@ const threadListResponse = z.object({
   nextCursor: z.string().nullable().optional(),
 });
 
+/**
+ * Reads the native route an existing thread runs with. Used only when an
+ * ordinary fork or side question must inherit a service the caller did not
+ * state explicitly; prediction-mode forks must not receive this override.
+ */
+async function readSourceRoute(
+  transport: CodexRpcClient,
+  threadId: string,
+): Promise<CodexModelSelection | null> {
+  const result = await transport.request('thread/read', { threadId }) as {
+    thread?: { modelProvider?: unknown; model?: unknown };
+  } | undefined;
+  const modelProvider = typeof result?.thread?.modelProvider === 'string' ? result.thread.modelProvider : '';
+  if (!modelProvider) return null;
+  return {
+    modelProvider,
+    model: typeof result?.thread?.model === 'string' && result.thread.model ? result.thread.model : null,
+  };
+}
+
 /** Session branching and retention use the runtime-owned persistent transport. */
 export const codexAppServer = {
   /** Retention explicitly includes exec, subagents, and every model provider on each page. */
@@ -108,14 +128,28 @@ export const codexAppServer = {
     cwd: string;
     modelSelection?: CodexModelSelection;
   }): Promise<{ threadId: string; path: string }> {
-    const result = await codexAppServerTransport.request('thread/fork', {
+    const transport = codexAppServer.transport();
+    const sourceInstanceId = input.modelSelection ? null : transport.ensureInstanceId?.() ?? transport.instanceId ?? null;
+    // A native fork without an override falls back to the global default.
+    // When the caller did not name a branch target, reuse the source thread's
+    // own persisted route so an ordinary fork stays on its service.
+    const route = input.modelSelection ?? await readSourceRoute(transport, input.threadId);
+    // The metadata read must not be replayed against a replacement process that
+    // appeared after Stop or an exit.
+    if (sourceInstanceId !== null && transport.instanceId !== sourceInstanceId) {
+      throw new AppError('Codex app-server was stopped while resolving the fork source.', {
+        code: 'CODEX_APP_SERVER_STOPPED',
+        statusCode: 409,
+      });
+    }
+    const result = await transport.request('thread/fork', {
       threadId: input.threadId,
       ...(input.lastTurnId ? { lastTurnId: input.lastTurnId } : {}),
       ...(input.cwd ? { cwd: input.cwd } : {}),
       // A native fork loads immediately and otherwise uses config defaults,
       // even when its parent was resumed with a different model provider.
-      ...(input.modelSelection ? { modelProvider: input.modelSelection.modelProvider,
-        ...(input.modelSelection.model ? { model: input.modelSelection.model } : {}) } : {}),
+      ...(route ? { modelProvider: route.modelProvider,
+        ...(route.model ? { model: route.model } : {}) } : {}),
     }) as { thread?: { id?: unknown; path?: unknown; modelProvider?: unknown; model?: unknown };
       modelProvider?: unknown; model?: unknown } | undefined;
 
@@ -168,7 +202,7 @@ export const codexAppServer = {
     let confirmClosed!: () => void;
     const closed = new Promise<void>((resolve, reject) => {
       confirmClosed = resolve;
-      detach = codexAppServerTransport.onNotification((frame) => {
+      detach = transport.onNotification((frame) => {
         if (frame.method === 'thread/closed' && frame.params?.threadId === threadId) resolve();
       });
       timer = setTimeout(() => reject(new AppError('Codex did not confirm that the forked thread was released.', {
@@ -180,7 +214,7 @@ export const codexAppServer = {
     // surfacing as an unhandled rejection while the caller gets the real error.
     closed.catch(() => {});
     try {
-      const released = await codexAppServerTransport.request('thread/unsubscribe', { threadId }) as { status?: unknown } | undefined;
+      const released = await transport.request('thread/unsubscribe', { threadId }) as { status?: unknown } | undefined;
       if (released?.status === 'notLoaded') confirmClosed();
       else if (!['unsubscribed', 'notSubscribed'].includes(String(released?.status))) {
         throw new AppError('Codex did not confirm that the forked thread was unsubscribed.', {
@@ -263,6 +297,8 @@ async function askSideQuestionOn(
     throw abortedError();
   }
 
+  const sourceInstanceId = transport.ensureInstanceId?.() ?? transport.instanceId ?? null;
+
   // Reads the same config layer stack `thread/fork` below will see — `cwd` is
   // what makes `config/read` fold in a trusted project's `.codex/config.toml` —
   // and names each MCP server and app so the fork turns them all off.
@@ -328,6 +364,10 @@ async function askSideQuestionOn(
     let settled = false;
     let forkThreadId: string | null = null;
     let forkTurnId: string | null = null;
+    // The physical connection that created this fork, so cleanup after its
+    // exit can never address a lazily spawned replacement process.
+    let forkInstanceId: string | null = null;
+    let forkConnectionExited = false;
     // A turn that already reported turn/completed needs no interrupt.
     let forkTurnFinished = false;
     let removeNotificationListener: (() => void) | null = null;
@@ -361,7 +401,9 @@ async function askSideQuestionOn(
       input.signal.removeEventListener('abort', onAbort);
       removeNotificationListener?.();
       removeExitListener?.();
-      if (forkThreadId) {
+      const sameForkConnection = !forkConnectionExited
+        && (forkInstanceId === null || transport.instanceId === forkInstanceId);
+      if (forkThreadId && sameForkConnection) {
         if (forkTurnId && !forkTurnFinished) {
           // A running fork turn: interrupt just that turn.
           void transport.request('turn/interrupt', { threadId: forkThreadId, turnId: forkTurnId }).catch(() => {});
@@ -381,16 +423,29 @@ async function askSideQuestionOn(
       return;
     }
 
-    void Promise.all([configOverridesOff(), pluginIdsOff()]).then(([{ mcpServers, apps }, pluginIds]) => {
+    const sourceRoute = input.modelProvider
+      ? Promise.resolve(null)
+      : readSourceRoute(transport, input.threadId);
+    void Promise.all([sourceRoute, configOverridesOff(), pluginIdsOff()]).then(([route, { mcpServers, apps }, pluginIds]) => {
       if (settled) {
         // Aborted or timed out while config/read or plugin/list was in flight.
         return;
       }
+      const modelProvider = input.modelProvider ?? route?.modelProvider;
+      const model = input.model || route?.model || '';
+      if (sourceInstanceId !== null && transport.instanceId !== sourceInstanceId) {
+        settle(() => reject(new AppError('Codex app-server exited while preparing the side-question fork.', {
+          code: 'CODEX_SIDE_QUESTION_FAILED',
+          statusCode: 502,
+        })));
+        return;
+      }
+      const forkRequestInstanceId = transport.instanceId ?? null;
       return transport.request('thread/fork', {
         threadId: input.threadId,
         ...(input.cwd ? { cwd: input.cwd } : {}),
-        ...(input.model ? { model: input.model } : {}),
-        ...(input.modelProvider ? { modelProvider: input.modelProvider } : {}),
+        ...(model ? { model } : {}),
+        ...(modelProvider ? { modelProvider } : {}),
         ephemeral: true,
         sandbox: 'read-only',
         approvalPolicy: 'never',
@@ -408,10 +463,20 @@ async function askSideQuestionOn(
       }).then((forkResult) => {
         const typedForkResult = forkResult as { thread?: { id?: unknown } } | undefined;
         forkThreadId = typeof typedForkResult?.thread?.id === 'string' ? typedForkResult.thread.id : null;
+        forkInstanceId = transport.instanceId ?? null;
+        if (forkRequestInstanceId !== null && forkInstanceId !== forkRequestInstanceId) {
+          forkConnectionExited = true;
+          settle(() => reject(new AppError('Codex exited while opening the side-question fork.', {
+            code: 'CODEX_SIDE_QUESTION_FAILED',
+            statusCode: 502,
+          })));
+          return;
+        }
         if (settled) {
           // Dismissed while `thread/fork` was still answered late: the fork is
           // loaded now but no turn will ever start on it, so release it here.
-          if (forkThreadId) {
+          if (forkThreadId && !forkConnectionExited
+            && (forkInstanceId === null || transport.instanceId === forkInstanceId)) {
             void transport.request('thread/unsubscribe', { threadId: forkThreadId }).catch(() => {});
           }
           return;
@@ -429,6 +494,7 @@ async function askSideQuestionOn(
         // that exits mid-turn is noticed now instead of at the timeout.
         removeExitListener = transport.onExit((error, _instanceId, threadIds) => {
           if (threadIds && !threadIds.has(forkId)) return;
+          forkConnectionExited = true;
           settle(() => reject(new AppError(
             `Codex exited before the side-question turn finished (${error.message}).`,
             { code: 'CODEX_SIDE_QUESTION_FAILED', statusCode: 502 },

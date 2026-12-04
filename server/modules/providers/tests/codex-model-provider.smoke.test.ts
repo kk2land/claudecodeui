@@ -7,8 +7,9 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { closeConnection, initializeDatabase, sessionRuntimeDb, sessionsDb } from '@/modules/database/index.js';
+import { codexAppServer } from '@/modules/providers/list/codex/codex-app-server.client.js';
 import { CodexAppServerRuntime } from '@/modules/providers/list/codex/codex-app-server.runtime.js';
-import { codexAppServerTransport, CodexAppServerConnections, CodexAppServerTransport } from '@/modules/providers/list/codex/codex-app-server.transport.js';
+import { codexAppServerTransport, CodexAppServerTransport } from '@/modules/providers/list/codex/codex-app-server.transport.js';
 import { CodexModelProviderService, codexModelProviderService } from '@/modules/providers/list/codex/codex-model-provider.service.js';
 import { sessionsService } from '@/modules/providers/services/sessions.service.js';
 import type { AnyRecord, ProviderRuntimeContext, SessionRuntimeSettings } from '@/shared/index.js';
@@ -16,7 +17,6 @@ import type { AnyRecord, ProviderRuntimeContext, SessionRuntimeSettings } from '
 // The native app-server runs the pinned compatible CLI (`@openai/codex-app-server-compat`),
 // not the root package whose model catalog and SDK runs stay on the main-branch release.
 const compatTransportIdentity = new CodexAppServerTransport().status;
-const APP_SERVER_COMPAT_CLI_VERSION = compatTransportIdentity.cliVersion ?? '';
 const APP_SERVER_COMPAT_LAUNCHER = compatTransportIdentity.launcherPath ?? '';
 // The pinned app-server catalog decides which slugs a thread may run; `gpt-5.4`
 // was removed from it, so every isolated config and expectation below uses one
@@ -59,19 +59,18 @@ test('a new magpie conversation sends and resumes independently of the OpenAI de
   const config = `model="${CODEX_TEST_MODEL}"\nweb_search="disabled"\nopenai_base_url="http://127.0.0.1:${address.port}/openai"\n`
     + `[model_providers.magpie]\nname="Magpie"\nbase_url="http://127.0.0.1:${address.port}/magpie"\nwire_api="responses"\nrequires_openai_auth=false\n`;
   await writeFile(path.join(root, 'config.toml'), config);
-  const transports: CodexAppServerConnections[] = [];
+  const transports: CodexAppServerTransport[] = [];
   // CI normally uses the package-pinned compat CLI. An explicit test-only binary
   // lets a developer validate that same release without replacing the local
   // launcher a proxy deployment owns.
   const binary = process.env.CLOUDCLI_CODEX_TEST_BINARY;
   const createTransport = () => {
-    const transport = new CodexAppServerConnections((modelProvider) => new CodexAppServerTransport({
+    const transport = new CodexAppServerTransport({
       spawn: () => spawn(binary || process.execPath, [...(binary ? [] : [APP_SERVER_COMPAT_LAUNCHER]), 'app-server',
-        '-c', 'thread_unload_delay_secs=0', '-c', 'features.goals=false',
-        ...(modelProvider ? ['-c', `model_provider=${JSON.stringify(modelProvider)}`] : [])], {
+        '-c', 'thread_unload_delay_secs=0', '-c', 'features.goals=false'], {
         cwd: root, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, CODEX_HOME: root, OPENAI_API_KEY: 'local-test-only' },
       }), timeoutMs: 10_000,
-    }));
+    });
     transports.push(transport);
     return transport;
   };
@@ -84,7 +83,7 @@ test('a new magpie conversation sends and resumes independently of the OpenAI de
   // machine's real Codex home or the production singleton.
   const initialTransport = createTransport();
   const modelProviders = new CodexModelProviderService(initialTransport);
-  const createRuntime = (transport: CodexAppServerConnections) => new CodexAppServerRuntime(transport, settings, 10_000,
+  const createRuntime = (transport: CodexAppServerTransport) => new CodexAppServerRuntime(transport, settings, 10_000,
     () => {}, async () => [], 30_000, { modelProviders });
   const bindings = new Map<string, string>();
   const context: ProviderRuntimeContext = {
@@ -123,7 +122,8 @@ test('a new magpie conversation sends and resumes independently of the OpenAI de
   assert.deepEqual(requests, ['/magpie/responses', '/magpie/responses']);
   assert.equal(runtime.getState('magpie').activeModelSelection?.modelProvider, 'magpie');
   assert.equal(defaultThread.modelProvider, 'openai');
-  assert.notEqual(runtime.getState('magpie').diagnostics?.pid, transports[0].statusForThread(defaultThread.thread.id).pid);
+  assert.equal(runtime.getState('magpie').diagnostics?.pid, transports[0].status.pid,
+    'both configured services share one host process');
 
   // Discard both process and routing state; persisted conversation settings and
   // native history must still select their services after a backend restart.
@@ -176,10 +176,9 @@ test('pinned Codex preserves model services across switching, forking, and indep
   // CI normally uses the package-pinned CLI. An explicit test-only binary lets
   // a developer validate that same release without replacing a local launcher.
   const binary = process.env.CLOUDCLI_CODEX_TEST_BINARY;
-  const transport = new CodexAppServerConnections((modelProvider) => new CodexAppServerTransport({ spawn: () => spawn(binary || process.execPath,
-    [...(binary ? [] : [APP_SERVER_COMPAT_LAUNCHER]), 'app-server', '-c', 'thread_unload_delay_secs=0', '-c', 'features.goals=false',
-      ...(modelProvider ? ['-c', `model_provider=${JSON.stringify(modelProvider)}`] : [])],
-    { cwd: root, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, CODEX_HOME: root } }), timeoutMs: 10_000 }));
+  const transport = new CodexAppServerTransport({ spawn: () => spawn(binary || process.execPath,
+    [...(binary ? [] : [APP_SERVER_COMPAT_LAUNCHER]), 'app-server', '-c', 'thread_unload_delay_secs=0', '-c', 'features.goals=false'],
+    { cwd: root, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, CODEX_HOME: root } }), timeoutMs: 10_000 });
   const previousDatabasePath = process.env.DATABASE_PATH;
   closeConnection();
   process.env.DATABASE_PATH = path.join(root, 'cloudcli.db');
@@ -189,7 +188,11 @@ test('pinned Codex preserves model services across switching, forking, and indep
     sessionRuntimeDb.update(id, { runtime: 'app-server' });
   }
   // The production fork client shares this same isolated native process.
-  t.mock.method(codexAppServerTransport, 'request', (method: string, params: unknown) => transport.request(method, params));
+  const bridgeCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  t.mock.method(codexAppServerTransport, 'request', (method: string, params: unknown) => {
+    bridgeCalls.push({ method, params: params as Record<string, unknown> });
+    return transport.request(method, params);
+  });
   // The fork client waits for `thread/closed` on this transport; forward the
   // isolated process's notifications so that confirmation is observed here too.
   t.mock.method(codexAppServerTransport, 'onNotification', (listener: Parameters<typeof transport.onNotification>[0]) => transport.onNotification(listener));
@@ -232,7 +235,7 @@ test('pinned Codex preserves model services across switching, forking, and indep
     await runtime.run('next-input', { ...options('one'), model: 'stale-queued-model' }, writer('one'), context);
     assert.equal(bindings.get('one'), originalThread);
     assert.equal(runtime.getState('one').activeModelSelection?.modelProvider, 'alpha');
-    assert.equal(runtime.getState('one').diagnostics?.cliVersion, APP_SERVER_COMPAT_CLI_VERSION);
+    assert.equal(runtime.getState('one').diagnostics?.cliVersion, transport.status.cliVersion);
     assert.equal(runtime.getState('two').activeModelSelection?.modelProvider, 'alpha');
     await runtime.run('other-session-again', options('two'), writer('two'), context);
     assert.deepEqual(requests.map((request) => request.url), ['/alpha/responses', '/alpha/responses', '/alpha/responses', '/alpha/responses']);
@@ -286,6 +289,21 @@ test('pinned Codex preserves model services across switching, forking, and indep
     assert.equal(requests[7].url, '/beta/responses');
     assert.equal(transport.status.pid, processId);
     assert.equal(bindings.get('one'), originalThread);
+
+    // Retention's real list/delete RPCs stay provider-agnostic on the same host.
+    assert.equal(transport.status.pid, processId);
+    const listed = await codexAppServer.listThreads(false);
+    assert.ok(listed.threads.some((thread) => thread.id === originalThread), 'alpha thread is listed');
+    assert.ok(listed.threads.some((thread) => thread.id === childThread), 'beta thread is listed');
+    const listCall = bridgeCalls.filter((call) => call.method === 'thread/list').at(-1)!;
+    assert.deepEqual(listCall.params.modelProviders, []);
+    await transport.request('thread/unsubscribe', { threadId: childThread });
+    await codexAppServer.deleteThread(childThread);
+    const deleteCall = bridgeCalls.filter((call) => call.method === 'thread/delete').at(-1)!;
+    assert.deepEqual(deleteCall.params, { threadId: childThread });
+    const afterDelete = await codexAppServer.listThreads(false);
+    assert.equal(afterDelete.threads.some((thread) => thread.id === childThread), false);
+    assert.equal(transport.status.pid, processId);
   } finally {
     finishFirst?.();
     await transport.close(); await runtime.close();

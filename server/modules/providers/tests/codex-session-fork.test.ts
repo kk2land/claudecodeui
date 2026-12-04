@@ -112,16 +112,24 @@ for (const { name, runtime, modelSelection } of [
     t.mock.method(codexAppServerTransport, 'request', async (method: string, params: unknown) => {
       calls.push({ method, params });
       if (method === 'thread/unsubscribe') return { status: 'notLoaded' };
+      if (method === 'thread/read') {
+        return { thread: { id: 'native-source', modelProvider: 'alpha', model: 'native-model' } };
+      }
       return { thread: { id: 'native-fork', path: forkPath },
         ...(inheritedSelection ? { modelProvider: inheritedSelection.modelProvider, model: inheritedSelection.model } : {}) };
     });
 
     const result = await sessionsService.forkSessionById('source', { upToAnchorId: 'turn-b' });
     const inherited = runtime === 'app-server' ? modelSelection : undefined;
+    // Without an explicit app-server selection, the ordinary fork inherits the
+    // source thread's native route instead of the global default.
+    const sourceRoute = inherited ? undefined : { modelProvider: 'alpha', model: 'native-model' };
     assert.deepEqual(calls, [
+      ...(sourceRoute ? [{ method: 'thread/read', params: { threadId: 'native-source' } }] : []),
       { method: 'thread/fork', params: {
         threadId: 'native-source', lastTurnId: 'turn-b', cwd: directory,
         ...(inherited ? { modelProvider: inherited.modelProvider, ...(inherited.model ? { model: inherited.model } : {}) } : {}),
+        ...(sourceRoute ?? {}),
       } },
       // The fork is released before the new app session is published, so its
       // first open is a cold resume that installs its own Worker owner.
