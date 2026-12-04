@@ -108,6 +108,12 @@ type UseChatSessionStateArgs = {
   /** Highest live seq observed per session; sent as `lastSeq` on subscribe. */
   lastSeqRef: MutableRefObject<Map<string, number>>;
   executionIdsRef?: MutableRefObject<Map<string, string>>;
+  /**
+   * Sessions whose reconnect `chat.subscribe` is awaiting its ack. An idle ack
+   * for one may mean the run ended during the socket gap, so the realtime
+   * handler settles its buffered text and re-reads the persisted tail.
+   */
+  reconnectRecoverySessionsRef?: MutableRefObject<Set<string>>;
   sessionStore: SessionStore;
 };
 
@@ -209,6 +215,7 @@ export function useChatSessionState({
   statusCheckSentAtRef,
   lastSeqRef,
   executionIdsRef,
+  reconnectRecoverySessionsRef,
   sessionStore,
 }: UseChatSessionStateArgs) {
   const { t } = useTranslation('chat');
@@ -345,6 +352,20 @@ export function useChatSessionState({
   const activeSessionIdRef = useRef(activeSessionId);
   isActiveRef.current = isActive;
   activeSessionIdRef.current = activeSessionId;
+
+  /**
+   * Sessions this browser view has subscribed to and not yet seen finish. A
+   * socket close drops all of them while the UI may only be showing one, so a
+   * reconnect reattaches each from its own cursor. A session that finished
+   * during the gap is still retained here even after the poll drops it: only
+   * an ack can prove it is idle, and the ack needs the re-subscribe first.
+   */
+  const watchedSessionIdsRef = useRef(new Set<string>());
+  /** The socket the last subscription was sent on; null means none, a different one means reconnect. */
+  const lastSubscribedSocketRef = useRef<WebSocket | null>(null);
+  // Fallback for callers that only render chat and have no realtime handler to share with.
+  const localReconnectRecoverySessionsRef = useRef(new Set<string>());
+  const recoverySessionsRef = reconnectRecoverySessionsRef ?? localReconnectRecoverySessionsRef;
 
   const latestRefreshExecutorRef = useRef<(sessionId: string) => Promise<boolean | void>>(
     async () => true,
@@ -688,19 +709,74 @@ export function useChatSessionState({
 
   // Session replay/subscription remains active regardless of which main tab is
   // visible. Only persisted-history HTTP traffic is visibility-gated below.
+  // A subscription on a new socket reattaches every watched session that is
+  // still running (in any provider) from its own `lastSeq`/`executionId`;
+  // switching sessions on the same socket only subscribes the selected one.
+  // The effect keys on the selected session's id, not the sidebar object, so a
+  // list refresh that hands back a new object does not send a second subscribe
+  // or clear a reconnect recovery that is still awaiting its ack.
+  const selectedSessionId = selectedSession?.id ?? null;
   useEffect(() => {
-    if (!selectedSession || !selectedProject || !ws) return;
+    if (!ws) return;
 
-    statusCheckSentAtRef.current.set(selectedSession.id, Date.now());
+    const reconnected = lastSubscribedSocketRef.current !== null && lastSubscribedSocketRef.current !== ws;
+    if (reconnected) {
+      // The socket dropped every subscription. Reattach everything watched
+      // before the gap, even a session the poll has since dropped: it may have
+      // finished without this view seeing its `complete`. Selection may be
+      // empty (a new-chat view), but the background session still needs its
+      // own cursor restored.
+      if (selectedSessionId) watchedSessionIdsRef.current.add(selectedSessionId);
+      const sessionIds = [...watchedSessionIdsRef.current];
+      recoverySessionsRef.current.clear();
+      for (const sessionId of sessionIds) {
+        recoverySessionsRef.current.add(sessionId);
+      }
+      if (sessionIds.length > 0) {
+        const sentAt = Date.now();
+        sendMessage({
+          type: 'chat.subscribe',
+          sessions: sessionIds.map((sessionId) => {
+            statusCheckSentAtRef.current.set(sessionId, sentAt);
+            return {
+              sessionId,
+              lastSeq: lastSeqRef.current.get(sessionId) ?? 0,
+              executionId: executionIdsRef?.current.get(sessionId),
+            };
+          }),
+        });
+      }
+      lastSubscribedSocketRef.current = ws;
+      return;
+    }
+
+    // First connect or a session switch on the same socket: only the selected
+    // session is new, so nothing is subscribed without one. Drop watched
+    // sessions the poll no longer reports as running so a later reconnect
+    // never replays history.
+    for (const sessionId of watchedSessionIdsRef.current) {
+      if (sessionId !== selectedSessionId && !processingSessionsRef.current?.has(sessionId)) {
+        watchedSessionIdsRef.current.delete(sessionId);
+      }
+    }
+    if (!selectedSessionId) {
+      lastSubscribedSocketRef.current = ws;
+      return;
+    }
+    watchedSessionIdsRef.current.add(selectedSessionId);
+    recoverySessionsRef.current.delete(selectedSessionId);
+    const sentAt = Date.now();
     sendMessage({
       type: 'chat.subscribe',
       sessions: [{
-        sessionId: selectedSession.id,
-        lastSeq: lastSeqRef.current.get(selectedSession.id) ?? 0,
-        executionId: executionIdsRef?.current.get(selectedSession.id),
+        sessionId: selectedSessionId,
+        lastSeq: lastSeqRef.current.get(selectedSessionId) ?? 0,
+        executionId: executionIdsRef?.current.get(selectedSessionId),
       }],
     });
-  }, [executionIdsRef, lastSeqRef, selectedProject, selectedSession, sendMessage, statusCheckSentAtRef, ws]);
+    statusCheckSentAtRef.current.set(selectedSessionId, sentAt);
+    lastSubscribedSocketRef.current = ws;
+  }, [executionIdsRef, lastSeqRef, recoverySessionsRef, selectedSessionId, sendMessage, statusCheckSentAtRef, ws]);
 
   // Main session loading effect — store-based.
   //

@@ -54,6 +54,10 @@ export function useSessionOutputStream({
   // Accumulated `stream_delta` text for the current execution, flushed on a timer for speed.
   const accumulatedStreamRef = useRef('');
   const streamTimerRef = useRef<number | null>(null);
+  /** True while a reconnect's replay is awaited, so an idle ack can close the gap it found. */
+  const reconnectPendingRef = useRef(false);
+  /** The connection state this viewer last rendered, to fire only on a reconnect edge. */
+  const lastConnectedRef = useRef(isConnected);
   // Latest pending prompts for the run, replaced by every subscribe ack.
   const [pendingPermissions, setPendingPermissions] = useState<PendingPermissionRequest[]>([]);
   // Whether the last gap-aware refill has finished, so a visible warning can be cleared.
@@ -105,24 +109,24 @@ export function useSessionOutputStream({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
-  // The mount effect above already subscribes; only a later reconnect re-subscribes, so the first
-  // render sends exactly one `chat.subscribe` per viewer.
-  const hasSubscribedRef = useRef(false);
+  // The mount effect above already subscribes; only a lost-then-restored connection re-subscribes,
+  // so the first render and a session switch send exactly one `chat.subscribe` per viewer.
   useEffect(() => {
-    if (!hasSubscribedRef.current) {
-      hasSubscribedRef.current = true;
-      return;
-    }
+    const reconnected = !lastConnectedRef.current && isConnected;
+    lastConnectedRef.current = isConnected;
+    if (!reconnected) return;
     // A reconnect reopened the socket, so live frames stopped and the run moved on without this
     // viewer. Re-subscribing replays from this viewer's watermark.
-    if (!isConnected) return;
+    reconnectPendingRef.current = true;
     requestSubscribe();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isConnected, sessionId]);
+  }, [isConnected]);
 
   // Switching the watched session inside the same hook instance drops the previous session's
-  // prompt banner and replay warning instead of carrying them over.
+  // prompt banner, replay warning and any reconnect recovery still waiting for the old session's
+  // ack instead of carrying them over.
   useEffect(() => {
+    reconnectPendingRef.current = false;
     setPendingPermissions([]);
     setReplayComplete(true);
   }, [sessionId]);
@@ -141,6 +145,19 @@ export function useSessionOutputStream({
         // it is never used as the viewer's position. It only seeds gap detection.
         if (Array.isArray(msg.pendingPermissions)) {
           setPendingPermissions(msg.pendingPermissions as PendingPermissionRequest[]);
+        }
+        if (reconnectPendingRef.current) {
+          reconnectPendingRef.current = false;
+          // The run is still going: the server replays every frame after this viewer's cursor and
+          // the live `complete` settles the stream later.
+          if (msg.isProcessing === true) return;
+          // The run ended while this viewer was disconnected, so no `complete` frame is coming.
+          // Settle the half-finished text and replace it with the persisted transcript.
+          flushStream();
+          accumulatedStreamRef.current = '';
+          storeRef.current.finalizeStreaming(sessionId);
+          setPendingPermissions([]);
+          void storeRef.current.refreshLatestFromServer(sessionId).catch(() => undefined);
         }
         return;
       }

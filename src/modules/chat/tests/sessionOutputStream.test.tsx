@@ -1,6 +1,5 @@
-import { describe, expect, test, vi } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { act, render, waitFor } from '@testing-library/react';
-import { useState } from 'react';
 
 import { useSessionStore } from '@/modules/chat/hooks/useSessionStore';
 import { useSessionOutputStream } from '@/modules/chat/hooks/useSessionOutputStream';
@@ -25,12 +24,13 @@ let historyPage: { messages: unknown[]; total: number; hasMore: boolean } = {
   total: 0,
   hasMore: false,
 };
+const socketState = vi.hoisted(() => ({ connected: true }));
 
 vi.mock('@/shared/context/WebSocketContext', () => ({
   useWebSocket: () => ({
     ws: null,
-    isConnected: true,
-    connectionStatus: 'connected',
+    isConnected: socketState.connected,
+    connectionStatus: socketState.connected ? 'connected' : 'disconnected',
     sendMessage: (message: Record<string, unknown>) => { sent.push(message); },
     subscribe: (listener: Listener) => {
       listeners.add(listener);
@@ -85,6 +85,10 @@ function Viewer({ sessionId }: { sessionId: string }) {
 }
 
 const lastSubscribe = () => sent.filter((message) => message.type === 'chat.subscribe').pop();
+
+beforeEach(() => {
+  socketState.connected = true;
+});
 
 describe('useSessionOutputStream', () => {
   test('a mid-turn open replays from 0 and then appends live text exactly once', async () => {
@@ -220,6 +224,120 @@ describe('useSessionOutputStream', () => {
 
     await waitFor(() => expect(getByTestId('text-session-a').textContent).toContain('新的输出'));
     expect(getByTestId('text-session-a').textContent).toContain('请报告状态');
+  });
+
+  test('an idle ack after reconnect settles the preview and reads the persisted tail', async () => {
+    listeners.clear();
+    sent.length = 0;
+    historyCalls.length = 0;
+    historyPage = { messages: [], total: 0, hasMore: false };
+    const view = render(<Viewer sessionId="session-a" />);
+
+    emit({ sessionId: 'session-a', kind: 'stream_delta', content: 'abc', seq: 1, executionId: 'exec-1' });
+    emit({
+      sessionId: 'session-a', kind: 'permission_request', requestId: 'req-1', toolName: 'Bash',
+      seq: 2, executionId: 'exec-1',
+    });
+    await waitFor(() => expect(view.getByTestId('text-session-a').textContent).toBe('abc'));
+    expect(view.getByTestId('perms-session-a').textContent).toBe('1');
+
+    // The run ended while disconnected: the persisted row completed the text.
+    historyPage = {
+      messages: [
+        { id: 'u1', sessionId: 'session-a', provider: 'codex', timestamp: '2026-06-01T00:00:00.000Z', kind: 'text', role: 'user', content: 'prompt' },
+        { id: 'a1', sessionId: 'session-a', provider: 'codex', timestamp: '2026-06-01T00:00:01.000Z', kind: 'text', role: 'assistant', content: 'abcdef' },
+      ],
+      total: 2,
+      hasMore: false,
+    };
+    const beforeReconnect = historyCalls.length;
+
+    socketState.connected = false;
+    view.rerender(<Viewer sessionId="session-a" />);
+    socketState.connected = true;
+    view.rerender(<Viewer sessionId="session-a" />);
+
+    await waitFor(() => expect(lastSubscribe()).toMatchObject({
+      sessions: [{ sessionId: 'session-a', lastSeq: 2, executionId: 'exec-1' }],
+    }));
+    emit({
+      sessionId: 'session-a', kind: 'chat_subscribed', isProcessing: false,
+      pendingPermissions: [], lastSeq: 2, executionId: 'exec-1',
+    });
+
+    await waitFor(() => expect(view.getByTestId('text-session-a').textContent).toBe('prompt|abcdef'));
+    expect(view.getByTestId('perms-session-a').textContent).toBe('0');
+    expect(historyCalls.length).toBeGreaterThan(beforeReconnect);
+  });
+
+  test('an active ack after reconnect keeps replaying and does not read the tail early', async () => {
+    listeners.clear();
+    sent.length = 0;
+    historyCalls.length = 0;
+    historyPage = { messages: [], total: 0, hasMore: false };
+    const view = render(<Viewer sessionId="session-a" />);
+
+    emit({ sessionId: 'session-a', kind: 'stream_delta', content: 'alpha', seq: 1, executionId: 'exec-1' });
+    await waitFor(() => expect(view.getByTestId('text-session-a').textContent).toBe('alpha'));
+    const beforeReconnect = historyCalls.length;
+
+    socketState.connected = false;
+    view.rerender(<Viewer sessionId="session-a" />);
+    socketState.connected = true;
+    view.rerender(<Viewer sessionId="session-a" />);
+    emit({
+      sessionId: 'session-a', kind: 'chat_subscribed', isProcessing: true,
+      pendingPermissions: [], lastSeq: 1, executionId: 'exec-1',
+    });
+
+    expect(historyCalls.length).toBe(beforeReconnect);
+    emit({ sessionId: 'session-a', kind: 'stream_delta', content: 'beta', seq: 2, executionId: 'exec-1' });
+    await waitFor(() => expect(view.getByTestId('text-session-a').textContent).toBe('alphabeta'));
+
+    historyPage = {
+      messages: [
+        { id: 'u1', sessionId: 'session-a', provider: 'codex', timestamp: '2026-06-01T00:00:00.000Z', kind: 'text', role: 'user', content: 'prompt' },
+        { id: 'a1', sessionId: 'session-a', provider: 'codex', timestamp: '2026-06-01T00:00:01.000Z', kind: 'text', role: 'assistant', content: 'alphabeta' },
+      ],
+      total: 2,
+      hasMore: false,
+    };
+    emit({ sessionId: 'session-a', kind: 'complete', success: true, seq: 3, executionId: 'exec-1' });
+    await waitFor(() => expect(view.getByTestId('text-session-a').textContent).toBe('prompt|alphabeta'));
+  });
+
+  test('switching sessions clears a reconnect recovery still waiting for the old ack', async () => {
+    listeners.clear();
+    sent.length = 0;
+    historyCalls.length = 0;
+    historyPage = { messages: [], total: 0, hasMore: false };
+    const view = render(<Viewer sessionId="session-a" />);
+
+    emit({ sessionId: 'session-a', kind: 'stream_delta', content: 'abc', seq: 1, executionId: 'exec-1' });
+    await waitFor(() => expect(view.getByTestId('text-session-a').textContent).toBe('abc'));
+
+    // Lose and regain the socket, then switch before A's reconnect ack arrives.
+    socketState.connected = false;
+    view.rerender(<Viewer sessionId="session-a" />);
+    socketState.connected = true;
+    view.rerender(<Viewer sessionId="session-a" />);
+    view.rerender(<Viewer sessionId="session-b" />);
+
+    await waitFor(() => expect(lastSubscribe()).toMatchObject({
+      sessions: [{ sessionId: 'session-b', lastSeq: 0 }],
+    }));
+    const bHistoryCalls = () => historyCalls.filter((call) => call.sessionId === 'session-b').length;
+    expect(bHistoryCalls()).toBe(1);
+
+    // B's own idle ack is not A's reconnect recovery, so it must not trigger a
+    // second persisted-tail read or settle A's stream into B's view.
+    emit({
+      sessionId: 'session-b', kind: 'chat_subscribed', isProcessing: false,
+      pendingPermissions: [], lastSeq: 0,
+    });
+
+    await waitFor(() => expect(bHistoryCalls()).toBe(1));
+    expect(view.getByTestId('text-session-b').textContent).toBe('');
   });
 
   test('unmounting removes the viewer’s listener and leaves no shared state behind', async () => {

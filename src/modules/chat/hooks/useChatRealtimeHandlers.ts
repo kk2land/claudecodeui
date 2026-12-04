@@ -50,6 +50,12 @@ type UseChatRealtimeHandlersArgs = {
   executionIdsRef: MutableRefObject<Map<string, string>>;
   /** When each session's `chat.subscribe` was last sent; guards stale idle acks. */
   statusCheckSentAtRef: MutableRefObject<Map<string, number>>;
+  /**
+   * Sessions whose reconnect subscribe is awaiting its ack. Only these idle
+   * acks may settle a run that ended during the socket gap; an ordinary or
+   * stale initial ack must not finalize a stream that is actually running.
+   */
+  reconnectRecoverySessionsRef?: MutableRefObject<Set<string>>;
   onSessionProcessing?: MarkSessionProcessing;
   onSessionIdle?: MarkSessionIdle;
   /** Reports the tasks a session still runs once its turn ends, so it reads as background work rather than idle. */
@@ -93,6 +99,7 @@ export function useChatRealtimeHandlers({
   lastSeqRef,
   executionIdsRef,
   statusCheckSentAtRef,
+  reconnectRecoverySessionsRef,
   onSessionProcessing,
   onSessionIdle,
   onSessionBackground,
@@ -122,6 +129,9 @@ export function useChatRealtimeHandlers({
    */
   const streamTextBySessionRef = useRef(new Map<string, string>());
   const streamTimersBySessionRef = useRef(new Map<string, number>());
+  // Fallback when no session-state owner shares its reconnect evidence.
+  const localReconnectRecoverySessionsRef = useRef(new Set<string>());
+  const recoverySessionsRef = reconnectRecoverySessionsRef ?? localReconnectRecoverySessionsRef;
 
   // Keep the latest pending-permission snapshot available to the websocket
   // listener so back-to-back permission events can dedupe and re-arm the
@@ -185,9 +195,13 @@ export function useChatRealtimeHandlers({
         lastSeqRef.current.set(sid, 0);
       }
       const nativeState = msg.codexState as CodexSessionState | undefined;
+      // Set only when this frame carried an app-server snapshot; an idle ack
+      // must not finalize a stream the native state still reports as running.
+      let nativeBusy: boolean | null = null;
       const reportNativeState = () => {
         if (!sid || !nativeState || nativeState.runtime !== 'app-server') return false;
         const busy = nativeState.goal?.status === 'active' || ['running', 'starting', 'stopping', 'stopFailed'].includes(nativeState.phase);
+        nativeBusy = busy;
         if (busy) onSessionProcessing?.(sid, { statusText: nativeState.phase === 'stopping' ? 'Stopping…' : nativeState.phase === 'stopFailed' ? 'Stop not confirmed' : null, canInterrupt: true });
         else onSessionIdle?.(sid);
         return true;
@@ -298,6 +312,17 @@ export function useChatRealtimeHandlers({
           }
 
           const isViewedSession = sid === activeViewSessionId;
+          const idleAck = nativeBusy === null ? !msg.isProcessing : !nativeBusy;
+          const recovering = recoverySessionsRef.current.delete(sid);
+          if (idleAck && recovering) {
+            // A run that ended while this socket was gone has no `complete`
+            // frame to settle its buffered text. Only a reconnect ack proves
+            // that, so an ordinary or stale ack cannot finalize a new stream.
+            // The persisted tail closes the gap; a background read stays
+            // deferred so a hidden session never forces an eager HTTP fetch.
+            finalizeSessionStream(sid);
+            void requestLatestMessages(sid, isViewedSession && isActiveRef.current);
+          }
           if (isViewedSession && Array.isArray(msg.pendingPermissions)) {
             const nextPendingPermissionRequests = msg.pendingPermissions as PendingPermissionRequest[];
             const hadActionablePermissionRequests = hasActionablePermissionRequests(pendingPermissionRequestsRef.current);
@@ -506,8 +531,14 @@ export function useChatRealtimeHandlers({
           }
 
           if (msg.aborted || msg.stopping || msg.goalActive) {
-            // Abort was requested — the complete event confirms it. No
-            // further UI action is needed beyond clearing the entry above.
+            // Abort was requested — the complete event confirms it. The
+            // persisted tail can hold output the last live frame truncated,
+            // so a foreground Codex Stop reads it like any other finished
+            // turn. The indicator, input and notification branches stay
+            // untouched, and peer providers keep their old behavior.
+            if (msg.aborted && msg.provider === 'codex' && sid && sid === activeViewSessionId) {
+              void requestLatestMessages(sid, isActiveRef.current);
+            }
             break;
           }
 
@@ -634,6 +665,7 @@ export function useChatRealtimeHandlers({
     lastSeqRef,
     executionIdsRef,
     statusCheckSentAtRef,
+    recoverySessionsRef,
     onSessionProcessing,
     onSessionIdle,
     onSessionBackground,

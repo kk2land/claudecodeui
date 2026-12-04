@@ -28,6 +28,13 @@ import type { SessionMessagesRequestOptions } from '@/modules/chat/utils/session
 
 // ─── NormalizedMessage (mirrors server/adapters/types.js) ────────────────────
 
+/**
+ * Local id prefix for the assistant row `finalizeStreaming` produces. A run
+ * stopped mid-frame can leave a truncated preview while the persisted row
+ * holds the full reply, so a tail refresh may replace this row by a longer
+ * prefix match. The marker lives only in this store, never on the wire.
+ */
+const PROVISIONAL_TEXT_ROW_ID_PREFIX = '__provisional_text_';
 
 // ─── Per-session slot ────────────────────────────────────────────────────────
 
@@ -248,6 +255,7 @@ function isAssistantTextEchoedInSameTurnOnServer(
   message: NormalizedMessage,
   serverMessages: NormalizedMessage[],
   realtimeMessages: NormalizedMessage[],
+  allowLongerPrefix = false,
 ): boolean {
   const assistantText = (message.content || '').trim();
   if (!assistantText) {
@@ -262,11 +270,20 @@ function isAssistantTextEchoedInSameTurnOnServer(
 
   return serverMessages
     .slice(turnRange.start + 1, turnRange.end)
-    .some((serverMessage) =>
-      serverMessage.kind === 'text'
-      && serverMessage.role === 'assistant'
-      && (serverMessage.content || '').trim() === assistantText,
-    );
+    .some((serverMessage) => {
+      if (serverMessage.kind !== 'text' || serverMessage.role !== 'assistant') {
+        return false;
+      }
+      const persisted = (serverMessage.content || '').trim();
+      if (persisted === assistantText) {
+        return true;
+      }
+      // Only a provisional row may be a truncated preview of a longer
+      // persisted reply. Every other row keeps the exact-text merge rule.
+      return allowLongerPrefix
+        && persisted.length > assistantText.length
+        && persisted.startsWith(assistantText);
+    });
 }
 
 /**
@@ -341,7 +358,14 @@ function pruneRealtimeSupersededByServer(
     }
 
     if (message.kind === 'text' && message.role === 'assistant') {
-      if (isAssistantTextEchoedInSameTurnOnServer(message, serverMessages, realtimeMessages)) {
+      // Only rows marked provisional may be replaced by a longer persisted
+      // prefix; ordinary live rows keep the exact-text merge rule.
+      if (isAssistantTextEchoedInSameTurnOnServer(
+        message,
+        serverMessages,
+        realtimeMessages,
+        message.id.startsWith(PROVISIONAL_TEXT_ROW_ID_PREFIX),
+      )) {
         return false;
       }
       return true;
@@ -989,10 +1013,11 @@ export function useSessionStore() {
     const idx = slot.realtimeMessages.findIndex(m => m.id === streamId);
     if (idx >= 0) {
       const stream = slot.realtimeMessages[idx];
+      const finalizedId = `${PROVISIONAL_TEXT_ROW_ID_PREFIX}${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       slot.realtimeMessages = [...slot.realtimeMessages];
       slot.realtimeMessages[idx] = {
         ...stream,
-        id: `text_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        id: finalizedId,
         kind: 'text',
         role: 'assistant',
       };

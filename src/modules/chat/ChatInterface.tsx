@@ -110,6 +110,10 @@ function ChatInterface({
   const lastSeqRef = useRef(new Map<string, number>());
   // A replay cursor is valid only for its execution, including native goal continuations.
   const executionIdsRef = useRef(new Map<string, string>());
+  // Sessions re-subscribed after a socket reconnect whose ack may need to
+  // settle a run that ended during the gap. Filled by the session-state
+  // reconnect and consumed by the realtime handler.
+  const reconnectRecoverySessionsRef = useRef(new Set<string>());
 
   const resetStreamingState = useCallback(() => {
     if (streamTimerRef.current) {
@@ -165,6 +169,7 @@ function ChatInterface({
     statusCheckSentAtRef,
     lastSeqRef,
     executionIdsRef,
+    reconnectRecoverySessionsRef,
     sessionStore,
   });
 
@@ -531,22 +536,12 @@ function ChatInterface({
   });
 
   // On WebSocket reconnect, request a bounded persisted-tail sync (deferred
-  // while Chat is hidden), then re-subscribe — the
-  // `chat_subscribed` ack restores or clears the activity indicator, replays
-  // missed live events, and re-attaches a still-running stream to this socket.
+  // while Chat is hidden). The session-state effect owns re-subscription, so
+  // this never sends a second `chat.subscribe` for the selected session.
   const handleWebSocketReconnect = useCallback(async () => {
     if (!selectedProject || !selectedSession) return;
     await requestLatestMessages(selectedSession.id, isActive);
-    statusCheckSentAtRef.current.set(selectedSession.id, Date.now());
-    sendMessage({
-      type: 'chat.subscribe',
-      sessions: [{
-        sessionId: selectedSession.id,
-        lastSeq: lastSeqRef.current.get(selectedSession.id) ?? 0,
-        executionId: executionIdsRef.current.get(selectedSession.id),
-      }],
-    });
-  }, [isActive, requestLatestMessages, selectedProject, selectedSession, sendMessage]);
+  }, [isActive, requestLatestMessages, selectedProject, selectedSession]);
 
   useChatRealtimeHandlers({
     isActive,
@@ -562,6 +557,7 @@ function ChatInterface({
     lastSeqRef,
     executionIdsRef,
     statusCheckSentAtRef,
+    reconnectRecoverySessionsRef,
     onSessionProcessing,
     onSessionIdle,
     onSessionBackground,
