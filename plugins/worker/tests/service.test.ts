@@ -527,6 +527,47 @@ test("Pi ignores removed environment model settings", async (t) => {
   assert.doesNotMatch(secondSpec, /changed-provider/);
 });
 
+test("Pi names the launched child from CLOUDCLI_USER and defaults when unset or empty", async (t) => {
+  for (const [label, user, expected] of [
+    ["set", "alice", "cloudcli-pi-alice"],
+    ["unset", undefined, "cloudcli-pi"],
+    ["empty", "", "cloudcli-pi"],
+  ] as const) {
+    const root = temporaryRoot(`worker-pi-agent-name-${label}-`);
+    const envFile = path.join(root, "pi-env.json");
+    const extraEnv: Record<string, string> = { TEST_PI_ENV_FILE: envFile };
+    if (user !== undefined) extraEnv.CLOUDCLI_USER = user;
+    const { service, env } = createService(t, root, extraEnv);
+
+    const started = await service.start(
+      "owner-1",
+      startInput({ type: "pi", requestId: `pi-agent-name-${label}` }),
+    );
+    await waitStatus(service, started.worker.id, ["completed"]);
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(envFile, "utf8")),
+      { PI_MAGPIE_AGENT_NAME: expected },
+      label,
+    );
+
+    if (label === "set") {
+      const resumeEnvFile = path.join(root, "pi-resume-env.json");
+      env.TEST_PI_ENV_FILE = resumeEnvFile;
+      await service.resume("owner-1", {
+        workerId: started.worker.id,
+        prompt: "resume",
+        requestId: "pi-agent-name-resume",
+      });
+      await waitStatus(service, started.worker.id, ["completed"]);
+      assert.deepEqual(
+        JSON.parse(fs.readFileSync(resumeEnvFile, "utf8")),
+        { PI_MAGPIE_AGENT_NAME: expected },
+        "resume",
+      );
+    }
+  }
+});
+
 test("guardian keeps a multibyte JSON line intact across stdout chunks", async (t) => {
   const root = temporaryRoot("worker-split-utf8-");
   const { service } = createService(t, root, { TEST_SCENARIO: "splitutf8" });

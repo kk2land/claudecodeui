@@ -16,6 +16,9 @@ import type {
   WorkerSettingsInput,
   WorkerCancelInput,
   WorkerStateQuery,
+  WorkerSharedProcessSnapshot,
+  WorkerSharedProcessStopInput,
+  WorkerSharedProcessStopResult,
   WorkerTaskDetail,
   WorkerTaskSummary,
 } from "../shared/contracts.js";
@@ -175,6 +178,11 @@ export function workerApi(host: WorkerHost) {
     /** Immediately triggers `agy -p /usage --output-format json` and returns updated quota. */
     refreshAgyQuota: () =>
       request<AgyQuotaSnapshot>("POST", "/quota/agy/refresh"),
+    /** Current native PIDs of the two fixed shared engines; never starts one. */
+    processes: () => request<WorkerSharedProcessSnapshot>("GET", "/processes"),
+    /** Stops one shared engine by its expected native PID; requires confirmed group exit. */
+    stopProcess: (input: WorkerSharedProcessStopInput) =>
+      request<WorkerSharedProcessStopResult>("POST", "/processes/stop", input),
     /** Host-published project catalog for the Worker project blacklist. */
     projects: () => request<WorkerProjectCatalog>("GET", "/projects"),
     saveSettings: (input: WorkerSettingsInput) =>

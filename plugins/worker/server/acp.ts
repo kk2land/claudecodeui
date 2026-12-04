@@ -832,6 +832,7 @@ export class AcpConnection {
   private readonly closeTimeoutMs: number;
   private readonly detached: boolean;
   private readonly reaper: ((options?: { graceMs?: number; termMs?: number; killMs?: number }) => Promise<boolean>) | null;
+  private readonly nativePidSource: (() => number | null) | null;
   private shuttingDown = false;
   private reapPromise: Promise<boolean> | null = null;
   private reapResult: boolean | null = null;
@@ -845,11 +846,13 @@ export class AcpConnection {
       closeTimeoutMs?: number;
       detached?: boolean;
       reaper?: (options?: { graceMs?: number; termMs?: number; killMs?: number }) => Promise<boolean>;
+      nativePid?: () => number | null;
     } = {},
   ) {
     this.closeTimeoutMs = options.closeTimeoutMs ?? 2000;
     this.detached = options.detached ?? false;
     this.reaper = options.reaper ?? null;
+    this.nativePidSource = options.nativePid ?? null;
 
     client.onFailure((failure) => {
       for (const session of [...this.sessions.values()]) {
@@ -878,6 +881,7 @@ export class AcpConnection {
       detached?: boolean;
       onExit?: (failure: AcpTransportFailure) => void;
       reaper?: (options?: { graceMs?: number; termMs?: number; killMs?: number }) => Promise<boolean>;
+      nativePid?: () => number | null;
     },
   ): Promise<AcpConnection> {
     const client = new AcpClient(child, {
@@ -897,6 +901,7 @@ export class AcpConnection {
       closeTimeoutMs: options.closeTimeoutMs,
       detached: options.detached,
       reaper: options.reaper,
+      nativePid: options.nativePid,
     });
   }
 
@@ -936,6 +941,11 @@ export class AcpConnection {
 
   get activeSessionCount(): number {
     return this.sessions.size;
+  }
+
+  /** Native engine PID reported by the guardian, or null until its `started` message arrives. */
+  get nativePid(): number | null {
+    return this.nativePidSource?.() ?? null;
   }
 
   /**
@@ -1410,6 +1420,38 @@ export type LazyProcessHooks<Connection> = {
   /** Reaps a connection that reported its own failure; resolves false when exit is unconfirmed. */
   reap: (connection: Connection) => Promise<boolean>;
   shutdown: (connection: Connection, options?: { timeoutMs?: number }) => Promise<boolean>;
+  /** Native engine PID for display and stale-PID checks; never the guardian PID. */
+  nativePid?: (connection: Connection) => number | null;
+};
+
+/** Public lifecycle view of one lazy shared process slot. */
+export type LazyProcessStatus = {
+  state: "running" | "starting" | "stopping" | "unconfirmed" | "stopped";
+  pid: number | null;
+  error: string | null;
+};
+
+/**
+ * Guarded handle for the exact startup attempt that is still completing `initialize`.
+ * The PID is the native engine PID, never the guardian PID; `stop` ends that same group.
+ */
+export type LazyProcessStartupHandle = {
+  nativePid: () => number | null;
+  stop: (options?: { timeoutMs?: number }) => Promise<boolean>;
+};
+
+/** Registers a startup guarded handle on the in-flight attempt before its handshake begins. */
+export type LazyProcessRegister = (handle: LazyProcessStartupHandle) => void;
+
+/** Result of a stop selected by the expected native PID; `matched` distinguishes stale input. */
+export type LazyProcessStopResult = {
+  matched: boolean;
+  confirmed: boolean;
+};
+
+type StartupAttempt = {
+  handle: LazyProcessStartupHandle | null;
+  fenced: boolean;
 };
 
 /**
@@ -1421,21 +1463,35 @@ export type LazyProcessHooks<Connection> = {
 export class LazyProcess<Connection> {
   private connection: Connection | null = null;
   private starting: Promise<Connection> | null = null;
+  /** The startup attempt behind `starting`; it owns the pre-initialize guarded handle. */
+  private startup: StartupAttempt | null = null;
   private draining: Promise<boolean> | null = null;
+  private drainingPid: number | null = null;
+  private drainError: string | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   /** When the current idle window began; null while occupied, starting, or draining. */
   private idleSince: number | null = null;
   private activeTasks = 0;
   private idleTimeoutMs: number;
   private closed = false;
-  private readonly messages: { closed: string; draining: string; startingClosed: string };
+  private readonly messages: {
+    closed: string;
+    draining: string;
+    startingClosed: string;
+    startupStopped: string;
+  };
 
   constructor(
-    private readonly factory: () => Promise<Connection>,
+    private readonly factory: (register: LazyProcessRegister) => Promise<Connection>,
     private readonly hooks: LazyProcessHooks<Connection>,
     options: {
       idleTimeoutMs?: number;
-      messages?: { closed?: string; draining?: string; startingClosed?: string };
+      messages?: {
+        closed?: string;
+        draining?: string;
+        startingClosed?: string;
+        startupStopped?: string;
+      };
     } = {},
   ) {
     this.idleTimeoutMs = options.idleTimeoutMs ?? 300_000;
@@ -1446,6 +1502,8 @@ export class LazyProcess<Connection> {
         "上一个 ACP 进程未能确认退出，拒绝启动新进程",
       startingClosed:
         options.messages?.startingClosed ?? "LazyAcpProcess 在初始化期间已关闭",
+      startupStopped:
+        options.messages?.startupStopped ?? "本次启动已被停止，忽略迟到的握手",
     };
   }
 
@@ -1464,6 +1522,34 @@ export class LazyProcess<Connection> {
     return this.activeTasks > 0;
   }
 
+  /** Reads lifecycle state without spawning; `error` is set only for an unconfirmed stop. */
+  get status(): LazyProcessStatus {
+    if (this.connection && this.hooks.alive(this.connection)) {
+      return {
+        state: "running",
+        pid: this.hooks.nativePid?.(this.connection) ?? null,
+        error: null,
+      };
+    }
+    // A registered startup handle proves the guardian has spawned the native engine; report its
+    // real PID even while `initialize` is still unanswered.
+    if (this.startup?.handle)
+      return {
+        state: "starting",
+        pid: this.startup.handle.nativePid(),
+        error: null,
+      };
+    if (this.draining) {
+      return {
+        state: this.drainError ? "unconfirmed" : "stopping",
+        pid: this.drainingPid,
+        error: this.drainError,
+      };
+    }
+    if (this.starting) return { state: "starting", pid: null, error: null };
+    return { state: "stopped", pid: null, error: null };
+  }
+
   /** Returns the live initialized connection, waiting for any prior broken process to exit first. */
   acquire(): Promise<Connection> {
     if (this.closed) {
@@ -1479,9 +1565,14 @@ export class LazyProcess<Connection> {
     if (this.connection && this.hooks.alive(this.connection))
       return Promise.resolve(this.connection);
     if (this.starting) return this.starting;
-    const starting = (async () => {
+    const startup: StartupAttempt = { handle: null, fenced: false };
+    // Defer the body one microtask so this attempt is published before its factory can register
+    // the guarded startup handle.
+    const starting = Promise.resolve().then(async () => {
       if (this.draining) {
-        const drained = await this.draining;
+        const drain = this.draining;
+        const drained = await drain;
+        this.settleDrain(drain, drained);
         if (this.closed) {
           throw new AcpTransportError({
             kind: "shutdown",
@@ -1499,12 +1590,20 @@ export class LazyProcess<Connection> {
           });
         }
       }
-      const conn = await this.factory();
-      if (this.closed) {
+      const conn = await this.factory((handle) => {
+        // A handle from a fence late handshake or a superseded attempt must never attach to a
+        // newer startup that already owns the slot.
+        if (this.startup === startup && !startup.fenced) startup.handle = handle;
+      });
+      if (startup.fenced || this.closed) {
+        // The guarded stop already ended this exact group. A handshake that resolves afterwards
+        // is fenced: reap its connection evidence but never publish it as the slot's live one.
         await this.hooks.shutdown(conn).catch(() => {});
         throw new AcpTransportError({
           kind: "shutdown",
-          message: this.messages.startingClosed,
+          message: startup.fenced
+            ? this.messages.startupStopped
+            : this.messages.startingClosed,
           exitCode: null,
           signal: null,
         });
@@ -1517,21 +1616,19 @@ export class LazyProcess<Connection> {
         this.connection = null;
         // Reap the failed process group (critical for stdout_closed/protocol_error where the
         // old PID may still be alive) before any subsequent acquire() spawns a replacement.
-        const drain = (this.draining ?? Promise.resolve(true)).then(async (prev) => {
-          const reaped = await this.hooks.reap(conn);
-          return prev && reaped;
-        });
-        this.draining = drain;
-        void drain.then((reaped) => {
-          // Keep an unconfirmed drain visible so acquire() refuses to spawn over a live old PID.
-          if (this.draining === drain && reaped) this.draining = null;
-        });
+        void this.drain(this.hooks.nativePid?.(conn) ?? null, () =>
+          this.hooks.reap(conn),
+        );
       });
       return conn;
-    })().finally(() => {
-      if (this.starting === starting) this.starting = null;
+    }).finally(() => {
+      if (this.starting === starting) {
+        this.starting = null;
+        if (this.startup === startup) this.startup = null;
+      }
     });
     this.starting = starting;
+    this.startup = startup;
     return starting;
   }
 
@@ -1575,6 +1672,18 @@ export class LazyProcess<Connection> {
     }
   }
 
+  /** Keeps a failed drain blocked while releasing a confirmed group for lazy reuse. */
+  private settleDrain(drain: Promise<boolean>, reaped: boolean): void {
+    if (this.draining !== drain) return;
+    if (reaped) {
+      this.draining = null;
+      this.drainingPid = null;
+      this.drainError = null;
+    } else {
+      this.drainError = this.messages.draining;
+    }
+  }
+
   private scheduleIdle(): void {
     if (this.closed || this.activeTasks > 0 || this.idleTimer || !this.connection) return;
     this.idleSince ??= Date.now();
@@ -1593,18 +1702,81 @@ export class LazyProcess<Connection> {
    */
   recycleIdle(): void {
     if (this.closed || this.activeTasks > 0) return;
+    void this.stopRunning();
+  }
+
+  /**
+   * Detaches the live connection synchronously, then awaits its guardian shutdown evidence.
+   * A confirmed exit clears the drain so the slot can lazily spawn again; an unconfirmed exit
+   * keeps the drain (and its error) so `acquire()` refuses to spawn over the old group.
+   */
+  async stopRunning(options?: { timeoutMs?: number }): Promise<boolean> {
     const conn = this.connection;
-    if (!conn) return;
+    if (!conn || !this.hooks.alive(conn)) return false;
     this.connection = null;
-    this.idleSince = null;
+    this.cancelIdle();
+    return this.drain(
+      this.hooks.nativePid?.(conn) ?? null,
+      () => this.hooks.shutdown(conn, options),
+    );
+  }
+
+  /**
+   * Stops the exact process selected by the caller's expected native PID. A running connection
+   * uses its full shutdown path (session cleanup); a startup attempt uses only its guarded
+   * handle so an unanswered `initialize` cannot hold the stop hostage. The PID is never passed
+   * to an OS kill.
+   */
+  async stopExpectedPid(
+    pid: number,
+    options?: { timeoutMs?: number },
+  ): Promise<LazyProcessStopResult> {
+    if (this.connection && this.hooks.alive(this.connection)) {
+      if ((this.hooks.nativePid?.(this.connection) ?? null) !== pid)
+        return { matched: false, confirmed: false };
+      return { matched: true, confirmed: await this.stopRunning(options) };
+    }
+    const startup = this.startup;
+    const handle = startup?.handle;
+    if (startup && handle && handle.nativePid() === pid) {
+      return { matched: true, confirmed: await this.stopStarting(startup, handle, options) };
+    }
+    if (this.draining && this.drainingPid === pid)
+      return { matched: true, confirmed: false };
+    return { matched: false, confirmed: false };
+  }
+
+  /** Detaches one in-flight startup and stops its guarded group without awaiting the handshake. */
+  private async stopStarting(
+    startup: StartupAttempt,
+    handle: LazyProcessStartupHandle,
+    options?: { timeoutMs?: number },
+  ): Promise<boolean> {
+    startup.fenced = true;
+    if (this.startup === startup) this.startup = null;
+    // New acquisitions must wait on the drain below instead of joining a handshake being fenced.
+    const starting = this.starting;
+    this.starting = null;
+    if (starting) void starting.catch(() => {});
+    return this.drain(handle.nativePid(), () => handle.stop(options));
+  }
+
+  /**
+   * Serializes one group stop behind any earlier drain and retains the native PID until the
+   * guardian confirms group exit. A confirmed drain clears the PID so lazy replacement is safe.
+   */
+  private drain(
+    pid: number | null,
+    stop: () => Promise<boolean>,
+  ): Promise<boolean> {
+    this.drainingPid = pid;
     const drain = (this.draining ?? Promise.resolve(true)).then(async (prev) => {
-      const reaped = await this.hooks.shutdown(conn);
+      const reaped = await stop();
       return prev && reaped;
     });
     this.draining = drain;
-    void drain.then((reaped) => {
-      if (this.draining === drain && reaped) this.draining = null;
-    });
+    void drain.then((reaped) => this.settleDrain(drain, reaped));
+    return drain;
   }
 
   /** Shuts down the shared process and waits for any draining cleanup; safe no-op if never acquired. */
@@ -1635,7 +1807,7 @@ export class LazyProcess<Connection> {
 /** Shared ACP process slot: existing agy/Pi behavior, now expressed through `LazyProcess`. */
 export class LazyAcpProcess extends LazyProcess<AcpConnection> {
   constructor(
-    factory: () => Promise<AcpConnection>,
+    factory: (register: LazyProcessRegister) => Promise<AcpConnection>,
     options: { idleTimeoutMs?: number } = {},
   ) {
     super(
@@ -1646,6 +1818,7 @@ export class LazyAcpProcess extends LazyProcess<AcpConnection> {
         reap: (connection) =>
           connection.reap({ graceMs: 150, termMs: 1500, killMs: 2000 }),
         shutdown: (connection, shutdownOptions) => connection.shutdown(shutdownOptions),
+        nativePid: (connection) => connection.nativePid,
       },
       options,
     );

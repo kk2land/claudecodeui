@@ -16,6 +16,10 @@ if (bootLog) {
       pid: process.pid,
       argv: process.argv.slice(2),
       codexHome: process.env.CODEX_HOME ?? null,
+      path: process.env.PATH ?? null,
+      managedByNpm: process.env.CODEX_MANAGED_BY_NPM ?? null,
+      managedByPnpm: process.env.CODEX_MANAGED_BY_PNPM ?? null,
+      managedPackageRoot: process.env.CODEX_MANAGED_PACKAGE_ROOT ?? null,
     }) + "\n",
   );
 }

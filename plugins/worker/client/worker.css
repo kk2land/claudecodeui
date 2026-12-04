@@ -777,7 +777,7 @@
   min-width: 0;
 }
 .worker-settings-block > label,
-.worker-settings-split > label {
+.worker-idle-timeout > label {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 5px;
@@ -806,8 +806,47 @@
   gap: 12px 24px;
   min-width: 0;
 }
-.worker-settings-split > label {
+.worker-idle-timeout {
   flex: 0 1 320px;
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+  align-content: start;
+}
+.worker-process-controls {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  min-width: 0;
+}
+.worker-process-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.worker-process-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.worker-process-state {
+  color: var(--worker-muted-fg, var(--worker-muted));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.worker-process-running {
+  color: inherit;
+}
+.worker-process-row > small {
+  grid-column: 1 / -1;
+  margin-top: 0;
+}
+.worker-plugin .worker-process-row > button {
+  padding: 2px 8px;
+  min-height: 24px;
+  font-size: 12px;
 }
 .worker-agy-quota {
   flex: 1 1 280px;

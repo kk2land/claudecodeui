@@ -869,6 +869,57 @@ export type AgyQuotaSnapshot = {
   error: string | null;
 };
 
+//----------------- SHARED PROCESS CONTROLS ------------
+
+/** The two fixed shared native engines whose process groups the settings UI may stop. */
+export const WORKER_SHARED_PROCESS_ENGINES = ["agy-acp", "codex-magpie"] as const;
+export type WorkerSharedProcessEngine =
+  (typeof WORKER_SHARED_PROCESS_ENGINES)[number];
+
+/** User-facing names for each fixed engine. */
+export const WORKER_SHARED_PROCESS_LABELS: Record<
+  WorkerSharedProcessEngine,
+  string
+> = {
+  "agy-acp": "AGY ACP",
+  "codex-magpie": "Codex Magpie app-server",
+};
+
+/**
+ * One shared process's current lifecycle. `pid` is the native engine PID reported by the
+ * guardian's `started` IPC message, never the guardian PID. `error` is set for unconfirmed
+ * shutdowns so the UI cannot present a failed stop as success.
+ */
+export type WorkerSharedProcessStatus = {
+  engine: WorkerSharedProcessEngine;
+  label: string;
+  state: "running" | "starting" | "stopping" | "unconfirmed" | "stopped";
+  pid: number | null;
+  error: string | null;
+};
+
+/** `GET /processes`: both fixed engines, running or not, without spawning anything. */
+export type WorkerSharedProcessSnapshot = {
+  processes: WorkerSharedProcessStatus[];
+};
+
+/**
+ * `POST /processes/stop`: the engine plus the exact native PID the user saw. A mismatched PID
+ * is stale and is rejected before any shutdown.
+ */
+export type WorkerSharedProcessStopInput = {
+  engine: WorkerSharedProcessEngine;
+  pid: number;
+};
+
+/** Result of one stop attempt; `stopped` is true only after confirmed group exit. */
+export type WorkerSharedProcessStopResult = {
+  engine: WorkerSharedProcessEngine;
+  pid: number;
+  stopped: boolean;
+  process: WorkerSharedProcessStatus;
+};
+
 /**
  * Optional authenticated host catalog capabilities. The Worker client adds these as optional
  * `models` / `codexModelProviders` / `codexModelProviderModels` members of `WorkerHost` in

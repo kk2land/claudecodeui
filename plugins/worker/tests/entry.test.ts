@@ -180,6 +180,52 @@ process.stdout.write(JSON.stringify({
   assert.equal(quotaRefresh.status, 200);
   const refreshBody = (await quotaRefresh.json()) as { status: string };
   assert.equal(refreshBody.status, "ready");
+  const unauthenticatedProcesses = await fetch(base + "/processes");
+  assert.equal(unauthenticatedProcesses.status, 401);
+  const wrongProcesses = await fetch(base + "/processes", {
+    headers: { authorization: "Bearer owner-token" },
+  });
+  assert.equal(wrongProcesses.status, 401);
+  const processes = await fetch(base + "/processes", {
+    headers: { authorization: "Bearer ui-token" },
+  });
+  assert.equal(processes.status, 200);
+  const processBody = (await processes.json()) as {
+    processes: Array<{ engine: string; state: string; pid: number | null }>;
+  };
+  assert.deepEqual(
+    processBody.processes.map((process) => [
+      process.engine,
+      process.state,
+      process.pid,
+    ]),
+    [
+      ["agy-acp", "stopped", null],
+      ["codex-magpie", "stopped", null],
+    ],
+  );
+  const invalidEngine = await fetch(base + "/processes/stop", {
+    method: "POST",
+    headers: {
+      authorization: "Bearer ui-token",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ engine: "pi", pid: 1 }),
+  });
+  assert.equal(invalidEngine.status, 400);
+  assert.equal(
+    ((await invalidEngine.json()) as { error: { code: string } }).error.code,
+    "INVALID_INPUT",
+  );
+  const invalidPid = await fetch(base + "/processes/stop", {
+    method: "POST",
+    headers: {
+      authorization: "Bearer ui-token",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ engine: "agy-acp", pid: 0 }),
+  });
+  assert.equal(invalidPid.status, 400);
   const unauthenticatedInput = await fetch(
     base + "/workers/missing/input?runId=run-1",
   );

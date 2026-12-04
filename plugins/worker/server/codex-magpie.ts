@@ -62,10 +62,13 @@ export type CodexMagpieRunResult = { finished: boolean; error: string | null };
 
 /** Optional timing knobs; the worker run service normally uses the defaults. */
 export type CodexMagpieOptions = {
+  clientName?: string;
   requestTimeoutMs?: number;
   turnStartTimeoutMs?: number;
   interruptGraceMs?: number;
   releaseTimeoutMs?: number;
+  /** Native app-server PID reported by the guardian's `started` IPC message. */
+  nativePid?: () => number | null;
 };
 
 type PendingRequest = {
@@ -213,6 +216,7 @@ function turnError(turn: JsonRecord | null): string | null {
 export class CodexMagpieProcess {
   private readonly child: ChildProcess;
   private readonly reaper: () => Promise<boolean>;
+  private readonly nativePidSource: (() => number | null) | null;
   private readonly requestTimeoutMs: number;
   private readonly turnStartTimeoutMs: number;
   private readonly interruptGraceMs: number;
@@ -236,6 +240,7 @@ export class CodexMagpieProcess {
   ) {
     this.child = child;
     this.reaper = reap;
+    this.nativePidSource = options.nativePid ?? null;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.turnStartTimeoutMs = options.turnStartTimeoutMs ?? DEFAULT_TURN_START_TIMEOUT_MS;
     this.interruptGraceMs = options.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
@@ -258,7 +263,11 @@ export class CodexMagpieProcess {
       await connection.request(
         "initialize",
         {
-          clientInfo: { name: "cloudcli-worker", title: "CloudCLI Worker", version: "1.0.0" },
+          clientInfo: {
+            name: options.clientName ?? "cloudcli-codex",
+            title: "CloudCLI Worker",
+            version: "1.0.0",
+          },
           capabilities: { experimentalApi: true, requestAttestation: false },
         },
         options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
@@ -275,6 +284,11 @@ export class CodexMagpieProcess {
   /** True while the stdio connection is usable; false after exit, protocol death, or reap. */
   get alive(): boolean {
     return this.isAlive;
+  }
+
+  /** Native app-server PID reported by the guardian, or null until its `started` message arrives. */
+  get nativePid(): number | null {
+    return this.nativePidSource?.() ?? null;
   }
 
   /** Registers a connection failure listener; returns an unsubscribe function. */

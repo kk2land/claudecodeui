@@ -43,6 +43,14 @@ emit({ type: "tool_execution_start", toolName: "read", toolCallId: "c1" });
 if (process.env.TEST_ENV_FILE) {
   fs.writeFileSync(process.env.TEST_ENV_FILE, String(process.env.OPENAI_API_KEY ?? ""));
 }
+if (process.env.TEST_PI_ENV_FILE) {
+  fs.writeFileSync(
+    process.env.TEST_PI_ENV_FILE,
+    JSON.stringify({
+      PI_MAGPIE_AGENT_NAME: process.env.PI_MAGPIE_AGENT_NAME ?? null,
+    }),
+  );
+}
 if (process.env.TEST_CLI_PID_FILE) {
   fs.writeFileSync(process.env.TEST_CLI_PID_FILE, String(process.pid));
 }

@@ -146,6 +146,18 @@ app.post(
 );
 
 app.get(
+  "/processes",
+  uiOnly,
+  route(() => service.sharedProcesses()),
+);
+
+app.post(
+  "/processes/stop",
+  uiOnly,
+  route((req) => service.stopSharedProcess(req.body)),
+);
+
+app.get(
   "/catalog/pi",
   uiOnly,
   route(() => service.piCatalog()),

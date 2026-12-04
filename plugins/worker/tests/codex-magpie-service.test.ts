@@ -154,16 +154,46 @@ test("codex-magpie launches a dedicated app-server with fixed argv and run-scope
   });
 
   const initialize = methodCalls(logFile, "initialize")[0]!;
-  assert.equal(
-    (initialize.params as { capabilities: { experimentalApi: boolean } }).capabilities
-      .experimentalApi,
-    true,
-  );
+  const initializeParams = initialize.params as {
+    capabilities: { experimentalApi: boolean };
+    clientInfo: { name: string; title: string; version: string };
+  };
+  assert.equal(initializeParams.capabilities.experimentalApi, true);
+  assert.deepEqual(initializeParams.clientInfo, {
+    name: "cloudcli-codex",
+    title: "CloudCLI Worker",
+    version: "1.0.0",
+  });
   const start = methodCalls(logFile, "thread/start")[0]!;
   assert.equal((start.params as Record<string, unknown>).threadSource, "cloudcli_worker_codex_magpie");
   const turn = methodCalls(logFile, "turn/start")[0]!;
   assert.equal((turn.params as Record<string, unknown>).threadId, "thread-1");
   assert.equal(evidenceFor(data, worker.id, run).sessionClosed, true);
+});
+
+test("codex-magpie names initialize from CLOUDCLI_USER and defaults when empty", async (t) => {
+  for (const [label, user, expected] of [
+    ["set", "alice", "cloudcli-codex-alice"],
+    ["empty", "", "cloudcli-codex"],
+  ] as const) {
+    const root = temporaryRoot(`worker-magpie-user-${label}-`);
+    const logFile = path.join(root, "app-server.log");
+    const { service } = createService(t, root, {
+      TEST_LOG: logFile,
+      CLOUDCLI_USER: user,
+    });
+    settingsWithMagpie(service);
+    const started = await service.start(
+      "owner-1",
+      startInput({ type: "codex-magpie", requestId: `magpie-user-${label}` }),
+    );
+    await waitStatus(service, started.worker.id, ["completed"], 15000);
+    const initialize = methodCalls(logFile, "initialize")[0]!;
+    assert.equal(
+      (initialize.params as { clientInfo: { name: string } }).clientInfo.name,
+      expected,
+    );
+  }
 });
 
 test("codex-magpie rejects a thread it did not create and never starts a turn", async (t) => {

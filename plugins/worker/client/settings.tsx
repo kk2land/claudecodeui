@@ -23,6 +23,9 @@ import type {
   WorkerSettings,
   WorkerSettingsUpdate,
   WorkerProjectCatalog,
+  WorkerSharedProcessEngine,
+  WorkerSharedProcessSnapshot,
+  WorkerSharedProcessStatus,
   WorkerTaskRole,
   SupportedWorkerType,
 } from "../shared/contracts.js";
@@ -55,6 +58,21 @@ const WORKER_TYPES: SupportedWorkerType[] = [
   "agy",
 ];
 const AGY_QUOTA_REFRESH_POLL_MS = 5 * 60 * 1000;
+const SHARED_PROCESS_REFRESH_POLL_MS = 10_000;
+
+function sharedProcessStateLabel(process: WorkerSharedProcessStatus): string {
+  const pid = process.pid ? "PID " + process.pid : "";
+  if (process.state === "running") return pid || "运行中";
+  const state =
+    process.state === "starting"
+      ? "启动中…"
+      : process.state === "stopping"
+        ? "停止中…"
+        : process.state === "unconfirmed"
+          ? "退出未确认"
+          : "未运行";
+  return pid ? pid + " · " + state : state;
+}
 
 function quotaWindowLabel(bucket: AgyQuotaBucket): string {
   if (bucket.window === "5h") return "5 小时";
@@ -327,6 +345,22 @@ export function SettingsView({
   const agyQuotaMounted = useRef(true);
   const agyQuotaSeq = useRef(0);
   const agyQuotaManualInFlight = useRef(false);
+  const [sharedProcesses, setSharedProcesses] =
+    useState<WorkerSharedProcessSnapshot | null>(null);
+  const [sharedProcessesError, setSharedProcessesError] = useState("");
+  const [sharedProcessFeedback, setSharedProcessFeedback] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
+  /** Older Worker servers have no process routes; suppress their 404 and stop polling. */
+  const [sharedProcessesUnsupported, setSharedProcessesUnsupported] =
+    useState(false);
+  const [sharedProcessPending, setSharedProcessPending] = useState<
+    Partial<Record<WorkerSharedProcessEngine, boolean>>
+  >({});
+  const sharedProcessMounted = useRef(true);
+  const sharedProcessSeq = useRef(0);
+  const sharedProcessPollTimer = useRef<number | null>(null);
   const [projectCatalog, setProjectCatalog] = useState<Loadable<WorkerProjectCatalog>>(loading());
   const [codexCatalog, setCodexCatalog] = useState<Loadable<WorkerModelCatalog>>(loading());
   const [piCatalog, setPiCatalog] = useState<Loadable<PiModelCatalog>>(loading());
@@ -410,6 +444,123 @@ export function SettingsView({
         agyQuotaManualInFlight.current = false;
         if (agyQuotaMounted.current) setAgyQuotaRefreshing(false);
       });
+  };
+
+  /** Reads both fixed process rows; an out-of-order response never replaces a newer one. */
+  const loadSharedProcesses = () => {
+    const seq = ++sharedProcessSeq.current;
+    return api
+      .processes()
+      .then((value) => {
+        if (!sharedProcessMounted.current || sharedProcessSeq.current !== seq) return;
+        setSharedProcesses(value);
+        setSharedProcessesError("");
+        setSharedProcessesUnsupported(false);
+      })
+      .catch((error) => {
+        if (!sharedProcessMounted.current || sharedProcessSeq.current !== seq) return;
+        if (error instanceof Error && error.message === "RPC error 404") {
+          setSharedProcesses(null);
+          setSharedProcessesError("");
+          setSharedProcessesUnsupported(true);
+          if (sharedProcessPollTimer.current !== null) {
+            window.clearInterval(sharedProcessPollTimer.current);
+            sharedProcessPollTimer.current = null;
+          }
+          return;
+        }
+        setSharedProcessesError(
+          error instanceof Error ? error.message : String(error),
+        );
+      });
+  };
+
+  useEffect(() => {
+    sharedProcessMounted.current = true;
+    void loadSharedProcesses();
+    sharedProcessPollTimer.current = window.setInterval(
+      () => void loadSharedProcesses(),
+      SHARED_PROCESS_REFRESH_POLL_MS,
+    );
+    return () => {
+      sharedProcessMounted.current = false;
+      if (sharedProcessPollTimer.current !== null) {
+        window.clearInterval(sharedProcessPollTimer.current);
+        sharedProcessPollTimer.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api]);
+
+  const stopSharedProcess = async (process: WorkerSharedProcessStatus) => {
+    if (
+      (process.state !== "running" && process.state !== "starting") ||
+      !process.pid ||
+      sharedProcessPending[process.engine]
+    )
+      return;
+    const confirmed = window.confirm(
+      process.label +
+        "（PID " +
+        process.pid +
+        "）\n停止会中断正在使用该引擎的任务。\n确定停止？",
+    );
+    if (!confirmed) return;
+    // Any status read already in flight predates this stop; its result must not win.
+    sharedProcessSeq.current++;
+    setSharedProcessPending((current) => ({
+      ...current,
+      [process.engine]: true,
+    }));
+    setSharedProcessFeedback(null);
+    try {
+      const result = await api.stopProcess({
+        engine: process.engine,
+        pid: process.pid,
+      });
+      if (!sharedProcessMounted.current) return;
+      setSharedProcesses((current) =>
+        current
+          ? {
+              processes: current.processes.map((item) =>
+                item.engine === process.engine ? result.process : item,
+              ),
+            }
+          : { processes: [result.process] },
+      );
+      setSharedProcessFeedback({
+        kind: "ok",
+        text:
+          result.process.label +
+          " 已停止（PID " +
+          result.pid +
+          "）" +
+          (result.process.state === "running" &&
+          result.process.pid &&
+          result.process.pid !== result.pid
+            ? "；当前运行 PID " + result.process.pid
+            : ""),
+      });
+      await loadSharedProcesses();
+    } catch (error) {
+      if (!sharedProcessMounted.current) return;
+      setSharedProcessFeedback({
+        kind: "error",
+        text:
+          "停止 " +
+          process.label +
+          " 失败：" +
+          (error instanceof Error ? error.message : String(error)),
+      });
+      await loadSharedProcesses();
+    } finally {
+      if (sharedProcessMounted.current)
+        setSharedProcessPending((current) => {
+          const next = { ...current };
+          delete next[process.engine];
+          return next;
+        });
+    }
   };
 
   useEffect(() => {
@@ -1479,43 +1630,133 @@ export function SettingsView({
             </small>
           </label>
           <div className="worker-settings-split">
-            <label>
-              空闲关闭时间（秒）
-              {acpIdleSupported ? (
-                <>
-                  <input
-                    type="number"
-                    min="1"
-                    max={ACP_IDLE_TIMEOUT_MAX_SECONDS}
-                    step="1"
-                    aria-label="空闲关闭时间（秒）"
-                    value={acpIdleTimeoutSeconds}
-                    onChange={(event) => {
-                      setAcpIdleTimeoutSeconds(event.target.value);
-                      setAcpIdleTimeoutDirty(true);
-                    }}
-                  />
+            <div className="worker-idle-timeout">
+              <label>
+                空闲关闭时间（秒）
+                {acpIdleSupported ? (
+                  <>
+                    <input
+                      type="number"
+                      min="1"
+                      max={ACP_IDLE_TIMEOUT_MAX_SECONDS}
+                      step="1"
+                      aria-label="空闲关闭时间（秒）"
+                      value={acpIdleTimeoutSeconds}
+                      onChange={(event) => {
+                        setAcpIdleTimeoutSeconds(event.target.value);
+                        setAcpIdleTimeoutDirty(true);
+                      }}
+                    />
+                    <small>
+                      默认 {ACP_IDLE_TIMEOUT_DEFAULT_SECONDS} 秒（5 分钟）。AGY ACP 与 Codex
+                      Magpie 各自在最后一个任务释放后独立计时。
+                    </small>
+                  </>
+                ) : (
+                  <>
+                    <input
+                      type="text"
+                      aria-label="空闲关闭时间（秒）"
+                      value=""
+                      placeholder="当前后端版本暂不支持"
+                      disabled
+                    />
+                    <small>
+                      当前 Worker 插件服务版本较旧，暂不支持配置空闲关闭时间；重启当前
+                      CloudCLI 服务后即可修改，其他设置仍可正常保存。
+                    </small>
+                  </>
+                )}
+              </label>
+              <div className="worker-process-controls" aria-label="共享进程控制">
+                {sharedProcesses
+                  ? sharedProcesses.processes.map((process) => {
+                      const pending = Boolean(
+                        sharedProcessPending[process.engine],
+                      );
+                      const stoppable =
+                        (process.state === "running" ||
+                          process.state === "starting") &&
+                        Boolean(process.pid) &&
+                        !pending;
+                      return (
+                        <div className="worker-process-row" key={process.engine}>
+                          <span className="worker-process-name">
+                            {process.label}
+                          </span>
+                          <span
+                            className={
+                              "worker-process-state" +
+                              (process.state === "running"
+                                ? " worker-process-running"
+                                : process.state === "unconfirmed"
+                                  ? " worker-error"
+                                  : "")
+                            }
+                          >
+                            {sharedProcessStateLabel(process)}
+                          </span>
+                          <button
+                            type="button"
+                            className="worker-soft"
+                            aria-label={"停止 " + process.label}
+                            disabled={!stoppable}
+                            onClick={() => void stopSharedProcess(process)}
+                          >
+                            {pending ? "停止中…" : "停止"}
+                          </button>
+                          {process.error ? (
+                            <small className="worker-error">
+                              {process.error}
+                            </small>
+                          ) : null}
+                        </div>
+                      );
+                    })
+                  : null}
+                {!sharedProcesses &&
+                !sharedProcessesError &&
+                !sharedProcessesUnsupported ? (
+                  <small>正在读取共享进程状态…</small>
+                ) : null}
+                {sharedProcessesUnsupported ? (
                   <small>
-                    默认 {ACP_IDLE_TIMEOUT_DEFAULT_SECONDS} 秒（5 分钟）。AGY ACP 与 Codex
-                    Magpie 各自在最后一个任务释放后独立计时。
+                    当前 Worker 插件服务版本较旧，不支持查看或停止共享进程；重启当前
+                    CloudCLI 服务后即可使用，其他设置仍可正常保存。
                   </small>
-                </>
-              ) : (
-                <>
-                  <input
-                    type="text"
-                    aria-label="空闲关闭时间（秒）"
-                    value=""
-                    placeholder="当前后端版本暂不支持"
-                    disabled
-                  />
-                  <small>
-                    当前 Worker 插件服务版本较旧，暂不支持配置空闲关闭时间；重启当前
-                    CloudCLI 服务后即可修改，其他设置仍可正常保存。
+                ) : null}
+                {sharedProcessesError ? (
+                  <small className="worker-error" role="alert">
+                    进程状态读取失败：{sharedProcessesError}{" "}
+                    <button
+                      type="button"
+                      className="worker-soft"
+                      onClick={() => void loadSharedProcesses()}
+                    >
+                      重试
+                    </button>
                   </small>
-                </>
-              )}
-            </label>
+                ) : null}
+                <small
+                  className="worker-muted"
+                  role="status"
+                  aria-live="polite"
+                  aria-atomic="true"
+                >
+                  {sharedProcessFeedback?.kind === "ok"
+                    ? sharedProcessFeedback.text
+                    : ""}
+                </small>
+                {sharedProcessFeedback?.kind === "error" ? (
+                  <small
+                    className="worker-error"
+                    role="alert"
+                  >
+                    {sharedProcessFeedback.text}
+                  </small>
+                ) : null}
+              </div>
+            </div>
             <div className="worker-agy-quota" aria-label="AGY 账号剩余额度">
               <div className="worker-agy-quota-head">
                 <strong>AGY 账号剩余额度</strong>

@@ -45,6 +45,7 @@ function gateway(t: TestContext, scenario: string, env: Record<string, string> =
 async function connect(
   child: ChildProcess,
   options: {
+    clientName?: string;
     interruptGraceMs?: number;
     releaseTimeoutMs?: number;
     turnStartTimeoutMs?: number;
@@ -57,6 +58,7 @@ async function connect(
       return true;
     },
     {
+      clientName: options.clientName,
       requestTimeoutMs: 5000,
       turnStartTimeoutMs: options.turnStartTimeoutMs ?? 5000,
       interruptGraceMs: options.interruptGraceMs ?? 5_000,
@@ -175,6 +177,11 @@ test("新线程校验 threadSource 后执行一轮并回报累计 usage", async 
   const requests = server.requests();
   const order = methods(requests);
   assert.deepEqual(order.slice(0, 2), ["initialize", "initialized"]);
+  assert.deepEqual(paramsOf(requests[0]).clientInfo, {
+    name: "cloudcli-codex",
+    title: "CloudCLI Worker",
+    version: "1.0.0",
+  });
   assert.equal(order.indexOf("thread/start") < order.indexOf("turn/start"), true);
   const start = requests.find((request) => request.method === "thread/start");
   const startParams = paramsOf(start);
@@ -190,6 +197,23 @@ test("新线程校验 threadSource 后执行一轮并回报累计 usage", async 
 
   await process.shutdown();
   assert.equal(process.alive, false);
+});
+
+test("Codex Magpie uses the configured initialize client name", async (t) => {
+  const server = gateway(t, "ok");
+  const process = await connect(server.child, { clientName: "cloudcli-codex-alice" });
+
+  assert.deepEqual(paramsOf(server.requests()[0]).clientInfo, {
+    name: "cloudcli-codex-alice",
+    title: "CloudCLI Worker",
+    version: "1.0.0",
+  });
+  assert.deepEqual(paramsOf(server.requests()[0]).capabilities, {
+    experimentalApi: true,
+    requestAttestation: false,
+  });
+
+  await process.shutdown();
 });
 
 test("拒绝非 magpie 来源的新线程且不提交 turn", async (t) => {

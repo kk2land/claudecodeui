@@ -33,7 +33,7 @@ import {
   LazyAcpProcess,
   LazyProcess,
 } from "./acp.js";
-import type { AcpEvent, AcpSessionHandle } from "./acp.js";
+import type { AcpEvent, AcpSessionHandle, LazyProcessRegister } from "./acp.js";
 import { CodexMagpieProcess } from "./codex-magpie.js";
 import { appendLog, readEventLines, readLogPage } from "./logs.js";
 import { parseHistoricalPiAcp } from "./pi-history.js";
@@ -125,11 +125,22 @@ import type {
   WorkerStateSnapshot,
   WorkerStatus,
   WorkerType,
+  WorkerSharedProcessEngine,
+  WorkerSharedProcessSnapshot,
+  WorkerSharedProcessStopInput,
+  WorkerSharedProcessStopResult,
+  WorkerSharedProcessStatus,
 } from "./shared/index.js";
 import { WorkerFailure } from "./shared/index.js";
+import { WORKER_SHARED_PROCESS_LABELS } from "../shared/contracts.js";
 import { WORKER_TASK_ROLES } from "../shared/task-roles.js";
 import type { WorkerTaskRole } from "../shared/task-roles.js";
 import { TaskLedger, TaskLedgerError } from "./task-ledger.js";
+import {
+  codexNpmPackageRoot,
+  codexManagedEnvironment,
+  describeCodexPackage,
+} from "../../../shared/codex-native-package.js";
 import {
   REPORT_FIELDS,
   TaskDispatcher,
@@ -291,6 +302,8 @@ export class WorkerService {
   /** One dedicated Codex app-server shared by every `codex-magpie` run in this service. */
   private codexMagpieProcess: LazyProcess<CodexMagpieProcess> | null = null;
   private codexMagpieBlocked: AcpTransportError | null = null;
+  /** Native app-server PID retained when a failed handshake could not confirm group exit. */
+  private codexMagpieBlockedPid: number | null = null;
   /** Profile of the live or starting shared app-server; null before the first launch. */
   private codexMagpieProfile: CodexMagpieProfile | null = null;
   private readonly acpGenerations = new WeakMap<AcpConnection, AcpGeneration>();
@@ -299,6 +312,8 @@ export class WorkerService {
     AcpGeneration
   >();
   private agyAcpBlocked: AcpTransportError | null = null;
+  /** Native ACP PID retained when a failed handshake could not confirm group exit. */
+  private agyAcpBlockedPid: number | null = null;
   /**
    * Effective idle window for every shared native process (agy ACP, Codex Magpie). A saved value wins;
    * absent it, this starts at the environment/default fallback and is never persisted implicitly.
@@ -435,6 +450,101 @@ export class WorkerService {
 
   settings(): WorkerSettings {
     return this.store.settings();
+  }
+
+  /** Current native PIDs of the two fixed shared engines; reads only, never spawns. */
+  sharedProcesses(): WorkerSharedProcessSnapshot {
+    return {
+      processes: [
+        this.sharedProcessStatus("agy-acp"),
+        this.sharedProcessStatus("codex-magpie"),
+      ],
+    };
+  }
+
+  /**
+   * Stops one shared engine after the caller's expected native PID still matches. Detaching is
+   * synchronous; success requires guardian group-exit evidence. The sibling slot and queued
+   * runs are untouched, and a confirmed stop leaves the slot ready to lazily spawn again.
+   */
+  async stopSharedProcess(
+    input: WorkerSharedProcessStopInput,
+  ): Promise<WorkerSharedProcessStopResult> {
+    const engine = input?.engine;
+    if (engine !== "agy-acp" && engine !== "codex-magpie")
+      throw new WorkerFailure("INVALID_INPUT", "engine 必须是 agy-acp 或 codex-magpie");
+    const pid = input.pid;
+    if (!Number.isSafeInteger(pid) || pid <= 0)
+      throw new WorkerFailure("INVALID_INPUT", "pid 必须是正整数");
+    const current = this.sharedProcessStatus(engine);
+    // A repeat or late click can arrive while this exact PID is already draining. That is not a
+    // PID change: report the stop state so the UI never claims another process replaced it.
+    if (
+      current.pid === pid &&
+      (current.state === "stopping" || current.state === "unconfirmed")
+    ) {
+      const detail =
+        current.state === "stopping"
+          ? "正在停止，尚未确认退出"
+          : "退出未确认" + (current.error ? "：" + current.error : "");
+      throw new WorkerFailure(
+        "STOP_UNCONFIRMED",
+        `${current.label}（PID ${pid}）${detail}`,
+      );
+    }
+    if (
+      current.pid !== pid ||
+      (current.state !== "running" && current.state !== "starting")
+    )
+      throw new WorkerFailure(
+        "STALE_PID",
+        current.pid === null
+          ? current.state === "running"
+            ? `${current.label} 尚未报告原生 PID，未执行停止`
+            : `${current.label} 已不再运行，未执行停止`
+          : `${current.label} 的 PID 已变化（当前 ${current.pid}），未执行停止`,
+      );
+    const slot =
+      engine === "agy-acp" ? this.agyAcpProcess : this.codexMagpieProcess;
+    if (!slot)
+      throw new WorkerFailure("STALE_PID", `${current.label} 已不再运行，未执行停止`);
+    const result = await slot.stopExpectedPid(pid);
+    if (!result.matched)
+      throw new WorkerFailure("STALE_PID", `${current.label} 已不再运行，未执行停止`);
+    if (!result.confirmed)
+      throw new WorkerFailure(
+        "STOP_UNCONFIRMED",
+        `${current.label} 进程组尚未确认退出`,
+      );
+    return {
+      engine,
+      pid,
+      stopped: true,
+      process: this.sharedProcessStatus(engine),
+    };
+  }
+
+  private sharedProcessStatus(
+    engine: WorkerSharedProcessEngine,
+  ): WorkerSharedProcessStatus {
+    const label = WORKER_SHARED_PROCESS_LABELS[engine];
+    const blocked =
+      engine === "agy-acp" ? this.agyAcpBlocked : this.codexMagpieBlocked;
+    if (blocked)
+      return {
+        engine,
+        label,
+        state: "unconfirmed",
+        pid:
+          engine === "agy-acp"
+            ? this.agyAcpBlockedPid
+            : this.codexMagpieBlockedPid,
+        error: blocked.message,
+      };
+    const slot =
+      engine === "agy-acp" ? this.agyAcpProcess : this.codexMagpieProcess;
+    const status = slot?.status ?? { state: "stopped", pid: null, error: null };
+    return { engine, label, ...status };
   }
 
   /** Reads the Pi agent home's configured models without starting the native CLI. */
@@ -2187,7 +2297,11 @@ export class WorkerService {
     cwd: string;
     environment: NodeJS.ProcessEnv;
     cleanupAllowed?: () => boolean;
-  }): { child: ReturnType<typeof spawn>; stop: () => Promise<boolean> } {
+  }): {
+    child: ReturnType<typeof spawn>;
+    stop: () => Promise<boolean>;
+    nativePid: () => number | null;
+  } {
     const guardianDirectory = options.guardianDirectory;
     fs.mkdirSync(guardianDirectory, { recursive: true, mode: 0o700 });
     const finalPath = path.join(guardianDirectory, "final.json");
@@ -2213,6 +2327,15 @@ export class WorkerService {
       env: options.environment,
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe", "ipc"],
+    });
+    // The guardian reports the native engine's PID over IPC. The guardian's own PID is never
+    // used: only `started.pid` identifies the process group the UI may stop.
+    let nativePid: number | null = null;
+    child.on("message", (message: { type?: string; pid?: unknown }) => {
+      if (message?.type !== "started") return;
+      if (typeof message.pid !== "number" || !Number.isSafeInteger(message.pid)) return;
+      if (message.pid <= 0) return;
+      nativePid = message.pid;
     });
     // The guardian owns the native process group, so a fork-bomb of tools cannot outlive it.
     // Its stderr stays service-level; it is never mixed into a run's logs.
@@ -2286,11 +2409,11 @@ export class WorkerService {
         }
         return confirmed;
       })());
-    return { child, stop };
+    return { child, stop, nativePid: () => nativePid };
   }
 
   /** Spawns the shared AGY agent under its own process-group guardian. */
-  private spawnAgyAcpProcess(): Promise<AcpConnection> {
+  private spawnAgyAcpProcess(register: LazyProcessRegister): Promise<AcpConnection> {
     const safeEnvironment = this.guardianEnvironment(this.environment);
     const command = this.agyAcpCommand(safeEnvironment);
     const guardianDirectory = path.join(
@@ -2302,7 +2425,7 @@ export class WorkerService {
       id: path.basename(guardianDirectory),
       directory: guardianDirectory,
     };
-    const { child, stop: stopGuardian } = this.startGuardedSharedProcess({
+    const { child, stop: stopGuardian, nativePid } = this.startGuardedSharedProcess({
       label: "acp",
       guardianDirectory,
       argv: [command.executable, ...command.args],
@@ -2310,12 +2433,16 @@ export class WorkerService {
       environment: safeEnvironment,
       cleanupAllowed: () => !this.acpGenerationInUse(generation.id),
     });
+    // Register the exact attempt before its handshake so the UI sees the native PID while
+    // initialize is still unanswered and can stop that same guarded group.
+    register({ nativePid, stop: stopGuardian });
     return AcpConnection.connect(child, {
       clientInfo: { name: "cloudcli-worker", version: "1.0.0" },
       initializeTimeoutMs: 15_000,
       closeTimeoutMs: 2_000,
       detached: process.platform !== "win32",
       reaper: stopGuardian,
+      nativePid,
     }).then((connection) => {
       this.acpGenerations.set(connection, generation);
       return connection;
@@ -2323,6 +2450,7 @@ export class WorkerService {
       // A failed handshake must reclaim the whole guarded group, not just signal the guardian.
       const reaped = await stopGuardian();
       if (!reaped) {
+        this.agyAcpBlockedPid = nativePid();
         this.agyAcpBlocked = new AcpTransportError({
           kind: "shutdown",
           message: "上一个 AGY ACP 进程未能确认退出，拒绝启动新进程",
@@ -2336,7 +2464,8 @@ export class WorkerService {
 
   private agyAcpSlot(): LazyAcpProcess {
     if (this.agyAcpBlocked) throw this.agyAcpBlocked;
-    this.agyAcpProcess ??= new LazyAcpProcess(() => this.spawnAgyAcpProcess(), {
+    this.agyAcpProcess ??= new LazyAcpProcess((register) =>
+      this.spawnAgyAcpProcess(register), {
       idleTimeoutMs: this.acpIdleTimeoutSeconds * 1000,
     });
     return this.agyAcpProcess;
@@ -2348,6 +2477,7 @@ export class WorkerService {
   ): {
     executable: string;
     args: string[];
+    environment: NodeJS.ProcessEnv;
   } {
     const injected = this.options.executablePaths?.["codex-magpie"];
     const args = ["app-server"];
@@ -2365,11 +2495,33 @@ export class WorkerService {
       'model_catalog_json="/Users/agent/.codex/magpie-models.json"',
     );
     args.push("-c", codexWorkerSkillConfig(environment, args));
+    if (injected)
+      return { executable: path.resolve(injected), args, environment };
+
+    const resolved = resolveExecutable("codex", environment);
+    const packageRoot = codexNpmPackageRoot(resolved);
+    if (!packageRoot)
+      return { executable: resolved, args, environment };
+    const installed = describeCodexPackage(packageRoot);
+    if (!installed)
+      return { executable: resolved, args, environment };
+    if (!installed.native)
+      throw new WorkerFailure(
+        "CODEX_INSTALL_BROKEN",
+        "检测到 @openai/codex 安装，但缺少当前平台的原生二进制: " + packageRoot,
+      );
+    // Run the native binary from this exact installation instead of its Node launcher, so the
+    // guardian owns the app-server PID and helper tools stay on PATH. The recognized install's
+    // owning package-manager metadata is preserved without changing the selected install.
+    const nativeEnvironment = codexManagedEnvironment(
+      environment,
+      packageRoot,
+      installed.native.pathDirs,
+    );
     return {
-      executable: injected
-        ? path.resolve(injected)
-        : resolveExecutable("codex", environment),
+      executable: installed.native.executablePath,
       args,
+      environment: nativeEnvironment,
     };
   }
 
@@ -2381,12 +2533,13 @@ export class WorkerService {
     if (this.codexMagpieBlocked) throw this.codexMagpieBlocked;
     if (this.codexMagpieProcess) return this.codexMagpieProcess;
     const slot = new LazyProcess<CodexMagpieProcess>(
-      () => this.spawnCodexMagpieProcess(),
+      (register) => this.spawnCodexMagpieProcess(register),
       {
         alive: (connection) => connection.alive,
         onFailure: (connection, listener) => connection.onFailure(listener),
         reap: (connection) => connection.reap(),
         shutdown: (connection) => connection.shutdown(),
+        nativePid: (connection) => connection.nativePid,
       },
       {
         idleTimeoutMs: this.acpIdleTimeoutSeconds * 1000,
@@ -2409,7 +2562,9 @@ export class WorkerService {
   }
 
   /** Spawns the dedicated app-server under the guardian with the fixed Magpie environment. */
-  private async spawnCodexMagpieProcess(): Promise<CodexMagpieProcess> {
+  private async spawnCodexMagpieProcess(
+    register: LazyProcessRegister,
+  ): Promise<CodexMagpieProcess> {
     // The profile is captured before the lazy slot acquires, so a resume after a restart spawns
     // under the run's recorded home and a settings save only affects the next replacement.
     const profile: CodexMagpieProfile = this.codexMagpieProfile ?? {
@@ -2432,16 +2587,23 @@ export class WorkerService {
       id: path.basename(guardianDirectory),
       directory: guardianDirectory,
     };
-    const { child, stop } = this.startGuardedSharedProcess({
+    const { child, stop, nativePid } = this.startGuardedSharedProcess({
       label: "codex-magpie",
       guardianDirectory,
       argv: [command.executable, ...command.args],
       cwd: this.options.dataDirectory,
-      environment,
+      environment: command.environment,
       cleanupAllowed: () => !this.acpGenerationInUse(generation.id),
     });
+    // Same startup registration as AGY ACP: the native app-server PID is stoppable before its
+    // initialize reply arrives.
+    register({ nativePid, stop });
     try {
-      const connection = await CodexMagpieProcess.connect(child, stop);
+      const cloudcliUser = environment.CLOUDCLI_USER?.trim();
+      const connection = await CodexMagpieProcess.connect(child, stop, {
+        clientName: cloudcliUser ? `cloudcli-codex-${cloudcliUser}` : undefined,
+        nativePid,
+      });
       this.codexMagpieGenerations.set(connection, generation);
       return connection;
     } catch (error) {
@@ -2449,6 +2611,7 @@ export class WorkerService {
       // guardian cannot confirm exit, keep refusing new app-servers just like AGY ACP does.
       const reaped = await stop();
       if (!reaped) {
+        this.codexMagpieBlockedPid = nativePid();
         this.codexMagpieBlocked = new AcpTransportError({
           kind: "shutdown",
           message: "上一个 Codex Magpie app-server 未能确认退出，拒绝启动新进程",

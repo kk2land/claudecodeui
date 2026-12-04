@@ -5,6 +5,11 @@ import path from 'node:path';
 import type { CliVersionProbe } from '@/shared/types.js';
 import { isNewerVersion, probeCliVersion } from '@/shared/utils.js';
 
+import {
+  describeCodexPackage,
+  prependCodexPathDirs,
+} from '../../../../../shared/codex-native-package.js';
+
 /**
  * Which Codex CLI CloudCLI runs.
  *
@@ -22,16 +27,6 @@ import { isNewerVersion, probeCliVersion } from '@/shared/utils.js';
  */
 
 const CODEX_PACKAGE_NAME = '@openai/codex';
-
-/** Native target triple and npm platform package per platform and CPU, as the official launcher and SDK map them. */
-const CODEX_TARGETS: Record<string, { triple: string; platformPackage: string }> = {
-  'linux-x64': { triple: 'x86_64-unknown-linux-musl', platformPackage: '@openai/codex-linux-x64' },
-  'linux-arm64': { triple: 'aarch64-unknown-linux-musl', platformPackage: '@openai/codex-linux-arm64' },
-  'darwin-x64': { triple: 'x86_64-apple-darwin', platformPackage: '@openai/codex-darwin-x64' },
-  'darwin-arm64': { triple: 'aarch64-apple-darwin', platformPackage: '@openai/codex-darwin-arm64' },
-  'win32-x64': { triple: 'x86_64-pc-windows-msvc', platformPackage: '@openai/codex-win32-x64' },
-  'win32-arm64': { triple: 'aarch64-pc-windows-msvc', platformPackage: '@openai/codex-win32-arm64' },
-};
 
 /** One Codex installation and how to start it. */
 type CodexCli = {
@@ -88,56 +83,6 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
-/**
- * Finds the binary in one `<triple>` folder. Current packages and the
- * standalone installer use `bin/codex` with helpers in `codex-path`; older npm
- * packages used `codex/codex` with helpers in `path`.
- */
-function findNativeInTargetDir(targetDir: string): NativeCodex | null {
-  const binaryName = process.platform === 'win32' ? 'codex.exe' : 'codex';
-  for (const [binaryDir, helperDir] of [['bin', 'codex-path'], ['codex', 'path']] as const) {
-    const executablePath = path.join(targetDir, binaryDir, binaryName);
-    if (isFile(executablePath)) {
-      const helpers = path.join(targetDir, helperDir);
-      return { executablePath, pathDirs: isDirectory(helpers) ? [helpers] : [] };
-    }
-  }
-  return null;
-}
-
-/**
- * Describes an `@openai/codex` npm package: its Node launcher and the native
- * binary that launcher would start. The binary lives in an optional platform
- * package, or in the package's own `vendor` folder in older releases. null
- * when the package is not Codex or its binary is missing.
- */
-function describeCodexPackage(packageRoot: string): { launcherPath: string; native: NativeCodex } | null {
-  const target = CODEX_TARGETS[`${process.platform === 'android' ? 'linux' : process.platform}-${process.arch}`];
-  const packageJsonPath = path.join(packageRoot, 'package.json');
-  const launcherPath = path.join(packageRoot, 'bin', 'codex.js');
-  if (!target || !isFile(launcherPath)) {
-    return null;
-  }
-  try {
-    const manifest = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8')) as { name?: unknown };
-    if (manifest.name !== CODEX_PACKAGE_NAME) {
-      return null;
-    }
-  } catch {
-    return null;
-  }
-
-  let vendorRoot = path.join(packageRoot, 'vendor');
-  try {
-    const platformPackageJson = createRequire(packageJsonPath).resolve(`${target.platformPackage}/package.json`);
-    vendorRoot = path.join(path.dirname(platformPackageJson), 'vendor');
-  } catch {
-    // Older releases ship the binaries inside @openai/codex itself.
-  }
-  const native = findNativeInTargetDir(path.join(vendorRoot, target.triple));
-  return native ? { launcherPath, native } : null;
-}
-
 function describeBundledCodexCli(): CodexCli | null {
   let packageRoot: string;
   try {
@@ -146,7 +91,7 @@ function describeBundledCodexCli(): CodexCli | null {
     return null;
   }
   const codexPackage = describeCodexPackage(packageRoot);
-  if (!codexPackage) {
+  if (!codexPackage?.native) {
     return null;
   }
   return {
@@ -210,7 +155,7 @@ function describeUserCodexCli(pathEntry: string): CodexCli | null {
 
   if (packageRoot) {
     const codexPackage = describeCodexPackage(packageRoot);
-    if (!codexPackage) {
+    if (!codexPackage?.native) {
       return null;
     }
     return {
@@ -269,29 +214,7 @@ export function resolveCodexCli(env: NodeJS.ProcessEnv = process.env): CodexCli 
  * so duplicate keys are dropped rather than handed to the child.
  */
 export function createCodexProcessEnv(cli: CodexCli, baseEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(baseEnv)) {
-    if (value !== undefined) {
-      env[key] = value;
-    }
-  }
-  if (cli.pathDirs.length === 0) {
-    return env;
-  }
-
-  let pathKey = 'PATH';
-  if (process.platform === 'win32') {
-    const pathKeys = Object.keys(env).filter((key) => key.toLowerCase() === 'path');
-    pathKey = pathKeys.includes('Path') ? 'Path' : pathKeys.at(-1) ?? 'Path';
-    for (const key of pathKeys) {
-      if (key !== pathKey) {
-        delete env[key];
-      }
-    }
-  }
-  const rest = (env[pathKey] ?? '').split(path.delimiter).filter((entry) => entry && !cli.pathDirs.includes(entry));
-  env[pathKey] = [...cli.pathDirs, ...rest].join(path.delimiter);
-  return env;
+  return prependCodexPathDirs(baseEnv, cli.pathDirs);
 }
 
 /**

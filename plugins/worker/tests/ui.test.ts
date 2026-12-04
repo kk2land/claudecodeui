@@ -402,6 +402,10 @@ type Mode = {
   agyCatalog?: () => Promise<unknown>;
   agyQuota?: () => Promise<unknown> | unknown;
   refreshAgyQuota?: () => Promise<unknown> | unknown;
+  /** `GET /processes`; the default is both shared engines stopped. */
+  processes?: () => Promise<unknown> | unknown;
+  /** `POST /processes/stop`; only tests that click a stop button provide this. */
+  stopProcess?: (body: unknown) => Promise<unknown> | unknown;
 };
 
 type ConversationViewRecord = {
@@ -488,6 +492,24 @@ const AGY_QUOTA = {
   updatedAt: "2026-11-27T10:00:00Z",
   error: null,
 };
+const STOPPED_PROCESSES = {
+  processes: [
+    {
+      engine: "agy-acp",
+      label: "AGY ACP",
+      state: "stopped",
+      pid: null,
+      error: null,
+    },
+    {
+      engine: "codex-magpie",
+      label: "Codex Magpie app-server",
+      state: "stopped",
+      pid: null,
+      error: null,
+    },
+  ],
+};
 
 async function mountPlugin(mode: Mode = {}): Promise<Mounted> {
   const dom = installDom();
@@ -566,6 +588,14 @@ async function mountPlugin(mode: Mode = {}): Promise<Mounted> {
       if (pathAndQuery === "/quota/agy/refresh") {
         if (mode.refreshAgyQuota) return mode.refreshAgyQuota();
         return AGY_QUOTA;
+      }
+      if (pathAndQuery === "/processes") {
+        if (mode.processes) return mode.processes();
+        return STOPPED_PROCESSES;
+      }
+      if (pathAndQuery === "/processes/stop") {
+        if (mode.stopProcess) return mode.stopProcess(body);
+        throw new Error("unexpected process stop");
       }
       if (pathAndQuery === "/projects") {
         return {
@@ -7521,6 +7551,279 @@ test("DOM: project blacklist saves the selected ids and echoes them after reopen
         .checked,
       false,
     );
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: shared process rows show PIDs in every state and stop a starting engine", async () => {
+  let processRead = 0;
+  let resolveStop: ((value: unknown) => void) | null = null;
+  const mounted = await mountPlugin({
+    processes: () => {
+      processRead += 1;
+      return {
+        processes: [
+          {
+            engine: "agy-acp",
+            label: "AGY ACP",
+            state: processRead === 1 ? "starting" : "unconfirmed",
+            pid: 111,
+            error: processRead === 1 ? null : "未能确认进程组退出",
+          },
+          {
+            engine: "codex-magpie",
+            label: "Codex Magpie app-server",
+            state: "stopped",
+            pid: 222,
+            error: null,
+          },
+        ],
+      };
+    },
+    stopProcess: (body) => {
+      assert.deepEqual(body, { engine: "agy-acp", pid: 111 });
+      return new Promise((resolve) => {
+        resolveStop = resolve;
+      });
+    },
+  });
+  try {
+    await openSettings(mounted);
+    const controls = mounted.container.querySelector(
+      ".worker-process-controls",
+    )!;
+    await waitFor(
+      () =>
+        textOf(controls).includes("PID 111 · 启动中…") &&
+        textOf(controls).includes("PID 222 · 未运行"),
+      "启动中与已停止进程保留 PID",
+    );
+    const idle = byLabel(
+      mounted.container,
+      "空闲关闭时间（秒）",
+    )!.closest(".worker-idle-timeout")!;
+    assert.ok(idle.querySelector(".worker-process-controls"));
+    assert.ok(
+      idle.closest(".worker-settings-split")?.querySelector(".worker-agy-quota"),
+      "进程控制位于空闲关闭时间列，AGY 额度仍在右侧",
+    );
+
+    const agyStop = byLabel(
+      mounted.container,
+      "停止 AGY ACP",
+    ) as HTMLButtonElement;
+    assert.equal(agyStop.disabled, false, "启动中且已有 PID 时可停止");
+    assert.equal(
+      (byLabel(
+        mounted.container,
+        "停止 Codex Magpie app-server",
+      ) as HTMLButtonElement).disabled,
+      true,
+      "已停止进程即使保留 PID 也不能停止",
+    );
+
+    let confirmation = "";
+    mounted.dom.window.confirm = (message?: string) => {
+      confirmation = message ?? "";
+      return true;
+    };
+    agyStop.click();
+    await waitFor(
+      () => callsTo(mounted, "/processes/stop").length === 1,
+      "停止共享进程请求",
+    );
+    assert.match(confirmation, /AGY ACP（PID 111）/);
+    assert.match(confirmation, /中断/);
+    assert.doesNotMatch(confirmation, /当前显示空闲|排队任务/);
+    await waitFor(() => agyStop.disabled, "停止请求进行中");
+    assert.ok(textOf(agyStop).includes("停止中…"));
+
+    resolveStop!({
+      engine: "agy-acp",
+      pid: 111,
+      stopped: true,
+      process: {
+        engine: "agy-acp",
+        label: "AGY ACP",
+        state: "stopping",
+        pid: 111,
+        error: null,
+      },
+    });
+
+    const live = controls.querySelector('[role="status"]')!;
+    assert.equal(live.getAttribute("aria-live"), "polite");
+    await waitFor(
+      () =>
+        textOf(live).includes("AGY ACP 已停止（PID 111）") &&
+        textOf(controls).includes("PID 111 · 退出未确认"),
+      "停止成功反馈与后续状态",
+    );
+    assert.equal(textOf(controls).includes("排队任务"), false);
+    assert.ok(textOf(controls).includes("Codex Magpie app-server"));
+    assert.ok(textOf(controls).includes("PID 222 · 未运行"));
+    assert.equal(agyStop.disabled, true, "退出未确认时不能再次停止");
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: older Worker backend without process routes shows unsupported and stops polling", async () => {
+  let processReads = 0;
+  const mounted = await mountPlugin({
+    processes: () => {
+      processReads += 1;
+      throw new Error("RPC error 404");
+    },
+  });
+  const originalSetInterval = mounted.dom.window.setInterval;
+  const originalClearInterval = mounted.dom.window.clearInterval;
+  const processTimer = 987654;
+  let processPolls = 0;
+  let processTimerCleared = false;
+  mounted.dom.window.setInterval = ((
+    handler: TimerHandler,
+    timeout?: number,
+    ...args: unknown[]
+  ) => {
+    if (timeout === 10_000 && typeof handler === "function") {
+      processPolls += 1;
+      return processTimer;
+    }
+    return (originalSetInterval as (...params: unknown[]) => unknown).apply(
+      mounted.dom.window,
+      [handler, timeout, ...args],
+    );
+  }) as unknown as typeof mounted.dom.window.setInterval;
+  mounted.dom.window.clearInterval = ((id?: number) => {
+    if (id === processTimer) {
+      processTimerCleared = true;
+      return;
+    }
+    (originalClearInterval as (timer?: number) => void).call(
+      mounted.dom.window,
+      id,
+    );
+  }) as typeof mounted.dom.window.clearInterval;
+
+  try {
+    await openSettings(mounted);
+    const controls = mounted.container.querySelector(
+      ".worker-process-controls",
+    )!;
+    await waitFor(
+      () => textOf(controls).includes("不支持查看或停止共享进程"),
+      "旧后端进程能力提示",
+    );
+    assert.equal(processReads, 1);
+    assert.equal(processPolls, 1);
+    assert.equal(processTimerCleared, true, "404 后清除共享进程轮询");
+    assert.equal(textOf(controls).includes("进程状态读取失败"), false);
+    assert.equal(
+      controls.querySelector(".worker-process-row"),
+      null,
+      "旧后端不伪造进程行",
+    );
+    assert.equal(
+      (byLabel(
+        mounted.container,
+        "空闲关闭时间（秒）",
+      ) as HTMLInputElement).disabled,
+      false,
+      "其他设置保持可用",
+    );
+  } finally {
+    mounted.dom.window.setInterval = originalSetInterval;
+    mounted.dom.window.clearInterval = originalClearInterval;
+    mounted.unmount();
+  }
+});
+
+test("DOM: shared process read errors stay retryable", async () => {
+  let processReads = 0;
+  const mounted = await mountPlugin({
+    processes: () => {
+      processReads += 1;
+      if (processReads === 1) throw new Error("network down");
+      return {
+        processes: [
+          {
+            engine: "agy-acp",
+            label: "AGY ACP",
+            state: "running",
+            pid: 333,
+            error: null,
+          },
+          {
+            engine: "codex-magpie",
+            label: "Codex Magpie app-server",
+            state: "stopped",
+            pid: null,
+            error: null,
+          },
+        ],
+      };
+    },
+  });
+  try {
+    await openSettings(mounted);
+    const controls = mounted.container.querySelector(
+      ".worker-process-controls",
+    )!;
+    await waitFor(
+      () => textOf(controls).includes("进程状态读取失败：network down"),
+      "普通读取错误",
+    );
+    button(controls, "重试").click();
+    await waitFor(
+      () =>
+        textOf(controls).includes("PID 333") &&
+        !textOf(controls).includes("进程状态读取失败"),
+      "重试恢复进程状态",
+    );
+    assert.equal(processReads, 2);
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: shared process stop failure keeps the service error visible", async () => {
+  const mounted = await mountPlugin({
+    processes: () => ({
+      processes: [
+        {
+          engine: "agy-acp",
+          label: "AGY ACP",
+          state: "running",
+          pid: 111,
+          error: null,
+        },
+        {
+          engine: "codex-magpie",
+          label: "Codex Magpie app-server",
+          state: "stopped",
+          pid: null,
+          error: null,
+        },
+      ],
+    }),
+    stopProcess: () => {
+      throw new Error("AGY ACP（PID 111）正在停止，尚未确认退出");
+    },
+  });
+  try {
+    await openSettings(mounted);
+    mounted.dom.window.confirm = () => true;
+    (byLabel(mounted.container, "停止 AGY ACP") as HTMLButtonElement).click();
+    await waitFor(
+      () =>
+        textOf(mounted.container).includes(
+          "停止 AGY ACP 失败：AGY ACP（PID 111）正在停止，尚未确认退出",
+        ),
+      "停止失败反馈",
+    );
+    assert.equal(textOf(mounted.container).includes("已停止（PID 111）"), false);
   } finally {
     mounted.unmount();
   }

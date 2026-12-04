@@ -10,6 +10,7 @@ import {
   AcpRpcError,
   AcpTransportError,
   LazyAcpProcess,
+  LazyProcess,
   parseAcpEvents,
   type AcpEvent,
 } from "../server/acp.js";
@@ -129,6 +130,73 @@ test("LazyAcpProcess holds a same-slot acquire until an idle drain confirms the 
   assert.equal(spawns, 2, "the slot becomes reusable only after the drain confirms exit");
   lazy.endTask();
   await lazy.close();
+});
+
+test("LazyProcess exposes an unconfirmed stop and keeps the slot blocked", async () => {
+  let spawns = 0;
+  const connection = {
+    alive: true,
+    shutdown: async () => false,
+  } as unknown as AcpConnection;
+  const lazy = new LazyProcess<AcpConnection>(
+    async () => {
+      spawns++;
+      return connection;
+    },
+    {
+      alive: (value) => value.alive,
+      onFailure: () => () => {},
+      reap: async () => false,
+      shutdown: async () => false,
+      nativePid: () => 4242,
+    },
+  );
+
+  await lazy.beginTask();
+  lazy.endTask();
+  assert.equal(lazy.status.state, "running");
+  assert.equal(await lazy.stopRunning(), false);
+  assert.equal(lazy.status.state, "unconfirmed");
+  assert.equal(lazy.status.pid, 4242);
+  assert.match(lazy.status.error ?? "", /未能确认退出/);
+  await assert.rejects(() => lazy.acquire(), AcpTransportError);
+  assert.equal(spawns, 1, "an unconfirmed group must not be replaced by a new spawn");
+  assert.equal(await lazy.close(), false);
+});
+
+test("LazyProcess retains the native PID after an unconfirmed natural failure", async () => {
+  let fail!: () => void;
+  const connection = {
+    alive: true,
+    shutdown: async () => false,
+  } as unknown as AcpConnection;
+  const lazy = new LazyProcess<AcpConnection>(
+    async (register) => {
+      register({ nativePid: () => 5151, stop: async () => false });
+      return connection;
+    },
+    {
+      alive: (value) => value.alive,
+      onFailure: (_value, listener) => {
+        fail = listener;
+        return () => {};
+      },
+      reap: async () => false,
+      shutdown: async () => false,
+      nativePid: () => 5151,
+    },
+  );
+
+  await lazy.beginTask();
+  lazy.endTask();
+  fail();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(lazy.status.state, "unconfirmed");
+  assert.equal(lazy.status.pid, 5151);
+  assert.match(lazy.status.error ?? "", /未能确认退出/);
+  assert.equal(lazy.isActive, true);
+  await assert.rejects(() => lazy.acquire(), AcpTransportError);
+  assert.equal(await lazy.close(), false);
 });
 
 test("AcpConnection multiplexes concurrent multi-cwd sessions with same-chunk early updates and zero cross-talk", async (t) => {

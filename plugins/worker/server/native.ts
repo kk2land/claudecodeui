@@ -186,10 +186,15 @@ function preparePi(input: PrepareInput): NativeLaunch {
   ];
   if (run.model) argv.push("--model", run.model);
   if (run.effort) argv.push("--thinking", run.effort);
+  const cloudcliUser = nonBlank(baseEnvironment.CLOUDCLI_USER);
   return {
     argv,
     cwd,
-    env: { ...baseEnvironment, PI_CODING_AGENT_DIR: run.home },
+    env: {
+      ...baseEnvironment,
+      PI_CODING_AGENT_DIR: run.home,
+      PI_MAGPIE_AGENT_NAME: cloudcliUser ? `cloudcli-pi-${cloudcliUser}` : "cloudcli-pi",
+    },
     prompt: input.prompt,
     expectedSessionId: previous?.nativeSessionId ?? null,
     sessionFile,

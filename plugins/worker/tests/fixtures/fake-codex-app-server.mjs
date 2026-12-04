@@ -29,7 +29,7 @@ let remainder = "";
 
 function log(message) {
   if (!logFile) return;
-  fs.appendFileSync(logFile, JSON.stringify(message) + "\n");
+  fs.appendFileSync(logFile, JSON.stringify({ ...message, pid: process.pid }) + "\n");
 }
 
 function send(message) {
@@ -118,7 +118,22 @@ function handle(message) {
   const params = message.params ?? {};
   const reply = (result) => send({ id: message.id, result });
   switch (method) {
-    case "initialize":
+    case "initialize": {
+      if (process.env.TEST_INITIALIZE_HANG) return;
+      const delay = Number(process.env.TEST_INITIALIZE_DELAY_MS ?? "0");
+      if (delay > 0) {
+        setTimeout(
+          () =>
+            reply({
+              userAgent: "fake-codex-app-server/0.0.0",
+              codexHome: "/tmp/fake-codex-home",
+              platformFamily: "unix",
+              platformOs: "macos",
+            }),
+          delay,
+        );
+        return;
+      }
       reply({
         userAgent: "fake-codex-app-server/0.0.0",
         codexHome: "/tmp/fake-codex-home",
@@ -126,6 +141,7 @@ function handle(message) {
         platformOs: "macos",
       });
       return;
+    }
     case "initialized":
       return;
     case "thread/start": {

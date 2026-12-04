@@ -225,6 +225,9 @@ async function handleMessage(message) {
       sendError(id, -32600, "initialize already called on this process");
       return;
     }
+    if (testEnv("TEST_INITIALIZE_HANG")) return;
+    const initializeDelay = Number(testEnv("TEST_INITIALIZE_DELAY_MS") || 0);
+    if (initializeDelay > 0) await wait(initializeDelay);
     sendResult(id, {
       protocolVersion: 1,
       agentInfo: { name: "fake-agy-acp", version: "1.5.16" },
