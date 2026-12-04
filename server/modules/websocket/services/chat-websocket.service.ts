@@ -14,7 +14,11 @@ import {
 } from '@/modules/providers/index.js';
 import { chatRunRegistry } from '@/modules/websocket/services/chat-run-registry.service.js';
 import { executeCodexChatControl } from '@/modules/websocket/services/codex-chat-control.service.js';
-import { connectedClients, WS_OPEN_STATE } from '@/modules/websocket/services/websocket-state.service.js';
+import {
+  closeCongestedChatSocket,
+  connectedClients,
+  WS_OPEN_STATE,
+} from '@/modules/websocket/services/websocket-state.service.js';
 import {
   getGlobalImageAssetsDir,
   isImageAttachmentDescriptor,
@@ -1381,6 +1385,11 @@ function handleChatSubscribe(
     // 0) would duplicate messages the history fetch already returned.
     if (isProcessing) {
       for (const event of chatRunRegistry.replayEvents(sessionId, (target as AnyRecord).executionId === run?.executionId ? lastSeq : 0)) {
+        // Codex-only: a reconnecting tab still draining its old backlog must
+        // not gain another unbounded replay enqueue. Closing leaves the
+        // delivered prefix ordered; the client reconnects and replays from its
+        // advancing lastSeq. Other providers keep the original replay path.
+        if (run?.provider === 'codex' && closeCongestedChatSocket(ws)) break;
         sendJson(ws, event);
       }
     }

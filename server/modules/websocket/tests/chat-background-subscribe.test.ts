@@ -8,7 +8,10 @@ import test, { mock } from 'node:test';
 import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { handleChatConnection } from '@/modules/websocket/services/chat-websocket.service.js';
 import { chatRunRegistry } from '@/modules/websocket/services/chat-run-registry.service.js';
-import { connectedClients } from '@/modules/websocket/services/websocket-state.service.js';
+import {
+  connectedClients,
+  MAX_CHAT_SOCKET_PENDING_BYTES,
+} from '@/modules/websocket/services/websocket-state.service.js';
 
 /**
  * A session's turn ends while its agents, workflow or backgrounded command are
@@ -25,12 +28,24 @@ const FIVE_MINUTES = 5 * 60 * 1000;
 function createFakeSocket() {
   const socket = new EventEmitter() as EventEmitter & {
     readyState: number;
+    bufferedAmount: number;
+    closedCode: number | null;
     frames: Array<Record<string, unknown>>;
     send: (data: string) => void;
+    close: (code?: number) => void;
   };
   socket.readyState = 1;
+  socket.bufferedAmount = 0;
+  socket.closedCode = null;
   socket.frames = [];
-  socket.send = (data: string) => socket.frames.push(JSON.parse(data) as Record<string, unknown>);
+  socket.send = (data: string) => {
+    socket.bufferedAmount += data.length;
+    socket.frames.push(JSON.parse(data) as Record<string, unknown>);
+  };
+  socket.close = (code = 1000) => {
+    socket.closedCode = code;
+    socket.readyState = 3;
+  };
   return socket;
 }
 
@@ -114,6 +129,62 @@ test('a tab that subscribes to an idle session is not attached to its old run', 
 
     run.writer.send({ kind: 'task_status', provider: 'claude', sessionId: 'native-1', event: 'notification', taskId: 't1', status: 'completed' } as never);
     assert.ok(!newTab.frames.some((frame) => frame.kind === 'task_status'));
+  });
+});
+
+test('a congested codex replay closes after an ordered prefix and resumes from the delivered cursor', async () => {
+  await withIsolatedDatabase(async () => {
+    const run = chatRunRegistry.startRun({
+      appSessionId: SESSION_ID,
+      provider: 'codex',
+      providerSessionId: 'native-1',
+      connection: null,
+      userId: 1,
+    });
+    assert.ok(run);
+    const executionId = chatRunRegistry.getRun(SESSION_ID)?.executionId;
+    const payload = 'x'.repeat(400 * 1024);
+    for (let index = 0; index < 5; index++) {
+      run.writer.send({ kind: 'text', id: `reply-${index}`, provider: 'codex', content: `${index}:${payload}` });
+    }
+
+    const congested = createFakeSocket();
+    handleChatConnection(
+      congested as never,
+      { user: { id: 1 } } as never,
+      { runtime: { hasBackgroundWork: () => false, getPendingApprovalsForSession: () => [] } as never },
+    );
+    congested.emit('message', JSON.stringify({ type: 'chat.subscribe', sessions: [{ sessionId: SESSION_ID, lastSeq: 0, executionId }] }));
+    await settle();
+
+    assert.equal(congested.closedCode, 1013, 'a full Codex socket is closed gracefully, not silently skipped');
+    assert.equal(congested.frames[0]?.kind, 'chat_subscribed');
+    const delivered = congested.frames.slice(1);
+    assert.ok(delivered.length >= 1 && delivered.length < 5, `expected a partial ordered prefix, got ${delivered.length}`);
+    const deliveredSeqs = delivered.map((frame) => frame.seq as number);
+    assert.deepEqual(deliveredSeqs, [...deliveredSeqs].sort((a, b) => a - b), 'the delivered prefix keeps seq order');
+    const cursor = deliveredSeqs.at(-1)!;
+    assert.ok(
+      congested.bufferedAmount >= MAX_CHAT_SOCKET_PENDING_BYTES,
+      'the close happened only after the queued prefix reached the cap',
+    );
+
+    const drained = createFakeSocket();
+    handleChatConnection(
+      drained as never,
+      { user: { id: 1 } } as never,
+      { runtime: { hasBackgroundWork: () => false, getPendingApprovalsForSession: () => [] } as never },
+    );
+    drained.emit('message', JSON.stringify({ type: 'chat.subscribe', sessions: [{ sessionId: SESSION_ID, lastSeq: cursor, executionId }] }));
+    await settle();
+    assert.equal(drained.frames[0]?.kind, 'chat_subscribed');
+    const resumed = drained.frames.slice(1);
+    assert.ok(resumed.length >= 1, 'the reconnect recovers the missed live frames');
+    assert.ok(
+      resumed.every((frame) => (frame.seq as number) > cursor),
+      'no replayed frame repeats or overtakes the delivered cursor',
+    );
+    assert.equal(resumed.at(-1)?.content, `4:${payload}`, 'the reconnect reaches the latest live state');
   });
 });
 

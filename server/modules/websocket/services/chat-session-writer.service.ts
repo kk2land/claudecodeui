@@ -1,4 +1,7 @@
-import { WS_OPEN_STATE } from '@/modules/websocket/services/websocket-state.service.js';
+import {
+  closeCongestedChatSocket,
+  WS_OPEN_STATE,
+} from '@/modules/websocket/services/websocket-state.service.js';
 import type {
   LLMProvider,
   NormalizedMessage,
@@ -172,14 +175,22 @@ export class ChatSessionWriter {
     // grow for the whole life of the run. Deleting during iteration is safe
     // for a Set — the removed entry is simply not revisited.
     for (const connection of this.connections) {
-      if (connection.readyState === WS_OPEN_STATE) {
-        // Detached runs still record replay state without allocating JSON that
-        // has no audience. All live subscribers share a single serialization.
-        payload ??= JSON.stringify(message);
-        connection.send(payload);
-      } else {
+      if (connection.readyState !== WS_OPEN_STATE) {
         this.connections.delete(connection);
+        continue;
       }
+      // Codex-only: a slow tab must not make the server hold an unbounded send
+      // queue. Closing keeps the delivered prefix contiguous (the close frame
+      // is enqueued after it) and lets the existing reconnect + lastSeq replay
+      // recover the rest; other providers keep their original send behavior.
+      if (this.options.provider === 'codex' && closeCongestedChatSocket(connection)) {
+        this.connections.delete(connection);
+        continue;
+      }
+      // Detached runs still record replay state without allocating JSON that
+      // has no audience. All live subscribers share a single serialization.
+      payload ??= JSON.stringify(message);
+      connection.send(payload);
     }
   }
 }

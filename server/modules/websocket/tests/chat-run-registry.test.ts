@@ -2,11 +2,16 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { mock } from 'node:test';
 
 import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { chatRunRegistry } from '@/modules/websocket/services/chat-run-registry.service.js';
-import { connectedClients } from '@/modules/websocket/services/websocket-state.service.js';
+import {
+  connectedClients,
+  MAX_CHAT_SOCKET_PENDING_BYTES,
+} from '@/modules/websocket/services/websocket-state.service.js';
+
+const FIVE_MINUTES = 5 * 60 * 1000;
 
 /**
  * Minimal stand-in for a websocket connection: collects every JSON frame the
@@ -14,10 +19,19 @@ import { connectedClients } from '@/modules/websocket/services/websocket-state.s
  */
 class FakeConnection {
   readyState = 1; // WS_OPEN_STATE
+  bufferedAmount = 0;
+  closedCode: number | null = null;
   frames: Array<Record<string, unknown>> = [];
+  queuedBytes = 0;
 
   send(data: string): void {
+    this.queuedBytes += data.length;
     this.frames.push(JSON.parse(data) as Record<string, unknown>);
+  }
+
+  close(code = 1000): void {
+    this.closedCode = code;
+    this.readyState = 3;
   }
 }
 
@@ -390,6 +404,189 @@ test('attachConnection adds a socket without cutting off the ones already watchi
 
     assert.deepEqual(firstConnection.frames.map((frame) => frame.content), ['before', 'after']);
     assert.deepEqual(secondConnection.frames.map((frame) => frame.content), ['after']);
+  });
+});
+
+test('a congested codex socket is closed while a healthy subscriber keeps receiving output', async () => {
+  await withIsolatedDatabase(() => {
+    sessionsDb.createAppSession('slow-subscriber', 'codex', '/workspace/demo');
+    const slow = new FakeConnection();
+    slow.bufferedAmount = MAX_CHAT_SOCKET_PENDING_BYTES + 1;
+    const run = chatRunRegistry.startRun({
+      appSessionId: 'slow-subscriber', provider: 'codex', providerSessionId: null, connection: slow, userId: null,
+    });
+    assert.ok(run);
+
+    const healthy = new FakeConnection();
+    assert.equal(chatRunRegistry.attachConnection('slow-subscriber', healthy), true);
+    const output = 'x'.repeat(16 * 1024);
+    for (let index = 0; index < 200; index++) {
+      run.writer.send({
+        kind: 'tool_result', id: 'cmd-1:result', provider: 'codex', toolId: 'cmd-1', content: `${index}:${output}`,
+      });
+    }
+    assert.equal(slow.frames.length, 0, 'a congested socket receives no live snapshots');
+    assert.equal(slow.queuedBytes, 0);
+    assert.equal(slow.closedCode, 1013, 'the congested Codex socket is closed gracefully, not silently skipped');
+    assert.equal(healthy.frames.length, 200);
+    assert.ok(healthy.queuedBytes > 3 * 1024 * 1024, `healthy subscriber received ${healthy.queuedBytes} bytes`);
+
+    run.writer.send({ kind: 'complete', provider: 'codex', sessionId: 'native', exitCode: 0 });
+    assert.equal(healthy.frames.at(-1)?.kind, 'complete', 'the terminal frame still reaches the healthy subscriber');
+    assert.equal(slow.frames.length, 0, 'a closed socket receives no further frames');
+
+    // The reconnect starts from the cursor the closed socket actually got: no
+    // live frame was delivered, so replay supplies the compacted catch-up.
+    const reconnected = new FakeConnection();
+    assert.equal(chatRunRegistry.attachConnection('slow-subscriber', reconnected), true);
+    const replay = chatRunRegistry.replayEvents('slow-subscriber', 0);
+    assert.equal(replay.at(-1)?.kind, 'complete');
+    assert.equal(replay.at(-1)?.content, undefined, 'the terminal frame is replayed last');
+  });
+});
+
+test('reconnect replay keeps only the first and latest command snapshots', async () => {
+  await withIsolatedDatabase(() => {
+    const run = chatRunRegistry.startRun({
+      appSessionId: 'command-replay', provider: 'codex', providerSessionId: null, connection: null, userId: null,
+    });
+    assert.ok(run);
+
+    run.writer.send({ kind: 'tool_use', id: 'cmd-1', provider: 'codex', toolId: 'cmd-1', toolName: 'Bash' });
+    for (let index = 0; index < 1000; index++) {
+      run.writer.send({
+        kind: 'tool_result', id: 'cmd-1:result', provider: 'codex', toolId: 'cmd-1',
+        content: `${index}:${'x'.repeat(1024)}`,
+      });
+    }
+    const replay = chatRunRegistry.replayEvents('command-replay', 0);
+    assert.deepEqual(replay.map((event) => event.seq), [1, 2, 1001]);
+    assert.equal(replay.at(-1)?.content, `999:${'x'.repeat(1024)}`);
+    assert.ok(
+      replay.reduce((total, event) => total + (typeof event.content === 'string' ? event.content.length : 0), 0) <= 2100,
+      'a reconnect does not enqueue every historical command snapshot',
+    );
+    assert.deepEqual(chatRunRegistry.replayEvents('command-replay', 1001), []);
+  });
+});
+
+test('an expired run releases its replay cache and late writer events cannot regrow it', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    await withIsolatedDatabase(() => {
+      sessionsDb.createAppSession('expired-writer', 'codex', '/workspace/demo');
+      const connection = new FakeConnection();
+      const run = chatRunRegistry.startRun({
+        appSessionId: 'expired-writer', provider: 'codex', providerSessionId: null, connection, userId: null,
+      });
+      assert.ok(run);
+
+      run.writer.send({ kind: 'text', id: 'reply', provider: 'codex', content: 'hello' });
+      run.writer.send({ kind: 'complete', provider: 'codex', sessionId: 'native', exitCode: 0 });
+
+      // Still replayable during the retention window.
+      assert.equal(chatRunRegistry.getRun('expired-writer'), run);
+      assert.equal(chatRunRegistry.replayEvents('expired-writer', 0).length, 2);
+      assert.equal(run.events.size, 2);
+      assert.equal(run.snapshotSeqs.size, 1);
+
+      mock.timers.tick(FIVE_MINUTES);
+      assert.equal(chatRunRegistry.getRun('expired-writer'), undefined);
+      assert.equal(run.events.size, 0, 'expiry releases the buffered payloads');
+      assert.equal(run.snapshotSeqs.size, 0, 'expiry releases the replay index');
+
+      const deliveredBefore = connection.frames.length;
+      run.writer.send({ kind: 'stream_delta', provider: 'codex', sessionId: 'native', content: 'late' });
+      assert.equal(connection.frames.length, deliveredBefore + 1, 'the retained writer still delivers late frames');
+      assert.equal(connection.frames.at(-1)?.seq, 3, 'late frames keep a continuing sequence');
+      assert.equal(run.events.size, 0, 'late frames do not rebuild the expired replay cache');
+      assert.equal(run.snapshotSeqs.size, 0, 'late frames do not rebuild the replay index');
+      assert.deepEqual(chatRunRegistry.replayEvents('expired-writer', 0), []);
+
+      // Terminal idempotence still holds after the payloads are gone.
+      run.writer.send({ kind: 'complete', provider: 'codex', sessionId: 'native', exitCode: 1 });
+      assert.equal(connection.frames.filter((frame) => frame.kind === 'complete').length, 1);
+      assert.equal(run.events.size, 0);
+    });
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('replacing a completed run releases its cache immediately and its late events cannot regrow it', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    await withIsolatedDatabase(() => {
+      sessionsDb.createAppSession('replaced-writer', 'codex', '/workspace/demo');
+      const oldConnection = new FakeConnection();
+      const oldRun = chatRunRegistry.startRun({
+        appSessionId: 'replaced-writer', provider: 'codex', providerSessionId: null, connection: oldConnection, userId: null,
+      });
+      assert.ok(oldRun);
+      oldRun.writer.send({ kind: 'text', id: 'old-reply', provider: 'codex', content: 'old' });
+      oldRun.writer.send({ kind: 'complete', provider: 'codex', sessionId: 'native', exitCode: 0 });
+
+      const newRun = chatRunRegistry.startRun({
+        appSessionId: 'replaced-writer', provider: 'codex', providerSessionId: null, connection: new FakeConnection(), userId: null,
+      });
+      assert.ok(newRun);
+      assert.equal(chatRunRegistry.getRun('replaced-writer'), newRun);
+      assert.equal(oldRun.events.size, 0, 'replacement releases the old payloads without waiting for the timer');
+      assert.equal(oldRun.snapshotSeqs.size, 0, 'replacement releases the old replay index');
+
+      newRun.writer.send({ kind: 'text', id: 'new-reply', provider: 'codex', content: 'new' });
+      assert.deepEqual(chatRunRegistry.replayEvents('replaced-writer', 0).map((event) => event.id), ['new-reply']);
+
+      const deliveredBefore = oldConnection.frames.length;
+      oldRun.writer.send({
+        kind: 'tool_result', id: 'old-tool:result', provider: 'codex', toolId: 'old-tool', content: 'late old',
+      });
+      assert.equal(oldConnection.frames.length, deliveredBefore + 1, 'the old writer still delivers late frames');
+      assert.equal(oldRun.events.size, 0, 'a late keyed snapshot cannot regrow the displaced cache');
+      assert.equal(oldRun.snapshotSeqs.size, 0, 'a late keyed snapshot cannot regrow the displaced index');
+
+      mock.timers.tick(FIVE_MINUTES);
+      assert.equal(chatRunRegistry.getRun('replaced-writer'), newRun, 'the newer run keeps its own slot');
+      assert.equal(oldRun.events.size, 0, 'the old timer does not resurrect the displaced cache');
+      assert.equal(oldRun.snapshotSeqs.size, 0);
+
+      assert.deepEqual(
+        chatRunRegistry.replayEvents('replaced-writer', 0).map((event) => event.id),
+        ['new-reply'],
+        'the old timer never disturbs the newer run\'s replay',
+      );
+      assert.equal(newRun.events.size, 1);
+    });
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('replacing a passive run without an eviction timer releases its cache immediately', async () => {
+  await withIsolatedDatabase(() => {
+    sessionsDb.createAppSession('passive-replaced', 'codex', '/workspace/demo');
+    const passiveRun = chatRunRegistry.startRun({
+      appSessionId: 'passive-replaced', provider: 'codex', providerSessionId: null, connection: null, userId: null,
+      passive: true,
+    });
+    assert.ok(passiveRun);
+    passiveRun.writer.send({ kind: 'text', id: 'passive-reply', provider: 'codex', content: 'passive' });
+    assert.equal(passiveRun.events.size, 1);
+
+    const newRun = chatRunRegistry.startRun({
+      appSessionId: 'passive-replaced', provider: 'codex', providerSessionId: null, connection: null, userId: null,
+    });
+    assert.ok(newRun);
+    assert.equal(chatRunRegistry.getRun('passive-replaced'), newRun);
+    assert.equal(passiveRun.events.size, 0, 'replacement releases a passive run even though it never armed a timer');
+    assert.equal(passiveRun.snapshotSeqs.size, 0);
+
+    passiveRun.writer.send({
+      kind: 'tool_result', id: 'passive-tool:result', provider: 'codex', toolId: 'passive-tool', content: 'late',
+    });
+    assert.equal(passiveRun.events.size, 0, 'late keyed snapshots cannot regrow the passive cache');
+    assert.equal(passiveRun.snapshotSeqs.size, 0, 'late keyed snapshots cannot regrow the passive index');
+    assert.deepEqual(chatRunRegistry.replayEvents('passive-replaced', 0), []);
   });
 });
 

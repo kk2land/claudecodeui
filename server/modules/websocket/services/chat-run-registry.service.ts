@@ -172,6 +172,16 @@ function announceRunCompleted(appSessionId: string): void {
 let retainCompletedRun: (appSessionId: string) => boolean = () => false;
 
 /**
+ * Drops a run's replay payloads while its object may still be referenced by a
+ * longer-lived writer. Recording is ownership-gated, so late events keep
+ * flowing to that writer's connections without rebuilding an unreachable cache.
+ */
+function releaseReplayPayloads(run: ChatRun): void {
+  run.events.clear();
+  run.snapshotSeqs.clear();
+}
+
+/**
  * Schedules one run's eviction. The timer is bound to the run it was armed
  * for: a later run can take the session's slot while this one's retention —
  * re-armed for as long as the guard holds — is still pending, and firing on
@@ -179,14 +189,17 @@ let retainCompletedRun: (appSessionId: string) => boolean = () => false;
  */
 function evictRunLater(run: ChatRun): void {
   const timer = setTimeout(() => {
-    if (runs.get(run.appSessionId) !== run || run.status !== 'completed') {
-      return;
+    if (run.status !== 'completed') return;
+    if (runs.get(run.appSessionId) === run) {
+      if (retainCompletedRun(run.appSessionId)) {
+        evictRunLater(run);
+        return;
+      }
+      runs.delete(run.appSessionId);
     }
-    if (retainCompletedRun(run.appSessionId)) {
-      evictRunLater(run);
-      return;
-    }
-    runs.delete(run.appSessionId);
+    // The slot may already belong to a newer run; release this run's payloads
+    // anyway so its retained writer cannot keep an unreachable cache alive.
+    releaseReplayPayloads(run);
   }, COMPLETED_RUN_RETENTION_MS);
 
   // Never keep the process alive just to evict a buffered run.
@@ -243,6 +256,11 @@ function decorateAndRecordEvent(run: ChatRun, message: NormalizedMessage): Norma
     run.workerHandoff = message.workerHandoff === true;
     evictRunLater(run);
   }
+
+  // Only the session's current run is replayable. A displaced run's writer may
+  // still deliver late provider frames, but it must never re-grow its released
+  // maps or leak into the newer run's replay.
+  if (runs.get(run.appSessionId) !== run) return outbound;
 
   const snapshotKey = snapshotReplayKey(outbound);
   if (snapshotKey !== null) {
@@ -433,6 +451,10 @@ export const chatRunRegistry = {
         ...input, passive: false, deferStartNotification: false, providerSessionId: run.providerSessionId,
       })!.writer;
     };
+    // A completed run may still be retained by an older writer; replacing it
+    // makes its replay unreachable, so release those payloads now rather than
+    // waiting for a timer a passive run never armed.
+    if (existing) releaseReplayPayloads(existing);
     runs.set(input.appSessionId, run);
     if (run.status === 'running' && run.startNotified) {
       const snapshot = snapshotRun(run);

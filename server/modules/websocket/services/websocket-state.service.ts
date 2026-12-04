@@ -9,6 +9,41 @@ import type { RealtimeClientConnection } from '@/shared/types.js';
 export const WS_OPEN_STATE = 1;
 
 /**
+ * Pending bytes a chat socket may have before the gateway stops enqueueing
+ * live or replayed events. Healthy sockets stay far below this; a stalled tab
+ * catches up through `chat.subscribe` once it reconnects instead of growing the
+ * server process with an unbounded WebSocket send buffer.
+ */
+export const MAX_CHAT_SOCKET_PENDING_BYTES = 1024 * 1024;
+
+/** WebSocket "try again later" close code for a congested Codex subscriber. */
+export const WS_CLOSE_TRY_AGAIN_LATER = 1013;
+
+/**
+ * Ordered, Codex-only backpressure guard.
+ *
+ * Once a Codex subscriber has at least {@link MAX_CHAT_SOCKET_PENDING_BYTES}
+ * queued, close it gracefully instead of dropping individual frames. `ws`
+ * enqueues the close frame after everything already accepted, so the client
+ * sees a contiguous prefix and no later `seq` overtakes a skipped one. The
+ * existing browser `onclose` reconnect then refreshes history and replays from
+ * its real `lastSeq`. Returns true when the socket was asked to close.
+ */
+export function closeCongestedChatSocket(connection: RealtimeClientConnection): boolean {
+  const closable = connection as RealtimeClientConnection & {
+    close?: (code?: number, reason?: string) => void;
+    bufferedAmount?: unknown;
+  };
+  if (typeof closable.close !== 'function'
+    || typeof closable.bufferedAmount !== 'number'
+    || !(closable.bufferedAmount >= MAX_CHAT_SOCKET_PENDING_BYTES)) {
+    return false;
+  }
+  closable.close(WS_CLOSE_TRY_AGAIN_LATER, 'chat backlog');
+  return true;
+}
+
+/**
  * Shared registry of active chat WebSocket connections.
  *
  * Project/session services publish realtime updates by iterating this set.
