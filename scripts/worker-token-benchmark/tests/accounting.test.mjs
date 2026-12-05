@@ -126,8 +126,8 @@ test("recorded replay/calibration evidence never used a sub-16 cap", () => {
 
 test("candidate fixture is a historical bilingual snapshot and keeps only counts", () => {
   const fixture = JSON.parse(readFileSync(resolve(BENCH_ROOT, "fixtures/candidates.json"), "utf8"));
-  const historical = JSON.parse(readFileSync(resolve(BENCH_ROOT, "fixtures/current-inputs.json"), "utf8"));
-  assert.equal(historical.files.entry.sha256, fixture.docs.entry.sha256);
+  // The bilingual sample is historical and self-contained; live docs legitimately move on.
+  assert.equal(fixture.docs.entry.sha256, "8eba8da14891779469d5b892fd8229bb84c0d1853c4881a683d96bc456c1c56d");
   assert.equal(fixture.docs.versions.measured.coreSha256, fixture.docs.core.sha256);
   assert.equal(fixture.docs.versions.measured.entrySha256, fixture.docs.entry.sha256);
   assert.equal(fixture.docs.versions.measured.coreSha256, "8c247a326e2a9c659546addbe586ef20dcc1ede6b8dd64b69169d8f4f238a91b");

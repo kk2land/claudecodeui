@@ -16,12 +16,15 @@ const runTokenize = (args, cwd) =>
 
 test("tokenize resolves relative paths against the caller cwd (repo root)", () => {
   const out = runTokenize(["plugins/worker/CLOUDCLI-WORKERS.md"], REPO_ROOT);
-  assert.match(out, /^\s+132\s+678 B\s+plugins\/worker\/CLOUDCLI-WORKERS\.md$/m);
+  assert.match(out, /^\s+\d+\s+\d+ B\s+plugins\/worker\/CLOUDCLI-WORKERS\.md$/m);
 });
 
 test("tokenize still accepts absolute paths and benchmark-root relative paths", () => {
   const absolute = runTokenize([resolve(REPO_ROOT, "plugins/worker/CLOUDCLI-WORKERS.md")], "/tmp");
-  assert.match(absolute, /^\s+132\s/m);
+  const relative = runTokenize(["plugins/worker/CLOUDCLI-WORKERS.md"], REPO_ROOT);
+  const counts = (out) => out.match(/^\s+(\d+)\s+(\d+) B\s+/m)?.slice(1);
+  assert.deepEqual(counts(absolute), counts(relative));
+  assert.match(absolute, /^\s+\d+\s+\d+ B\s+\/.*CLOUDCLI-WORKERS\.md$/m);
   const benchRelative = runTokenize(["src/lib.mjs"], BENCH_ROOT);
   assert.match(benchRelative, /^\s+\d+\s+\d+ B\s+src\/lib\.mjs$/m);
 });

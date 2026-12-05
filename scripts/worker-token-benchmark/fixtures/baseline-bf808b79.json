@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "frozenAt": "2026-12-03T04:04:16.346Z",
+  "frozenAt": "2026-12-05T01:47:51.207Z",
   "baseRev": "bf808b79",
   "baseCommit": {
     "subject": "codex-app-server",
@@ -95,20 +95,20 @@
     "repoAgentsForWorker": "# Repository guidance\n\n## Backend code\n\nFor every task that creates, modifies, refactors, or reviews backend code under `server/`, load and follow `$backend-module-standards` from `.agents/skills/backend-module-standards/SKILL.md`. Apply it only to backend code; do not impose those architecture rules on the frontend.\n\n## Frontend code\n\nFor every task that creates, modifies, refactors, or reviews frontend code under `src/`, load and follow `$frontend-module-standards` from `.agents/skills/frontend-module-standards/SKILL.md`. Apply it only to frontend code; do not impose those architecture rules on the backend.\n\n## Branch maintenance: main into codex-app-server\n\nThe long-lived integration branch is `codex-app-server`. Design changes so future updates from `main` can be merged **into `codex-app-server`** with minimal conflicts and clear behavior.\n\n- Before implementation, inspect the difference from `main` and identify shared files likely to change upstream. Keep provider code in its owning directory under `server/modules/providers/list/`.\n- Prefer small, additive changes to registries, capabilities, routes, shared contracts, and UI entry points. Reuse existing provider interfaces and normalized events. Add optional extension points only when required by real consumers, with existing providers retaining their behavior.\n- Keep Codex-specific protocol and controls inside the Codex adapter. Do not copy Codex's implementation or broadly rename/refactor shared code just to add a provider. Do not combine provider work with unrelated formatting, file moves, cleanup, or dependency upgrades.\n- Drive UI availability from actual provider capabilities. Unsupported plan, steer, history, permission, or model features must be reported explicitly rather than simulated as native support.\n- Preserve upstream database migrations. Add incremental, compatible migrations for new provider constraints or state, preserving existing data, columns, and indexes.\n- Separate provider implementation, necessary shared integration, and unrelated fixes into reviewable commits. Keep shared-file edits localized so upstream changes remain recognizable.\n- After bringing `main` into this branch, reconcile its provider/runtime/UI changes with Codex app-server behavior. Run the affected provider and shared-path regressions, plus the repository's applicable build, type, and lint checks.\n\n## DeepSeek Harness (`dsh`) status\n\nThe `dsh` app provider was removed: no registry entry, capability row, chat or\nsettings entry, model catalog, auth check, MCP writer, skills, runtime controls,\nsession watcher, retention sweep or transcript reader remain, and its HTTP\nendpoints answer `UNSUPPORTED_PROVIDER`. Do not reintroduce it without a new\nagreed plan; the repository guidance that described its ACP/headless scope is\nhistorical (see the git history of `server/modules/providers/list/dsh/`).\n\nStored `dsh` rows, transcripts, `provider_models` records,\n`session_runtime_settings` rows and `$DSH_HOME` credentials must be preserved:\nthey stay in the database, are excluded from the session lists and draft\ndispatch by the `RETIRED_SESSION_PROVIDERS` predicate, and are only ever archived\nor deleted without touching their native files.\n\nTwo independent DSH paths remain and must keep working:\n\n- The bundled Worker plugin keeps `dsh` only as a historical record type. Its\n  workers, runs, notifications and native data stay in SQLite/disk untouched,\n  but are hidden from every Worker list, history page and notification view.\n  Queued DSH runs are skipped by admission and recovery, while new dispatch and\n  resume are rejected with `WORKER_TYPE_UNSUPPORTED`. Executable Worker engines\n  are Pi, Codex and agy.\n- The project-scheduler plugin keeps `dsh` agent configuration readable. Native\n  scheduled prompt sessions and resident tasks are Codex-only, so the host\n  refuses a `dsh` job explicitly instead of starting a session it cannot read.\n\n## Android release APK\n\nBuild signed Android release APKs for `arm64-v8a` only.\n\n## Service restarts\n\n- Codex may restart the `dev` service (`localhost:3000`) as needed for testing.\n- Leave non-`dev` service restarts, including `tap` on port `3001`, to the user. Do not stop or restart those services during builds, deployment, or verification unless the user explicitly requests that specific restart.\n- For non-`dev` deployments, prepare the code and build artifacts, then report that the build is ready for the user to restart the service. A general request to deploy does not authorize a non-`dev` restart.\n\n## Local manual testing\n\nUse this flow when a change needs to be verified in a real browser:\n\n1. Codex runs `npm run build` from this repository and checks that it succeeds.\n2. Codex runs these commands directly, in order, without asking the user to run them or confirm:\n   - `/Users/agent/Projects/ops/cloudcli_init.sh 1`\n   - `/Users/agent/Projects/ops/cloudcli.sh dev`\n3. Codex confirms `http://localhost:3000` is ready and checks `/Users/agent/workspaces/tap/dev/cloudcli.log` for startup and plugin errors, then uses `$ego-browser` to open `http://localhost:3000` and verify the affected frontend functionality.\n\nThe `dev` command serves the existing build output in `dist-server/server/modules/cli/cli.js` using the home directory `/Users/agent/workspaces/tap/dev`, and starts it in the background with `nohup ... >$HOME/cloudcli.log 2>&1 &`. Run the startup commands in a persistent terminal session and keep that session open during testing; a short-lived execution can return successfully without leaving the background server running. If code changes during verification, Codex rebuilds, reruns both commands in order, confirms readiness, and then continues browser verification.\n\nCodex can stop the service directly with `/Users/agent/Projects/ops/cloudcli.sh dev stop`. The `stop` command only waits for the running service to shut down; it does not restart it.\n\nCredentials stay out of Git. The test username and password live in `.claude/local-testing.env` (untracked and gitignored) as `CLAUDECODEUI_TEST_USERNAME` and `CLAUDECODEUI_TEST_PASSWORD`; read them locally when you actually run a browser test. Never copy the password into tracked files or into this document.\n"
   },
   "currentInputs": {
-    "capturedAt": "2026-12-03T04:04:15.935Z",
+    "capturedAt": "2026-12-05T01:47:50.901Z",
     "note": "Current production docs read from the working tree. Regenerate freeze after any edit to these files; the report never mixes these counts with the historical bilingual sample.",
     "files": {
       "entry": {
         "path": "plugins/worker/CLOUDCLI-WORKERS.md",
-        "sha256": "8eba8da14891779469d5b892fd8229bb84c0d1853c4881a683d96bc456c1c56d",
-        "bytes": 678,
-        "tokens": 132
+        "sha256": "47341626ce8501c3e33ca2e80d19fcd7e3a09ff89e88d932d98b65a75e43de6a",
+        "bytes": 1314,
+        "tokens": 242
       },
       "core": {
         "path": "plugins/worker/skills/cloudcli-workers/SKILL.md",
-        "sha256": "6c3a062a1a670925eb9b3b8084f67253fb22c3e4aee53d8e333e731ef1c4ed70",
-        "bytes": 6868,
-        "tokens": 1617
+        "sha256": "f53dfc514f80eae9c92be33fd6f960cec1d8603d8e13089d8f64737e400ba044",
+        "bytes": 9382,
+        "tokens": 2166
       },
       "routing": {
         "path": "plugins/worker/skills/cloudcli-workers/references/routing.md",
@@ -118,9 +118,9 @@
       },
       "workflows": {
         "path": "plugins/worker/skills/cloudcli-workers/references/workflows.md",
-        "sha256": "cf8f24dff30048d302e86891fb96667d411c9c19705957ff4366b9b839d0b87d",
-        "bytes": 9800,
-        "tokens": 2340
+        "sha256": "e3bdb25a1352a4c1a18d5b3744015cb63b1c7880df39c67946fae4576271f810",
+        "bytes": 11304,
+        "tokens": 2690
       },
       "legacy": {
         "path": "plugins/worker/skills/cloudcli-workers/references/legacy.md",
@@ -129,8 +129,8 @@
         "tokens": 1335
       }
     },
-    "hot": 1749,
-    "total": 6778
+    "hot": 2408,
+    "total": 7787
   },
   "toolSurface": {
     "label": "base-bf808b79",
@@ -1128,7 +1128,7 @@
         "worker_wait",
         "worker_yield"
       ],
-      "fingerprint": "c5a3c9f0b24c92050596d2e7c14f16ee6561f3aa5b239186eb16572e485442b5",
+      "fingerprint": "27d8733b619c03fff828178816e6d29b99cf5a55e5f0b499c55ca55dba0f6a9e",
       "source": {
         "path": "plugins/worker/server/mcp.ts",
         "sha256": "203ab8ef2f5702c0c03fb58a9760f405cb5b3e188e989f308310b8dd42c045d4",
@@ -1142,8 +1142,8 @@
         },
         {
           "path": "plugins/worker/server/tasks.ts",
-          "sha256": "fcb22960ef2e3a1c414a28b4e084c7255c4fbc307c85c12715e3b898cb34ad24",
-          "bytes": 9116
+          "sha256": "110586889fbd3d9416688059c3c5cbfa0f9ceb79cd468e1a62e432ebff340109",
+          "bytes": 9918
         }
       ]
     }

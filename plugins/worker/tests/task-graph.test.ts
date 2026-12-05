@@ -20,6 +20,7 @@ import type { TestContext } from "node:test";
 import { WorkerService } from "../server/service.js";
 import type {
   WorkerOwner,
+  WorkerNotification,
   WorkerRecord,
   WorkerRun,
   WorkerSettingsInput,
@@ -223,6 +224,149 @@ describe("worker task panel", () => {
     } finally {
       reopened.close();
     }
+  });
+});
+
+describe("worker task update acknowledgement", () => {
+  test("acks only the matching terminal event after a successful CAS", async (t: TestContext) => {
+    const { service, project } = createService(t, root("worker-task-ack-"));
+    initRepo(project);
+    await service.submitTasks("owner-1", {
+      planId: "ack",
+      tasks: [
+        taskItem(service, "parent-1", "A"),
+        taskItem(service, "parent-1", "B"),
+      ],
+    });
+    const a = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+    const b = await waitTaskStatus(service, "parent-1", "B", ["review"]);
+    const terminal = service
+      .notifications("owner-1")
+      .filter((item) => item.status !== "running");
+    const aEvent = terminal.find((item) => item.taskId === "A");
+    const bEvent = terminal.find((item) => item.taskId === "B");
+    assert.ok(aEvent);
+    assert.ok(bEvent);
+
+    const clone = (
+      id: string,
+      overrides: Partial<WorkerNotification>,
+    ): WorkerNotification => ({
+      ...aEvent,
+      id,
+      delivery: "pending",
+      batchId: null,
+      ...overrides,
+    });
+    const stale = clone("event-stale", { runId: "run-old" });
+    const soft = clone("event-soft", { status: "running" });
+    const foreign = clone("event-foreign", {
+      ownerId: "owner-2",
+      workerId: "worker-other",
+    });
+    service.store.saveNotification(stale);
+    service.store.saveNotification(soft);
+    service.store.saveNotification(foreign);
+
+    const handoff = (eventId: string) =>
+      service.updateTask("owner-1", {
+        taskId: "A",
+        version: a.version,
+        runId: a.runId,
+        action: "handoff",
+        eventId,
+      });
+
+    assert.equal(handoff(bEvent.id).ack?.acknowledged, false);
+    assert.equal(service.store.notification(bEvent.id)?.delivery, "pending");
+    assert.equal(handoff(stale.id).ack?.acknowledged, false);
+    assert.equal(service.store.notification(stale.id)?.delivery, "pending");
+    assert.equal(handoff(soft.id).ack?.acknowledged, false);
+    assert.equal(service.store.notification(soft.id)?.delivery, "pending");
+    assert.equal(handoff(foreign.id).ack?.acknowledged, false);
+    assert.equal(service.store.notification(foreign.id)?.delivery, "pending");
+
+    // Standalone ack is unchanged: it settles delivery without deciding the task.
+    assert.deepEqual(service.ack("owner-1", [soft.id]), { acknowledged: 1 });
+    assert.equal(service.store.notification(soft.id)?.delivery, "delivered");
+
+    // The default update receipt is unchanged; a matching event still acknowledges without a view.
+    const plain = service.updateTask("owner-1", {
+      taskId: "A",
+      version: a.version,
+      runId: a.runId,
+      action: "handoff",
+    });
+    assert.equal(plain.ack, undefined);
+    assert.equal(plain.task.status, "review");
+    assert.ok(plain.attempt);
+    const handoffAck = service.updateTask("owner-1", {
+      taskId: "A",
+      version: a.version,
+      runId: a.runId,
+      action: "handoff",
+      eventId: aEvent.id,
+    });
+    assert.equal(handoffAck.ack?.acknowledged, true);
+    assert.equal(service.store.notification(aEvent.id)?.delivery, "delivered");
+
+    const accepted = service.updateTask("owner-1", {
+      taskId: "A",
+      version: a.version,
+      runId: a.runId,
+      action: "accept",
+      view: "compact",
+      eventId: aEvent.id,
+    });
+    assert.equal(accepted.ack?.acknowledged, true);
+    assert.equal(accepted.taskId, "A");
+    assert.equal(accepted.version, a.version);
+    assert.equal(accepted.status, "accepted");
+    assert.equal(accepted.runId, a.runId);
+    assert.equal(accepted.workerId, a.workerId);
+    assert.ok(!("attempt" in accepted));
+    assert.ok(!("excerpt" in accepted));
+    assert.equal(service.store.notification(aEvent.id)?.delivery, "delivered");
+
+    // A failed CAS never reaches the ack step.
+    const late = clone("event-late", {});
+    service.store.saveNotification(late);
+    assert.throws(() =>
+      service.updateTask("owner-1", {
+        taskId: "A",
+        version: a.version + 1,
+        runId: a.runId,
+        action: "accept",
+        eventId: late.id,
+      }),
+    );
+    assert.equal(service.store.notification(late.id)?.delivery, "pending");
+    assert.equal(service.store.notification(bEvent.id)?.delivery, "pending");
+    assert.equal(
+      service.taskPanelResult(panelQuery("parent-1"), "B").summary.version,
+      b.version,
+    );
+
+    // A compact receipt after rework describes the exact post-CAS version, not the old attempt.
+    const reworked = service.updateTask("owner-1", {
+      taskId: "B",
+      version: b.version,
+      runId: b.runId,
+      action: "rework",
+      notes: "redo",
+      view: "compact",
+      eventId: bEvent.id,
+    });
+    assert.equal(reworked.taskId, "B");
+    assert.equal(reworked.version, b.version + 1);
+    assert.equal(reworked.status, "ready");
+    assert.equal(reworked.runId, null);
+    assert.equal(reworked.workerId, null);
+    assert.equal(reworked.ack?.acknowledged, true);
+    assert.ok(!("attempt" in reworked));
+    assert.ok(!("excerpt" in reworked));
+    assert.equal(service.store.notification(bEvent.id)?.delivery, "delivered");
+    await waitTaskStatus(service, "parent-1", "B", ["review"]);
   });
 });
 

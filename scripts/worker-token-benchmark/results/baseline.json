@@ -1,6 +1,6 @@
 {
   "schemaVersion": 3,
-  "generatedAt": "2026-12-03T04:26:10.010Z",
+  "generatedAt": "2026-12-05T01:47:52.757Z",
   "baseRev": "bf808b79",
   "target": {
     "model": "openai/gpt-6.2-sol",
@@ -129,20 +129,20 @@
     }
   },
   "currentInputs": {
-    "capturedAt": "2026-12-03T04:04:15.935Z",
+    "capturedAt": "2026-12-05T01:47:50.901Z",
     "note": "Current production docs read from the working tree. Regenerate freeze after any edit to these files; the report never mixes these counts with the historical bilingual sample.",
     "files": {
       "entry": {
         "path": "plugins/worker/CLOUDCLI-WORKERS.md",
-        "sha256": "8eba8da14891779469d5b892fd8229bb84c0d1853c4881a683d96bc456c1c56d",
-        "bytes": 678,
-        "tokens": 132
+        "sha256": "47341626ce8501c3e33ca2e80d19fcd7e3a09ff89e88d932d98b65a75e43de6a",
+        "bytes": 1314,
+        "tokens": 242
       },
       "core": {
         "path": "plugins/worker/skills/cloudcli-workers/SKILL.md",
-        "sha256": "6c3a062a1a670925eb9b3b8084f67253fb22c3e4aee53d8e333e731ef1c4ed70",
-        "bytes": 6868,
-        "tokens": 1617
+        "sha256": "f53dfc514f80eae9c92be33fd6f960cec1d8603d8e13089d8f64737e400ba044",
+        "bytes": 9382,
+        "tokens": 2166
       },
       "routing": {
         "path": "plugins/worker/skills/cloudcli-workers/references/routing.md",
@@ -152,9 +152,9 @@
       },
       "workflows": {
         "path": "plugins/worker/skills/cloudcli-workers/references/workflows.md",
-        "sha256": "cf8f24dff30048d302e86891fb96667d411c9c19705957ff4366b9b839d0b87d",
-        "bytes": 9800,
-        "tokens": 2340
+        "sha256": "e3bdb25a1352a4c1a18d5b3744015cb63b1c7880df39c67946fae4576271f810",
+        "bytes": 11304,
+        "tokens": 2690
       },
       "legacy": {
         "path": "plugins/worker/skills/cloudcli-workers/references/legacy.md",
@@ -163,8 +163,8 @@
         "tokens": 1335
       }
     },
-    "hot": 1749,
-    "total": 6778
+    "hot": 2408,
+    "total": 7787
   },
   "toolSurfaces": {
     "base": {
@@ -675,7 +675,7 @@
         "worker_wait",
         "worker_yield"
       ],
-      "fingerprint": "c5a3c9f0b24c92050596d2e7c14f16ee6561f3aa5b239186eb16572e485442b5",
+      "fingerprint": "27d8733b619c03fff828178816e6d29b99cf5a55e5f0b499c55ca55dba0f6a9e",
       "source": {
         "path": "plugins/worker/server/mcp.ts",
         "sha256": "203ab8ef2f5702c0c03fb58a9760f405cb5b3e188e989f308310b8dd42c045d4",
@@ -689,8 +689,8 @@
         },
         {
           "path": "plugins/worker/server/tasks.ts",
-          "sha256": "fcb22960ef2e3a1c414a28b4e084c7255c4fbc307c85c12715e3b898cb34ad24",
-          "bytes": 9116
+          "sha256": "110586889fbd3d9416688059c3c5cbfa0f9ceb79cd468e1a62e432ebff340109",
+          "bytes": 9918
         }
       ]
     }
@@ -699,7 +699,7 @@
     "status": "uncalibrated",
     "reason": "same-count-schema-changed",
     "nativeToolTokens": null,
-    "currentFingerprint": "c5a3c9f0b24c92050596d2e7c14f16ee6561f3aa5b239186eb16572e485442b5",
+    "currentFingerprint": "27d8733b619c03fff828178816e6d29b99cf5a55e5f0b499c55ca55dba0f6a9e",
     "calibratedFingerprint": "f7a0045a5c9395829824ddbdc0394cbd1fad5a672d2a79ed3c8736eaace61650",
     "calibratedToolCount": 16,
     "historicalFingerprint": "f7a0045a5c9395829824ddbdc0394cbd1fad5a672d2a79ed3c8736eaace61650"

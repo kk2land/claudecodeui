@@ -69,6 +69,22 @@ old host or an existing Markdown plan.
 - A notification may carry `taskId`, `version`, `reason`, and `evidence`. If evidence is sufficient,
   verify the actual diffs/logs/artifacts, make a CAS `worker_task_update`, and `ack`. Routine
   completion does not require `worker_task_result`, `worker_task_snapshot`, or `worker_logs`.
+- When the schema supports views, use `worker_task_result({ view: "compact" })` for one selected
+  attempt's actual cwd/artifacts and outcome without the plan or attempt history. Use
+  `view: "report"` only when you need that exact attempt's verbatim final text. Use `full: true`
+  only for intentional history; when combined with `view`, `full: true` wins and returns the
+  full-history result. Use `worker_logs` only for narrow raw-log pages when the compact evidence is
+  insufficient.
+- Where supported, pass `view: "compact"` and the matching terminal notification's `eventId` to the
+  same CAS `worker_task_update` to decide and acknowledge in one call; read `ack.acknowledged` to
+  confirm. A successful update has already applied the decision even when `ack.acknowledged` is
+  `false`; do not retry the decision. Use standalone `worker_ack` only for the verified event you
+  actually handled if it still requires a receipt (for example an old or invalidated terminal
+  record, or a reminder with no matching CAS). The compact receipt is just the post-CAS
+  `taskId`/`version`/`status`/`runId`/`workerId`, `affected`, and the actual ack. Only a matching
+  task/version/run terminal event is acknowledged (never a stale, mismatched, or `running` reminder
+  event). If an older schema lacks `view` or `eventId`, use the default result and the standalone
+  `worker_ack`; notifications, reminders, and acceptance behavior are otherwise unchanged.
 - `accept`: `review`, successful attempt, accepted dependencies; idempotent.
 - `rework`: `review` or `accepted`; same `taskId`, new attempt, version + 1; invalidates downstream.
 - `handoff`: an existing result (`running`/`review`/`accepted`); same `taskId`/`version`/`runId`,
@@ -85,7 +101,8 @@ old host or an existing Markdown plan.
   invalidated current version may have no run yet: use the returned `version` with `runId: null`.
   An accepted version may be reworked in place; new unrelated work uses a new `taskId`.
 - `worker_task_snapshot` defaults to unresolved tasks and is paged with `nextCursor`.
-  `worker_task_result` returns a summary by default; pass `full: true` for the report.
+  `worker_task_result` returns a summary by default; prefer `view: "compact"` for review and
+  `full: true` only for intentional history.
 
 ## 5. Waiting, Stop, and budget
 

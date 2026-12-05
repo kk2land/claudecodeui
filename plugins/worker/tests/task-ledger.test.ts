@@ -894,6 +894,16 @@ test("a late result from an invalidated running dependent is preserved, not prom
         ?.detail?.attempts.find((item) => item.version === 2)?.finalText,
       "B raw output with markers <!-- worker-task -->",
     );
+    const compactReuse = ledger.result(scope, {
+      taskId: "B",
+      view: "compact",
+    });
+    assert.equal(compactReuse?.summary.version, 2);
+    assert.equal(compactReuse?.attempt?.version, 2);
+    assert.equal(compactReuse?.attempt?.kind, "reuse");
+    assert.equal(compactReuse?.attempt?.runId, "run-b");
+    assert.equal(compactReuse?.attempt?.cwd, null);
+    assert.equal(compactReuse?.finalText, undefined);
     assert.deepEqual(statuses(ledger).C, { status: "ready", version: 1 });
   } finally {
     dispose();
@@ -1417,6 +1427,160 @@ test("default results and receipts omit 10k verbatim text; full keeps one copy p
     assert.equal(
       JSON.stringify(byRun).split("UNIQUE_TAIL_MARKER_10K").length - 1,
       1,
+    );
+  } finally {
+    dispose();
+  }
+});
+
+test("compact review and report keep exact attempt loci without plan or history", () => {
+  const { ledger, dispose } = openLedger();
+  const raw1 = "v1-" + "x".repeat(3_000) + "-TAIL1";
+  const raw2 = "v2-" + "y".repeat(3_000) + "-TAIL2";
+  try {
+    ledger.submit(scope, {
+      planId: "plan-compact",
+      baseline: "base-compact",
+      tasks: [task({ taskId: "A" })],
+    });
+    ledger.launchDecision(scope, { taskId: "A", inputVersion: "iv-1" });
+    ledger.associateRun(scope, {
+      taskId: "A",
+      version: 1,
+      runId: "run-1",
+      workerId: "worker-A",
+      inputVersion: "iv-1",
+    });
+    ledger.finishRun(scope, {
+      taskId: "A",
+      version: 1,
+      runId: "run-1",
+      outcome: "succeeded",
+      finalText: raw1,
+      conclusion: "A one",
+      verification: "v1 ok",
+      evidence: ["evidence/a1.log"],
+      artifacts: [{ path: "out/a1.md", commit: "c1" }],
+      workspace: { mode: "existing", path: "/work/a-one" },
+      parsed: true,
+    });
+    ledger.update(scope, {
+      taskId: "A",
+      version: 1,
+      runId: "run-1",
+      action: "rework",
+      notes: "redo",
+    });
+    ledger.launchDecision(scope, { taskId: "A", inputVersion: "iv-2" });
+    ledger.associateRun(scope, {
+      taskId: "A",
+      version: 2,
+      runId: "run-2",
+      workerId: "worker-A",
+      inputVersion: "iv-2",
+    });
+    ledger.finishRun(scope, {
+      taskId: "A",
+      version: 2,
+      runId: "run-2",
+      outcome: "succeeded",
+      finalText: raw2,
+      conclusion: "A two",
+      verification: "v2 ok",
+      evidence: ["evidence/a2.log"],
+      artifacts: [{ path: "out/a2.md", commit: "c2" }],
+      workspace: { mode: "existing", path: "/work/a-two" },
+      parsed: true,
+    });
+
+    const current = ledger.result(scope, { taskId: "A", view: "compact" });
+    assert.equal(current?.summary.version, 2);
+    assert.equal(current?.summary.status, "review");
+    assert.equal(current?.attempt?.version, 2);
+    assert.equal(current?.attempt?.runId, "run-2");
+    assert.equal(current?.attempt?.workerId, "worker-A");
+    assert.equal(current?.attempt?.cwd, "/work/a-two");
+    assert.deepEqual(current?.attempt?.artifacts, [
+      { path: "out/a2.md", commit: "c2" },
+    ]);
+    assert.equal(current?.conclusion, "A two");
+    assert.equal(current?.verification, "v2 ok");
+    assert.deepEqual(current?.evidence, ["evidence/a2.log"]);
+    assert.equal(current?.parsed, true);
+    assert.ok(current?.excerpt?.startsWith("v2-"));
+    assert.equal(current?.finalText, undefined);
+    assert.ok(!("report" in (current as object)));
+    assert.ok(!("detail" in (current as object)));
+    assert.ok(!JSON.stringify(current).includes(raw2));
+
+    // A historical run keeps its own locator/cwd/artifacts while the summary stays current.
+    const historical = ledger.result(scope, { runId: "run-1", view: "compact" });
+    assert.equal(historical?.summary.version, 2);
+    assert.equal(historical?.attempt?.version, 1);
+    assert.equal(historical?.attempt?.runId, "run-1");
+    assert.equal(historical?.attempt?.cwd, "/work/a-one");
+    assert.deepEqual(historical?.attempt?.artifacts, [
+      { path: "out/a1.md", commit: "c1" },
+    ]);
+    assert.equal(historical?.conclusion, "A one");
+    assert.ok(!JSON.stringify(historical).includes(raw1));
+
+    const report = ledger.result(scope, { runId: "run-1", view: "report" });
+    assert.equal(report?.attempt?.version, 1);
+    assert.equal(report?.finalText, raw1);
+    assert.ok(!("detail" in (report as object)));
+    assert.ok(!JSON.stringify(report).includes(raw2));
+    assert.equal(
+      ledger.result(scope, { taskId: "A", view: "report" })?.finalText,
+      raw2,
+    );
+
+    // Omitted view and full:true keep the existing projections.
+    const plain = ledger.result(scope, { taskId: "A" });
+    assert.ok(plain?.report?.includes("A two"));
+    assert.equal(plain?.attempt?.finalText, undefined);
+    assert.equal(plain?.detail, undefined);
+    assert.equal(
+      ledger.result(scope, { taskId: "A", full: true })?.detail?.attempts.length,
+      2,
+    );
+
+    // full:true wins over a compact/report view, while a mismatched pair stays not-found.
+    const fullCompact = ledger.result(scope, {
+      taskId: "A",
+      full: true,
+      view: "compact",
+    });
+    assert.ok(fullCompact?.report?.includes("A two"));
+    assert.equal(fullCompact?.detail?.attempts.length, 2);
+    assert.equal(fullCompact?.attempt?.finalText, undefined);
+    const fullReport = ledger.result(scope, {
+      taskId: "A",
+      full: true,
+      view: "report",
+    });
+    assert.equal(fullReport?.detail?.attempts.length, 2);
+    assert.ok(
+      fullReport?.detail?.attempts.some((item) => item.finalText === raw1),
+    );
+    // A boolean `full` cannot pick the compact overload even with a compact view: runtime full
+    // wins, so the type must stay the summary/compact union and expose `report`.
+    const dynamicFull: boolean = Date.now() > 0;
+    const dynamicResult = ledger.result(scope, {
+      taskId: "A",
+      view: "compact",
+      full: dynamicFull,
+    });
+    if (!dynamicResult || !("report" in dynamicResult))
+      assert.fail("a boolean full must keep the summary/compact union");
+    assert.ok(dynamicResult?.report?.includes("A two"));
+    assert.equal(
+      ledger.result(scope, {
+        taskId: "A",
+        runId: "run-missing",
+        view: "compact",
+      }),
+      null,
     );
   } finally {
     dispose();

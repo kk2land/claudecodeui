@@ -72,10 +72,29 @@ check the actual diff/artifact and make a CAS `worker_task_update`, then `ack`. 
 does not require `worker_task_result`, `worker_task_snapshot`, or `worker_logs`; use the summary,
 full report, pagination, or logs only when the evidence is insufficient.
 
+Prefer the compact fast path when the host schema offers it. `worker_task_result({ view: "compact" })`
+returns the current task state plus the exact selected attempt locator, actual cwd/artifacts, and
+conclusion/verification/evidence/reason with a parsed flag and excerpt, but no plan or attempt
+history. `view: "report"` adds only that selected attempt's verbatim final text. Use `full: true`
+only for intentional history; `full: true` wins over `view` and returns the full-history result. Use
+`worker_logs` for narrow raw-log pages when the evidence is still insufficient.
+
+Pass `view: "compact"` and the matching terminal notification's `eventId` in the same CAS
+`worker_task_update` to decide and acknowledge in one call, then read `ack.acknowledged`. A
+successful update applied the decision even when `ack.acknowledged: false`; do not retry the
+decision. Use standalone `worker_ack` only for the verified event you actually handled if it still
+requires a receipt (for example an old or invalidated terminal record, or a reminder with no
+matching CAS). Only an event matching that task/version/run is acknowledged after the CAS succeeds;
+a stale, mismatched, or `running` reminder event reports `acknowledged: false`. The compact update
+receipt is only the post-CAS `taskId`/`version`/`status`/`runId`/`workerId`, `affected`, and that
+actual ack. Older hosts without these fields keep the default result and the standalone
+`worker_ack`.
+
 ~~~json
 {"taskId": "W1", "version": 1, "runId": "r-1", "action": "accept",
  "notes": "contract tests and caller fixture checked",
- "artifacts": [{"path": "src/contract.ts", "commit": "<commit>"}]}
+ "artifacts": [{"path": "src/contract.ts", "commit": "<commit>"}],
+ "view": "compact", "eventId": "<terminal-notification-id>"}
 ~~~
 
 - `accept`: only `review`, with a successful attempt and accepted dependencies. Duplicate accept is

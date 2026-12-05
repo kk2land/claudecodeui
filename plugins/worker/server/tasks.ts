@@ -75,6 +75,8 @@ const taskUpdateSchema = z.object({
       }),
     )
     .optional(),
+  view: z.enum(["compact"]).optional(),
+  eventId: optionalNonBlank("eventId 不能为空"),
 });
 
 const taskSnapshotSchema = z.object({
@@ -86,6 +88,7 @@ const taskResultSchema = z.object({
   taskId: optionalNonBlank("taskId 不能为空"),
   runId: optionalNonBlank("runId 不能为空"),
   full: z.boolean().optional(),
+  view: z.enum(["compact", "report"]).optional(),
 });
 
 const panelQuerySchema = z.object({
@@ -217,7 +220,7 @@ export function registerWorkerTaskTools(
     "worker_task_update",
     {
       description:
-        "Record an acceptance decision by taskId and version: accept/rework/handoff/abandon/reuse. runId identifies the attempt (null if none); artifacts list evidence paths and commits. Codes: TASK_STALE/TASK_NOT_READY/TASK_ALREADY_CLOSED/TASK_INVALID_INPUT",
+        "Record an acceptance decision by taskId and version: accept/rework/handoff/abandon/reuse. runId identifies the attempt (null if none); artifacts list evidence paths and commits. Pass view:compact for a compact receipt; pass eventId to ack the matching task/version/run terminal notification in the same call (ack only after a successful CAS). A successful update applies the decision even if ack.acknowledged is false; do not retry the decision. Use standalone worker_ack only for a verified event actually handled that still needs a receipt (for example an old/invalidated terminal record or a reminder with no matching CAS). Codes: TASK_STALE/TASK_NOT_READY/TASK_ALREADY_CLOSED/TASK_INVALID_INPUT",
       inputSchema: taskUpdateSchema.shape,
     },
     async (input) => {
@@ -249,7 +252,7 @@ export function registerWorkerTaskTools(
     "worker_task_result",
     {
       description:
-        "Read a task summary by taskId or runId (both must agree when supplied); raw logs excluded. Pass full:true only for the full report; raw events stay in worker_logs. Error: TASK_NOT_FOUND",
+        "Read a task summary by taskId or runId (both must agree when supplied); raw logs excluded. view:compact returns one selected attempt's review fields (cwd/artifacts/outcome/excerpt, no report/history); view:report adds that attempt's verbatim final text only. Pass full:true only for intentional history; full:true takes precedence over view. Raw events stay in worker_logs. Error: TASK_NOT_FOUND",
       inputSchema: taskResultSchema.shape,
     },
     async (query) => {

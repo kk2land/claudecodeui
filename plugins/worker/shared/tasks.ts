@@ -151,6 +151,13 @@ export type WorkerTaskUpdateInput = {
   action: WorkerTaskAction;
   notes?: string;
   artifacts?: WorkerTaskArtifact[];
+  /** Return the compact receipt instead of the default attempt snapshot. */
+  view?: "compact";
+  /**
+   * Optional terminal notification to acknowledge in the same call. Acknowledged only after the
+   * CAS decision succeeds and only when the event matches this task/version/run.
+   */
+  eventId?: string;
 };
 
 /** One artifact handed off with an update; paths are repository-relative or absolute. */
@@ -171,6 +178,11 @@ export type WorkerTaskResultQuery = {
   runId?: string;
   /** Full report: plan text, original prompt, every attempt, and the composed report. */
   full?: boolean;
+  /**
+   * Compact review (no report/history/plan) or the selected attempt's verbatim final text
+   * (no plan and no other attempts). Omitted keeps the existing summary result.
+   */
+  view?: "compact" | "report";
 };
 
 /** Panel query; the project/session scope is mandatory and never filtered away. */
@@ -342,7 +354,65 @@ export type WorkerTaskUpdateResult = {
   /** Short excerpt for receipts; verbatim text stays behind a `full` result. */
   excerpt?: string | null;
   affected: string[];
+  /** Present only when the update carried an `eventId`. */
+  ack?: WorkerTaskAck;
 };
+
+/** Explicit acknowledgement outcome for an `eventId` sent with `worker_task_update`. */
+export type WorkerTaskAck = {
+  eventId: string;
+  acknowledged: boolean;
+};
+
+/** Compact attempt locator; carries only review fields, never the verbatim final text. */
+export type WorkerTaskCompactAttempt = {
+  taskId: string;
+  version: number;
+  runId: string | null;
+  workerId: string | null;
+  status: WorkerTaskAttemptStatus;
+  kind: WorkerTaskAttemptKind;
+  /** Actual cwd used by this attempt's worktree, when the host recorded one. */
+  cwd: string | null;
+  artifacts: WorkerTaskArtifact[];
+  reason: string | null;
+};
+
+/**
+ * Compact review of one selected attempt: current task state plus the exact attempt locator,
+ * actual cwd/artifacts, and the short outcome fields. No report, plan, or attempt history.
+ */
+export type WorkerTaskCompactResult = {
+  summary: WorkerTaskSummary;
+  attempt: WorkerTaskCompactAttempt | null;
+  conclusion: string | null;
+  verification: string | null;
+  evidence: string[];
+  parsed: boolean;
+  excerpt: string | null;
+  /** Verbatim selected attempt text; present only for `view: "report"`. */
+  finalText?: string | null;
+};
+
+/**
+ * Compact `worker_task_update` receipt: the exact post-CAS task locator plus affected ids and the
+ * optional acknowledgement. Built from the decision result only, so it never re-reads the ledger
+ * or carries a prior attempt's review fields.
+ */
+export type WorkerTaskCompactReceipt = {
+  taskId: string;
+  version: number;
+  status: WorkerTaskStatus;
+  runId: string | null;
+  workerId: string | null;
+  affected: string[];
+  ack?: WorkerTaskAck;
+};
+
+/** `worker_task_update` response: unchanged default receipt, compact receipt, and optional ack. */
+export type WorkerTaskUpdateResponse =
+  | WorkerTaskUpdateResult
+  | WorkerTaskCompactReceipt;
 
 /** A launch is either safe to start, safe to satisfy by reuse, or blocked with a stable code. */
 export type WorkerTaskLaunchDecision =

@@ -24,17 +24,14 @@ const taskTools = [
     'worker_task_result',
 ];
 
-test('entry: direct/delegate choice, disabled, and MCP fallback', () => {
-    assert.match(entry, /work directly or delegate all or part/i);
-    assert.match(entry, /Handle a known answer, a single lookup or a specified mechanical edit/i);
-    assert.ok(
-        entry.indexOf('Handle a known answer') < entry.indexOf('Never load a disabled skill'),
-        'direct/delegate choice must precede delegation details',
-    );
+test('entry: enforced delegation, disabled, and MCP fallback', () => {
+    assert.match(entry, /parent only plans, decomposes, dispatches, manages, and accepts/i);
+    assert.match(entry, /Every coding or style edit[\s\S]*belongs to Workers/i);
+    assert.match(entry, /assign Worker rework[\s\S]*scoped Worker task/i);
     assert.match(entry, /Never load a disabled skill/i);
     assert.match(entry, /skills\/cloudcli-workers\/SKILL\.md/);
     assert.match(entry, /MCP tools are available/i);
-    assert.match(entry, /project's Workers are disabled, work directly/i);
+    assert.match(entry, /project Workers are explicitly disabled/i);
     assert.match(entry, /Existing Workers remain manageable/i);
     assert.ok(!entry.includes('capabilities'), 'graph probing belongs in the core');
     assert.ok(!entry.includes('worker_task_'), 'schema details belong in the core');
@@ -91,8 +88,11 @@ test('child handoff limits and main-agent ownership stay in the core', () => {
     assert.match(skill, /do not\s+clean worktrees/i);
     assert.match(skill, /long commands in the background/i);
     assert.match(skill, /one synchronous wait at or below 60\s+seconds/i);
-    assert.match(skill, /main agent owns plan, architecture, decomposition, plan review, and integration/i);
-    assert.match(skill, /Workers do\s+implementation and tests/i);
+    assert.match(
+        skill,
+        /parent owns planning, architecture, decomposition, plan review,[\s\S]*Worker management/i,
+    );
+    assert.match(skill, /Workers own every source or style edit[\s\S]*tests?/i);
 });
 
 test('drift, abandon, handoff, and invalidated CAS stay explicit', () => {
@@ -110,6 +110,16 @@ test('drift, abandon, handoff, and invalidated CAS stay explicit', () => {
     assert.match(workflows, /full commit OID for that attempt/i);
     assert.match(workflows, /`abandon`[\s\S]*closes that side branch/i);
     assert.match(workflows, /runId: null`/i);
+});
+
+test('decision ack failure and full/view precedence stay unambiguous', () => {
+    for (const doc of [skill, workflows]) {
+        assert.match(doc, /successful update[\s\S]*ack\.acknowledged[\s\S]*false[\s\S]*do not retry the\s+decision/i);
+        assert.match(doc, /standalone `worker_ack`[\s\S]*verified event[\s\S]*actually handled/i);
+        assert.match(doc, /full: true[\s\S]*wins/i);
+    }
+    assert.match(pluginDocs, /成功后即使该值为 `false`，决策也已生效，[\s\S]*不要重试/i);
+    assert.match(pluginDocs, /full: true`[\s\S]*与 `view` 同传时优先/i);
 });
 
 test('approved task-panel design is linked by a repository-relative image', () => {

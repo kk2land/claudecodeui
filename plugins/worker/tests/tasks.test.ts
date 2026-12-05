@@ -371,12 +371,26 @@ test("worker_task_update forwards decisions and preserves machine error codes", 
     });
     assert.deepEqual(calls, [{ method: "updateTask", args: [owner.id, input] }]);
 
+    const compactInput = {
+      ...input,
+      view: "compact" as const,
+      eventId: "event-1",
+    };
+    await host.client.callTool({
+      name: "worker_task_update",
+      arguments: compactInput,
+    });
+    assert.deepEqual(calls.at(-1), {
+      method: "updateTask",
+      args: [owner.id, compactInput],
+    });
+
     const invalid = await host.client.callTool({
       name: "worker_task_update",
       arguments: { ...input, action: "approve" },
     });
     assert.equal(invalid.isError, true);
-    assert.equal(calls.length, 1, "an unknown action is rejected at the boundary");
+    assert.equal(calls.length, 2, "an unknown action is rejected at the boundary");
 
     failures.set(
       "updateTask",
@@ -448,6 +462,15 @@ test("worker_task_snapshot and worker_task_result stay paginated and on-demand",
     assert.deepEqual(calls.at(-1), {
       method: "taskResult",
       args: [owner.id, { taskId: "W1", full: true }],
+    });
+
+    await host.client.callTool({
+      name: "worker_task_result",
+      arguments: { taskId: "W1", view: "report" },
+    });
+    assert.deepEqual(calls.at(-1), {
+      method: "taskResult",
+      args: [owner.id, { taskId: "W1", view: "report" }],
     });
   } finally {
     await host.close();

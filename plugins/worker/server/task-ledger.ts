@@ -47,6 +47,8 @@ import type {
   WorkerTask,
   WorkerTaskArtifact,
   WorkerTaskAttempt,
+  WorkerTaskCompactAttempt,
+  WorkerTaskCompactResult,
   WorkerTaskDetail,
   WorkerTaskLaunchBlockReason,
   WorkerTaskLaunchDecision,
@@ -1521,8 +1523,24 @@ export class TaskLedger {
    */
   result(
     scope: WorkerTaskScope,
+    query: WorkerTaskResultQuery & { full: true },
+  ): WorkerTaskResultSummary | null;
+  result(
+    scope: WorkerTaskScope,
+    query: WorkerTaskResultQuery & { view?: undefined },
+  ): WorkerTaskResultSummary | null;
+  result(
+    scope: WorkerTaskScope,
+    query: WorkerTaskResultQuery & { view: "compact" | "report"; full?: false },
+  ): WorkerTaskCompactResult | null;
+  result(
+    scope: WorkerTaskScope,
     query: WorkerTaskResultQuery,
-  ): WorkerTaskResultSummary | null {
+  ): WorkerTaskResultSummary | WorkerTaskCompactResult | null;
+  result(
+    scope: WorkerTaskScope,
+    query: WorkerTaskResultQuery,
+  ): WorkerTaskResultSummary | WorkerTaskCompactResult | null {
     const taskId = query.taskId ? nonEmpty(query.taskId, "taskId") : null;
     const runId = query.runId ? nonEmpty(query.runId, "runId") : null;
     if (!taskId && !runId) return invalid("taskId or runId is required");
@@ -1553,6 +1571,22 @@ export class TaskLedger {
       : [...(rawAttempt?.evidence ?? [])];
     const summary = this.summaryOf(task);
     const parsed = rawAttempt ? this.attemptParsed(rawAttempt) : false;
+    // `full` always wins so a stale caller adding a view cannot silently lose the report/history.
+    const view = query.full ? undefined : query.view;
+    if (view === "compact" || view === "report") {
+      const compact: WorkerTaskCompactResult = {
+        summary,
+        attempt: rawAttempt ? this.compactAttempt(rawAttempt) : null,
+        conclusion,
+        verification,
+        evidence,
+        parsed,
+        excerpt: excerptOf(rawAttempt?.finalText ?? null),
+      };
+      if (view === "report")
+        compact.finalText = rawAttempt?.finalText ?? null;
+      return compact;
+    }
     const report = this.report(
       task,
       this.attempts(scope, task.taskId),
@@ -1654,6 +1688,22 @@ export class TaskLedger {
     };
     const task = this.task(scope, nonEmpty(taskId, "taskId"));
     return task ? this.detail(scope, task) : null;
+  }
+
+  /** Current task summary without the panel's report/history hydration. */
+  taskSummary(scope: WorkerTaskScope, taskId: string): WorkerTaskSummary | null {
+    const task = this.task(scope, nonEmpty(taskId, "taskId"));
+    return task ? this.summaryOf(task) : null;
+  }
+
+  /** One exact attempt locator for an update decision, without panel history/report. */
+  taskAttempt(
+    scope: WorkerTaskScope,
+    taskId: string,
+    version: number,
+  ): WorkerTaskAttempt | null {
+    const attempt = this.attempt(scope, nonEmpty(taskId, "taskId"), version);
+    return attempt ? this.attemptView(attempt) : null;
   }
 
   /** Correlates a Worker run with its real attempt/version, even after invalidation. Supplying
@@ -2047,6 +2097,21 @@ export class TaskLedger {
   private attemptView(attempt: WorkerTaskAttempt): WorkerTaskAttempt {
     const { finalText: _verbatim, ...rest } = attempt;
     return { ...rest };
+  }
+
+  /** One-attempt review projection; excludes notes, plan, history, and verbatim text. */
+  private compactAttempt(attempt: WorkerTaskAttempt): WorkerTaskCompactAttempt {
+    return {
+      taskId: attempt.taskId,
+      version: attempt.version,
+      runId: attempt.runId,
+      workerId: attempt.workerId,
+      status: attempt.status,
+      kind: attempt.kind,
+      cwd: attempt.workspace?.path ?? null,
+      artifacts: attempt.artifacts.map((item) => ({ ...item })),
+      reason: attempt.reason,
+    };
   }
 
   private attemptParsed(attempt: WorkerTaskAttempt): boolean {

@@ -219,7 +219,13 @@ MCP 工具清单同时出现 `worker_task_submit`、`worker_task_update`、`work
 
 批任务的 Markdown 计划只记目标和决定理由（如范围调整、返工原因）；版本、状态、依赖、证据和运行号
 由账本管理，`submit`/`ack`/`update` 后无需保存 Markdown。
-`worker_task_snapshot` 默认分页返回未结任务，`worker_task_result` 默认摘要、`full: true` 才取完整报告；
+`worker_task_snapshot` 默认分页返回未结任务；`worker_task_result` 默认摘要，`view: "compact"` 只返回所选尝试的
+审阅字段（实际 cwd/产物与结论/验证/证据/原因、解析标志和摘录），`view: "report"` 再额外返回该尝试的逐字
+最终文本，`full: true` 取完整历史报告，且与 `view` 同传时优先。`worker_task_update` 可带 `eventId`，在 CAS
+成功后就地确认匹配的终态通知（`ack.acknowledged` 说明是否成功；成功后即使该值为 `false`，决策也已生效，
+不要重试；仅对实际处理且仍需回执的已核验事件使用独立 `worker_ack`，如旧/已失效终态记录或无匹配 CAS 的
+提醒；旧宿主无此字段时仍用独立 `worker_ack`）；带 `view: "compact"` 时只返回 CAS 后的
+`taskId`/`version`/`status`/`runId`/`workerId`、`affected` 和实际 `ack`，不附带尝试审阅字段；
 账本与插件页的 `/tasks` 面板共用同一数据，面板列表也包含已结任务。共享任务摘要至少含
 `planId`、`taskId`、`taskName`、`version`、`status`、`dependsOn`、`workerId`、`runId`、`reason`、
 `parentSessionId`、`projectId`；详情为 `{ task, attempts, ... }`，每次尝试按 `runId`/`workerId`/

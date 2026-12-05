@@ -154,6 +154,9 @@ import type {
   TaskStartSpec,
 } from "./task-dispatch.js";
 import type {
+  WorkerTaskAck,
+  WorkerTaskCompactReceipt,
+  WorkerTaskCompactResult,
   WorkerTaskDetail,
   WorkerTaskPage,
   WorkerTaskPanelQuery,
@@ -166,6 +169,7 @@ import type {
   WorkerTaskSubmitResult,
   WorkerTaskSummary,
   WorkerTaskUpdateInput,
+  WorkerTaskUpdateResponse,
   WorkerTaskUpdateResult,
 } from "../shared/tasks.js";
 import type { WorkerTaskPanelFilter } from "./tasks.js";
@@ -3732,11 +3736,25 @@ export class WorkerService {
     }
   }
 
-  updateTask(ownerId: string, input: WorkerTaskUpdateInput): WorkerTaskUpdateResult {
+  updateTask(
+    ownerId: string,
+    input: WorkerTaskUpdateInput & { view: "compact" },
+  ): WorkerTaskCompactReceipt;
+  updateTask(
+    ownerId: string,
+    input: WorkerTaskUpdateInput & { view?: undefined },
+  ): WorkerTaskUpdateResult;
+  updateTask(
+    ownerId: string,
+    input: WorkerTaskUpdateInput,
+  ): WorkerTaskUpdateResponse;
+  updateTask(
+    ownerId: string,
+    input: WorkerTaskUpdateInput,
+  ): WorkerTaskUpdateResponse {
     const owner = this.requireOwner(ownerId);
     const scope = this.taskScope(owner);
-    const detail = this.taskLedger.panelResult(scope, input.taskId);
-    const before = detail?.summary ?? null;
+    const before = this.taskLedger.taskSummary(scope, input.taskId);
     // Rework creates a new run immediately. A previous run that still occupies its paths without
     // a confirmed stop (unknown after restart, or stopping with no live handle) must not be
     // bypassed by a second Worker: refuse until recover()/stop confirmation releases it.
@@ -3764,14 +3782,11 @@ export class WorkerService {
     // for that task. Handoff only appends confirmed artifacts, so it neither cancels the run nor
     // creates a new ready version.
     const previousRunId = before?.runId ?? null;
-    const attempt = previousRunId
-      ? detail?.attempts.find(
-          (candidate) =>
-            candidate.taskId === input.taskId &&
-            candidate.version === before?.version &&
-            candidate.runId === previousRunId,
-        )
-      : null;
+    const current =
+      previousRunId && before
+        ? this.taskLedger.taskAttempt(scope, input.taskId, before.version)
+        : null;
+    const attempt = current?.runId === previousRunId ? current : null;
     if (
       previousRunId &&
       attempt?.kind === "run" &&
@@ -3782,7 +3797,21 @@ export class WorkerService {
     // publishes the next version. The pump only launches tasks the ledger marks ready.
     void this.tasks.pump(scope);
     void this.dispatch();
-    return result;
+    // Only after the CAS decision succeeded may the optional terminal event be acknowledged.
+    const ack = this.ackTaskEvent(ownerId, input);
+    // The compact receipt comes from this exact decision, never a later ledger read: a rework has
+    // already advanced to the new version, so re-reading would describe the wrong attempt.
+    if (input.view === "compact")
+      return {
+        taskId: result.task.taskId,
+        version: result.task.version,
+        status: result.task.status,
+        runId: result.task.runId,
+        workerId: result.task.workerId,
+        affected: result.affected,
+        ...(ack ? { ack } : {}),
+      };
+    return { ...result, ...(ack ? { ack } : {}) };
   }
 
   taskSnapshot(ownerId: string, query: WorkerTaskSnapshotQuery): WorkerTaskSnapshot {
@@ -3790,7 +3819,26 @@ export class WorkerService {
     return this.taskLedger.snapshot(scope, query);
   }
 
-  taskResult(ownerId: string, query: WorkerTaskResultQuery): WorkerTaskResultSummary {
+  taskResult(
+    ownerId: string,
+    query: WorkerTaskResultQuery & { full: true },
+  ): WorkerTaskResultSummary;
+  taskResult(
+    ownerId: string,
+    query: WorkerTaskResultQuery & { view?: undefined },
+  ): WorkerTaskResultSummary;
+  taskResult(
+    ownerId: string,
+    query: WorkerTaskResultQuery & { view: "compact" | "report"; full?: false },
+  ): WorkerTaskCompactResult;
+  taskResult(
+    ownerId: string,
+    query: WorkerTaskResultQuery,
+  ): WorkerTaskResultSummary | WorkerTaskCompactResult;
+  taskResult(
+    ownerId: string,
+    query: WorkerTaskResultQuery,
+  ): WorkerTaskResultSummary | WorkerTaskCompactResult {
     const scope = this.taskScope(this.requireOwner(ownerId));
     const result = this.taskLedger.result(scope, query);
     if (!result) throw new WorkerFailure("TASK_NOT_FOUND", "任务不存在或尝试已过期");
@@ -4662,20 +4710,48 @@ export class WorkerService {
     if (!Array.isArray(eventIds) || eventIds.some((id) => typeof id !== "string"))
       throw new WorkerFailure("INVALID_INPUT", "eventIds 必须是字符串数组");
     let acknowledged = 0;
-    const owner = this.owners.get(ownerId)?.owner ?? this.store.owner(ownerId);
     for (const id of eventIds) {
       const item = this.store.notification(id);
-      if (!item) continue;
-      const worker = this.store.worker(item.workerId);
-      const allowed =
-        item.ownerId === ownerId ||
-        (owner !== null && worker !== null && this.inScope(worker, ownerId, owner));
-      if (!allowed) continue;
+      if (!item || !this.canAck(ownerId, item)) continue;
       item.delivery = "delivered";
       this.store.updateNotification(item);
       acknowledged++;
     }
     return { acknowledged };
+  }
+
+  /**
+   * Acknowledge the one terminal event that matches a successful task update. Reminders
+   * (`status: running`), another task/version/run, or an event outside this owner's scope are
+   * reported as not acknowledged and never change delivery.
+   */
+  private ackTaskEvent(
+    ownerId: string,
+    input: WorkerTaskUpdateInput,
+  ): WorkerTaskAck | null {
+    if (!input.eventId) return null;
+    const item = this.store.notification(input.eventId);
+    if (
+      !item ||
+      !this.canAck(ownerId, item) ||
+      item.status === "running" ||
+      item.taskId !== input.taskId ||
+      item.version !== input.version ||
+      item.runId !== input.runId
+    )
+      return { eventId: input.eventId, acknowledged: false };
+    item.delivery = "delivered";
+    this.store.updateNotification(item);
+    return { eventId: input.eventId, acknowledged: true };
+  }
+
+  private canAck(ownerId: string, item: WorkerNotification): boolean {
+    const owner = this.owners.get(ownerId)?.owner ?? this.store.owner(ownerId);
+    const worker = this.store.worker(item.workerId);
+    return (
+      item.ownerId === ownerId ||
+      (owner !== null && worker !== null && this.inScope(worker, ownerId, owner))
+    );
   }
 
   retryNotifications(eventIds: string[]): { retried: number } {

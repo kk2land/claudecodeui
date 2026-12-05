@@ -120,7 +120,8 @@ proof (timestamp, HTTP status, request id, response status, usage) of the single
 behaviour-tested candidate sets; it deliberately stores no second copy of the rule text and no tool
 schemas. The `docs.en` / `docs.zh` block is the historical bilingual sample measured on entry
 `8eba8da1…` and core `8c247a32…`. The live production docs are re-read into
-`fixtures/current-inputs.json` by `freeze`; at the time of writing the core is `6c3a062a…`.
+`fixtures/current-inputs.json` by `freeze`; at the time of writing the entry is `47341626…` and the
+core is `6750f970…`.
 
 | version | entry | core | tools (native) | direct | delegated |
 | --- | ---: | ---: | ---: | ---: | ---: |

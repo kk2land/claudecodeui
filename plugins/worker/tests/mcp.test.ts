@@ -122,8 +122,14 @@ test("real MCP handshake exposes 16 tools and executes worker tools", async (t) 
   assert.ok(startSchema?.properties?.type?.enum?.includes("codex-magpie"));
   const submitDescription = tools.tools.find((tool) => tool.name === "worker_task_submit")?.description ?? "";
   const updateDescription = tools.tools.find((tool) => tool.name === "worker_task_update")?.description ?? "";
+  const resultDescription = tools.tools.find((tool) => tool.name === "worker_task_result")?.description ?? "";
   assert.match(submitDescription, /TASK_CONTENT_CONFLICT/);
   assert.match(updateDescription, /TASK_STALE/);
+  assert.match(
+    updateDescription,
+    /successful update applies the decision even if ack\.acknowledged is false; do not retry the decision/i,
+  );
+  assert.match(resultDescription, /full:true takes precedence over view/i);
   assert.doesNotMatch(`${submitDescription} ${updateDescription}`, /TASK_VERSION_CONFLICT|INVALID_TASK_ACTION/);
   const toolsJson = JSON.stringify(tools);
   t.diagnostic(`tools/list json: ${Buffer.byteLength(toolsJson, "utf8")}B`);
