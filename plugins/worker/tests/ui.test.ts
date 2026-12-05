@@ -1199,7 +1199,12 @@ test("worker task graph: the live ledger renders its dependency graph and a wait
   ];
   const mounted = await mountPlugin({
     state: () => snapshot({ workers, liveTasks: tasks }),
-    task: (id) => ledgerDetail(tasks.find((item) => item.taskId === id)!, { attempts: [] }),
+    task: (id) => {
+      const item = tasks.find((candidate) => candidate.taskId === id)!;
+      const result = ledgerDetail(item, { attempts: [] });
+      if (id === "T-04") result.task.acceptance = "测试通过\n实际 diff 与测试结果一致";
+      return result;
+    },
     detail: (id) => {
       const record = workers.find((item) => item.id === id)!;
       return { worker: record, runs: [record.latestRun] };
@@ -1229,8 +1234,28 @@ test("worker task graph: the live ledger renders its dependency graph and a wait
     await waitFor(() => Boolean(byLabel(mounted.container, "任务详情 T-04")), "等待任务详情");
     const detail = taskDetail(mounted.container)!;
     assert.equal(taskTitle(detail), "验收发布包");
-    assert.ok(textOf(detail).includes("project-a · 父会话 session-1"));
+    const identifiers = detail.querySelector(".worker-task-identifiers");
+    assert.ok(identifiers);
+    const identity = [...identifiers.querySelectorAll(".worker-task-meta > span")].map(textOf);
+    assert.ok(identity.includes("项目 project-a"));
+    assert.ok(identity.includes("父会话 session-1"));
+    assert.ok(!identity.includes("项目 project-b") && !identity.includes("父会话 session-2"));
     assert.ok(textOf(detail).includes("任务 T-04"));
+    const acceptance = detail.querySelector<HTMLDetailsElement>(".worker-task-acceptance");
+    assert.ok(acceptance, "任务页展示真实验收要求");
+    assert.equal(acceptance.open, false);
+    assert.ok(textOf(acceptance.querySelector("summary")).includes("验收要求：测试通过"));
+    const preview = acceptance.querySelector(".worker-task-acceptance-preview");
+    assert.equal(preview?.getAttribute("aria-hidden"), "true");
+    assert.equal(preview?.textContent, "测试通过\n实际 diff 与测试结果一致");
+    assert.equal(detail.querySelector<HTMLDetailsElement>(".worker-task-identifiers")!.open, true,
+      "无运行任务默认展开标识与记录");
+    acceptance.querySelector("summary")!.click();
+    await waitFor(() => acceptance.open, "展开完整验收要求");
+    assert.equal(
+      acceptance.querySelector(".worker-task-acceptance-full")!.textContent,
+      "测试通过\n实际 diff 与测试结果一致",
+    );
     assert.ok(mounted.calls.some((call) =>
       call.path === "/tasks/T-04?projectId=project-a&parentSessionId=session-1"), "任务页使用节点自己的范围");
     assert.equal(mounted.calls.some((call) => /^\/workers\//.test(call.path)), false,
@@ -1397,6 +1422,11 @@ test("worker task graph: a task page header follows the live version and run whi
     );
     assert.equal(meta().includes("版本 2"), false, "页首不沿用旧版本");
     assert.equal(meta().includes("run-old"), false, "页首不沿用旧运行");
+    const identifiers = taskDetail(mounted.container)!.querySelector<HTMLDetailsElement>(".worker-task-identifiers")!;
+    assert.equal(identifiers.open, false, "已知关联运行在详情验证前不展开完整标识");
+    identifiers.querySelector("summary")!.click();
+    assert.equal(identifiers.open, true, "详情验证前仍可手动查看标识");
+    identifiers.querySelector("summary")!.click();
     assert.ok(byLabel(mounted.container, "任务详情 T-30"), "任务页仍在");
     assert.ok(findButton(mounted.container, "返回列表"), "返回入口仍在");
 
@@ -1714,6 +1744,11 @@ test("worker task graph: identical task ids stay scoped by parent session", asyn
     graphNode(mounted.container, "会话甲任务").click();
     await waitFor(() => Boolean(taskDetail(mounted.container)), "会话甲任务页");
     assert.equal(taskTitle(taskDetail(mounted.container)!), "会话甲任务");
+    const aIdentifiers = taskDetail(mounted.container)!.querySelector(".worker-task-identifiers");
+    assert.ok(aIdentifiers);
+    const aIdentity = [...aIdentifiers.querySelectorAll(".worker-task-meta > span")].map(textOf);
+    assert.ok(aIdentity.includes("项目 project-a") && aIdentity.includes("父会话 session-1"));
+    assert.ok(!aIdentity.includes("项目 project-b") && !aIdentity.includes("父会话 session-2"));
     assert.ok(mounted.calls.some((call) =>
       call.path === "/tasks/T-1?projectId=project-a&parentSessionId=session-1"));
     button(mounted.container, "返回列表").click();
@@ -1722,7 +1757,11 @@ test("worker task graph: identical task ids stay scoped by parent session", asyn
     graphNode(mounted.container, "会话乙任务").click();
     await waitFor(() => Boolean(taskDetail(mounted.container)), "会话乙任务页");
     assert.equal(taskTitle(taskDetail(mounted.container)!), "会话乙任务");
-    assert.ok(textOf(taskDetail(mounted.container)!).includes("project-b · 父会话 session-2"));
+    const bIdentifiers = taskDetail(mounted.container)!.querySelector(".worker-task-identifiers");
+    assert.ok(bIdentifiers);
+    const bIdentity = [...bIdentifiers.querySelectorAll(".worker-task-meta > span")].map(textOf);
+    assert.ok(bIdentity.includes("项目 project-b") && bIdentity.includes("父会话 session-2"));
+    assert.ok(!bIdentity.includes("项目 project-a") && !bIdentity.includes("父会话 session-1"));
     assert.ok(mounted.calls.some((call) =>
       call.path === "/tasks/T-1?projectId=project-b&parentSessionId=session-2"));
     button(mounted.container, "返回列表").click();
@@ -4101,6 +4140,43 @@ test("DOM: task and run info cards start collapsed and stay independent of progr
   }
 });
 
+test("DOM: an active run summary reports a step-triggered soft reminder before the elapsed threshold", async () => {
+  const sentAt = new Date("2026-12-02T10:00:00.000Z");
+  const active = run({
+    progress: {
+      ...run().progress,
+      softReminderSentAt: sentAt.toISOString(),
+    },
+  });
+  const record = worker({ latestRun: active });
+  const mounted = await mountPlugin({
+    detail: () => ({ worker: record, runs: [active] }),
+  });
+  try {
+    await openDetail(mounted);
+    const info = mounted.container.querySelector(".worker-running-info");
+    assert.ok(info, "运行中摘要");
+    assert.ok(textOf(info).includes("阶段 working"));
+    assert.ok(textOf(info).includes("bash"));
+    assert.ok(textOf(info).includes("已记录软提醒"));
+    assert.equal(textOf(info).includes("已发送"), false, "提醒文案不暗示已送达");
+    assert.equal(textOf(info).includes("软提醒阈值"), false, "步骤触发的提醒不伪装成时间阈值");
+    assert.equal(
+      textOf(info).includes(sentAt.toLocaleString("zh-CN", { hour12: false })),
+      false,
+      "窄页首不展开完整提醒时间戳",
+    );
+    const budgetText = textOf(mounted.container.querySelector(".worker-detail-budget"));
+    assert.ok(budgetText.includes("已记录软提醒"), "预算折叠区使用同一提醒文案");
+    assert.ok(
+      budgetText.includes(sentAt.toLocaleString("zh-CN", { hour12: false })),
+      "预算折叠区保留完整提醒时间",
+    );
+  } finally {
+    mounted.unmount();
+  }
+});
+
 test("DOM: Codex usage shows cache fields, a real zero and this-run scope", async () => {
   const codexUsage = run({
     usage: {
@@ -4234,7 +4310,7 @@ test("DOM: selecting a historical run shows that run's usage instead of the late
     assert.ok(detailUsage(mounted.container).includes("未缓存输入 200"));
 
     // The run list is newest-first; the last button is the older run.
-    const runButtons = [...mounted.container.querySelectorAll(".worker-runs button")];
+    const runButtons = [...mounted.container.querySelectorAll(".worker-runs-list button")];
     assert.equal(runButtons.length, 2);
     (runButtons[1] as HTMLButtonElement).click();
     await waitFor(

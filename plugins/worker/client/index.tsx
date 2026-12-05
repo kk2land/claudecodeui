@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import {
   AlertTriangle,
@@ -102,20 +102,13 @@ function BudgetLine({
   worker,
   run,
   settings,
-  now,
+  budget,
 }: {
   worker: WorkerRecord;
   run: WorkerRun;
   settings: WorkerSettings;
-  now: number;
+  budget: ReturnType<typeof budgetState>;
 }) {
-  const budget = budgetState(
-    run.startedAt,
-    run.finishedAt,
-    settings,
-    run.progress,
-    now,
-  );
   return (
     <div className="worker-budget">
       <span>
@@ -128,7 +121,8 @@ function BudgetLine({
       </span>
       {budget.softSent ? (
         <span className="worker-soft">
-          已发送 {settings.softReminderSeconds} 秒软提醒
+          已记录软提醒
+          {run.progress.softReminderSentAt ? " · " + time(run.progress.softReminderSentAt) : ""}
         </span>
       ) : budget.softDue ? (
         <span className="worker-soft">
@@ -162,33 +156,57 @@ function RunsPanel({
   onSelect(runId: string): void;
 }) {
   const runs = [...detail.runs].reverse();
+  const [expanded, setExpanded] = useState(false);
+  const listId = useId();
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const selected = runs.find((run) => run.id === selectedRunId);
   return (
     <aside className="worker-runs">
       <h3>运行记录</h3>
-      {runs.length ? (
-        runs.map((run) => (
-          <button
-            key={run.id}
-            aria-pressed={selectedRunId === run.id}
-            onClick={() => onSelect(run.id)}
-          >
-            <StatusBadge status={run.status} />
-            <span
-              className="worker-run-title"
-              title={displayTaskName(detail.worker, run)}
+      <button
+        className="worker-runs-toggle"
+        ref={toggleRef}
+        aria-expanded={expanded}
+        aria-controls={listId}
+        onClick={() => setExpanded(!expanded)}
+      >
+        <span>
+          运行记录 · {runs.length} 条{selected ? " · 当前 " + time(selected.startedAt) : ""}
+        </span>
+        <ChevronRight size={16} aria-hidden="true" />
+      </button>
+      <div id={listId} role="region" aria-label="运行记录" className={"worker-runs-list" + (expanded ? " worker-runs-list-open" : "")}>
+        {runs.length ? (
+          runs.map((run) => (
+            <button
+              key={run.id}
+              aria-pressed={selectedRunId === run.id}
+              onClick={() => {
+                onSelect(run.id);
+                setExpanded(false);
+                if (toggleRef.current && toggleRef.current.ownerDocument.defaultView?.getComputedStyle(toggleRef.current).display !== "none") {
+                  toggleRef.current.focus();
+                }
+              }}
             >
-              {displayTaskName(detail.worker, run)}
-            </span>
-            <small>{time(run.startedAt)}</small>
-            <small>
-              {run.model ?? "默认模型"}
-              {run.effort ? " / " + run.effort : ""}
-            </small>
-          </button>
-        ))
-      ) : (
-        <p className="worker-muted">尚无运行记录</p>
-      )}
+              <StatusBadge status={run.status} />
+              <span
+                className="worker-run-title"
+                title={displayTaskName(detail.worker, run)}
+              >
+                {displayTaskName(detail.worker, run)}
+              </span>
+              <small>{time(run.startedAt)}</small>
+              <small>
+                {run.model ?? "默认模型"}
+                {run.effort ? " / " + run.effort : ""}
+              </small>
+            </button>
+          ))
+        ) : (
+          <p className="worker-muted">尚无运行记录</p>
+        )}
+      </div>
     </aside>
   );
 }
@@ -322,7 +340,7 @@ function LogPanel({
             ),
           )}
         </div>
-        <span className="worker-muted">
+        <span className="worker-muted worker-console-hint">
           {tab === "conversation"
             ? "对话来自本地事件日志"
             : "每页 64 KiB" + (current.done ? " · 已到末尾" : "")}
@@ -360,7 +378,7 @@ function LogPanel({
             {current.loading ? "读取中…" : "加载更多"}
           </button>
         ) : null}
-        <span className="worker-muted">
+        <span className="worker-muted worker-console-hint">
           日志原文来自原生事件与 stderr，可能包含敏感内容
         </span>
       </div>
@@ -465,6 +483,7 @@ function RunDetailView({
 }) {
   const worker = detail.worker;
   const [runId, setRunId] = useState<string | null>(initialRunId);
+  const recoverRef = useRef<HTMLDivElement>(null);
   // Selecting a record again re-opens it, so the console restarts on that run's conversation end.
   const [opened, setOpened] = useState(0);
   const runs = detail.runs;
@@ -476,6 +495,23 @@ function RunDetailView({
   if (!onBack && !run)
     return <p className="worker-muted">该次运行已不可用。</p>;
   const status = run?.status ?? "queued";
+  const budget = run
+    ? budgetState(run.startedAt, run.finishedAt, settings, run.progress, now)
+    : null;
+  const runningInfo = run && budget
+    ? [
+        run.progress.phase ? "阶段 " + run.progress.phase : "",
+        run.progress.currentTool ?? "",
+        budget.softSent ? "已记录软提醒" : budget.softDue ? "已到软提醒时间阈值（仅提醒）" : "",
+        budget.hardOverdue ? "已超过硬超时" : "",
+      ].filter(Boolean).join(" · ")
+    : "";
+  const showRunningInfo = Boolean(
+    run &&
+      budget &&
+      (budget.hardOverdue ||
+        (canCancel(status) && (run.progress.phase || run.progress.currentTool || budget.softSent || budget.softDue))),
+  );
   const Heading = onBack ? "header" : "div";
   return (
     <>
@@ -488,23 +524,22 @@ function RunDetailView({
         {onBack ? (
           <div>
             <h2>{displayTaskName(worker, run)}</h2>
-            <p>
+            <p className="worker-heading-identity">
               {worker.projectId} · 父会话 {worker.parentSessionId}
             </p>
           </div>
         ) : null}
         <div className="worker-actions">
-          {!onBack && run ? (
-            <span className="worker-muted">正在查看运行 {run.id} · 负责人 {worker.id}</span>
+          <div className="worker-run-summary">
+            <StatusBadge status={status} />
+            {budget && budget.elapsed !== null ? <span>耗时 {formatDuration(budget.elapsed)}</span> : null}
+            {run && run.progress.steps !== null ? <span>步骤 {run.progress.steps}</span> : null}
+          </div>
+          {canCancel(status) ? (
+            <button className="worker-danger" disabled={busy} onClick={onCancel}>
+              <Square size={14} /> 取消任务
+            </button>
           ) : null}
-          <StatusBadge status={status} />
-          <button
-            className="worker-danger"
-            disabled={busy || !canCancel(status)}
-            onClick={onCancel}
-          >
-            <Square size={14} /> 取消任务
-          </button>
           {canCleanup(worker) ? (
             <button
               disabled={busy}
@@ -514,8 +549,30 @@ function RunDetailView({
               <Trash2 size={14} /> 清理 worktree
             </button>
           ) : null}
+          {canRecover(worker) ? (
+            <button
+              onClick={() => {
+                const target = recoverRef.current;
+                if (!target) return;
+                target.scrollIntoView({ block: "start" });
+                target.focus({ preventScroll: true });
+              }}
+            >
+              异常恢复
+            </button>
+          ) : null}
         </div>
       </Heading>
+      {showRunningInfo ? (
+        <p className={"worker-running-info" + (budget?.hardOverdue || budget?.softDue ? " worker-running-warning" : "")}>
+          {runningInfo}
+        </p>
+      ) : null}
+      {run?.error ? (
+        <p className="worker-error worker-run-error" role="alert">
+          {run.error.code}: {run.error.message}
+        </p>
+      ) : null}
       <details className="worker-detail-info">
         <summary>
           <span className="worker-detail-info-title">任务与本次运行</span>
@@ -540,6 +597,12 @@ function RunDetailView({
             <dl>
               <dt>执行引擎</dt>
               <dd>{TYPE_LABELS[worker.type]}</dd>
+              <dt>项目 ID</dt>
+              <dd><code>{worker.projectId}</code></dd>
+              <dt>父会话 ID</dt>
+              <dd><code>{worker.parentSessionId}</code></dd>
+              <dt>Worker ID</dt>
+              <dd><code>{worker.id}</code></dd>
               <dt>Worker 配置</dt>
               <dd>{worker.configName || "—"}</dd>
               <dt>任务角色</dt>
@@ -607,16 +670,17 @@ function RunDetailView({
             </dl>
           </section>
         </div>
+        {run && budget ? (
+          <div className="worker-detail-budget">
+            <h3>进度与预算</h3>
+            <BudgetLine worker={worker} run={run} settings={settings} budget={budget} />
+          </div>
+        ) : null}
       </details>
-      {run ? (
-        <section className="worker-progress">
+      {run && budget ? (
+        <section className="worker-progress worker-progress-desktop">
           <h3>进度与预算</h3>
-          <BudgetLine worker={worker} run={run} settings={settings} now={now} />
-          {run.error ? (
-            <p className="worker-error" role="alert">
-              {run.error.code}: {run.error.message}
-            </p>
-          ) : null}
+          <BudgetLine worker={worker} run={run} settings={settings} budget={budget} />
         </section>
       ) : null}
       <div className="worker-run-layout">
@@ -650,12 +714,19 @@ function RunDetailView({
         )}
       </div>
       {canRecover(worker) ? (
-        <RecoverForm
-          api={api}
-          worker={worker}
-          onRecovered={onNotice}
-          onError={onError}
-        />
+        <div
+          ref={recoverRef}
+          tabIndex={-1}
+          role="region"
+          aria-label="异常恢复"
+        >
+          <RecoverForm
+            api={api}
+            worker={worker}
+            onRecovered={onNotice}
+            onError={onError}
+          />
+        </div>
       ) : null}
     </>
   );
@@ -815,37 +886,39 @@ function TaskDetailView({
             <header className="worker-heading">
               <div>
                 <h2>{summary.taskName}</h2>
-                <p>{summary.projectId} · 父会话 {summary.parentSessionId}</p>
               </div>
               <span className={"worker-status worker-tone-" + status.tone}>
                 {status.label}
               </span>
             </header>
-            <p className="worker-task-meta">
-              <span>任务 {summary.taskId}</span>
-              <span>版本 {summary.version}</span>
-              <span>计划 {summary.planId}</span>
-              {summary.workerId ? <span>负责人 {summary.workerId}</span> : null}
-              {summary.runId ? <span>运行 {summary.runId}</span> : null}
-              {runStatus ? <span>运行状态 {STATUS_LABELS[runStatus]}</span> : null}
-            </p>
             {detail ? <TaskAcceptance detail={detail} /> : feedback}
-            {lastDetail ? (
-              <details className="worker-task-report" open={!current?.workerId || !current.runId}>
-                <summary>任务记录与历史尝试</summary>
-                {detail ? (
-                  <TaskDetailBody
-                    detail={detail}
-                    worker={worker}
-                    onOpenRun={(workerId, runId) => setAttempt((previous) => ({
-                      workerId,
-                      runId,
-                      opening: (previous?.opening ?? 0) + 1,
-                    }))}
-                  />
-                ) : null}
-              </details>
-            ) : null}
+            <details
+              className="worker-task-identifiers worker-task-report"
+              open={!summary.workerId || !summary.runId}
+            >
+              <summary>任务标识与记录</summary>
+              <p className="worker-task-meta">
+                <span>项目 {summary.projectId}</span>
+                <span>父会话 {summary.parentSessionId}</span>
+                <span>任务 {summary.taskId}</span>
+                <span>版本 {summary.version}</span>
+                <span>计划 {summary.planId}</span>
+                {summary.workerId ? <span>负责人 {summary.workerId}</span> : null}
+                {summary.runId ? <span>运行 {summary.runId}</span> : null}
+                {runStatus ? <span>运行状态 {STATUS_LABELS[runStatus]}</span> : null}
+              </p>
+              {lastDetail && detail ? (
+                <TaskDetailBody
+                  detail={detail}
+                  worker={worker}
+                  onOpenRun={(workerId, runId) => setAttempt((previous) => ({
+                    workerId,
+                    runId,
+                    opening: (previous?.opening ?? 0) + 1,
+                  }))}
+                />
+              ) : null}
+            </details>
             {selected ? (
               <div className="worker-actions">
                 <button className="worker-link" onClick={() => setAttempt(null)}>

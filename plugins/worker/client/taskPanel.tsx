@@ -81,7 +81,14 @@ export function TaskAcceptance({ detail }: { detail: WorkerTaskDetail }) {
             : ""}
         </p>
       ) : null}
-      <p>验收要求：{task.acceptance}</p>
+      <details className="worker-task-acceptance">
+        <summary>
+          <span className="worker-task-acceptance-label">验收要求：</span>
+          <span className="worker-task-acceptance-preview" aria-hidden="true">{task.acceptance}</span>
+          <span className="worker-task-acceptance-hint" aria-hidden="true" />
+        </summary>
+        <pre className="worker-task-acceptance-full">{task.acceptance}</pre>
+      </details>
     </div>
   );
 }
