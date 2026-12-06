@@ -13,13 +13,13 @@ import {
 import type {
   AgyModelCatalog,
   AgyQuotaBucket,
-  AgyQuotaSnapshot,
   CodexModelsDirectory,
   CodexServiceModelCatalog,
   PiModelCatalog,
   WorkerConfig,
   WorkerConfigUsage,
   WorkerModelCatalog,
+  WorkerOverviewSnapshot,
   WorkerSettings,
   WorkerSettingsUpdate,
   WorkerProjectCatalog,
@@ -50,6 +50,7 @@ import {
   type ModelSelectOption,
 } from "./catalog.js";
 import { TASK_ROLE_LABELS, TYPE_LABELS } from "./format.js";
+import { AgyCooldown } from "./overviewList.js";
 
 const WORKER_TYPES: SupportedWorkerType[] = [
   "pi",
@@ -57,7 +58,6 @@ const WORKER_TYPES: SupportedWorkerType[] = [
   "codex-magpie",
   "agy",
 ];
-const AGY_QUOTA_REFRESH_POLL_MS = 5 * 60 * 1000;
 const SHARED_PROCESS_REFRESH_POLL_MS = 10_000;
 
 function sharedProcessStateLabel(process: WorkerSharedProcessStatus): string {
@@ -272,6 +272,9 @@ type SettingsViewProps = {
   usage: Record<string, WorkerConfigUsage>;
   host: WorkerHost;
   api: ReturnType<typeof workerApi>;
+  overview: WorkerOverviewSnapshot | null;
+  now: number;
+  onRefreshAgyQuota(): Promise<void>;
   onBack(): void;
   onSaved(settings: WorkerSettings, notice?: string): void;
   onError(message: string): void;
@@ -295,6 +298,9 @@ export function SettingsView({
   usage,
   host,
   api,
+  overview,
+  now,
+  onRefreshAgyQuota,
   onBack,
   onSaved,
   onError,
@@ -335,16 +341,9 @@ export function SettingsView({
   const [dragState, setDragState] = useState<{ id: string; overId: string | null } | null>(null);
 
   const [agyCatalog, setAgyCatalog] = useState<Loadable<AgyModelCatalog>>(loading());
-  const [agyQuota, setAgyQuota] = useState<AgyQuotaSnapshot>({
-    status: "loading",
-    groups: [],
-    updatedAt: null,
-    error: null,
-  });
   const [agyQuotaRefreshing, setAgyQuotaRefreshing] = useState(false);
-  const agyQuotaMounted = useRef(true);
-  const agyQuotaSeq = useRef(0);
-  const agyQuotaManualInFlight = useRef(false);
+  const [agyQuotaRefreshError, setAgyQuotaRefreshError] = useState("");
+  const agyQuota = overview?.agyQuota;
   const [sharedProcesses, setSharedProcesses] =
     useState<WorkerSharedProcessSnapshot | null>(null);
   const [sharedProcessesError, setSharedProcessesError] = useState("");
@@ -416,34 +415,19 @@ export function SettingsView({
     };
   }, [api, needsAgyCatalog, agyAttempt]);
 
-  const loadAgyQuota = (mode: "read" | "refresh") => {
-    if (agyQuotaManualInFlight.current) return;
-    const isManual = mode === "refresh";
-    if (isManual) {
-      agyQuotaManualInFlight.current = true;
-      setAgyQuotaRefreshing(true);
+  const refreshAgyQuota = async () => {
+    if (agyQuotaRefreshing) return;
+    setAgyQuotaRefreshing(true);
+    setAgyQuotaRefreshError("");
+    try {
+      await onRefreshAgyQuota();
+    } catch (error) {
+      setAgyQuotaRefreshError(
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      setAgyQuotaRefreshing(false);
     }
-    const seq = ++agyQuotaSeq.current;
-    const request = isManual ? api.refreshAgyQuota() : api.agyQuota();
-    void request
-      .then((value) => {
-        if (!agyQuotaMounted.current || agyQuotaSeq.current !== seq) return;
-        setAgyQuota(value);
-      })
-      .catch(() => {
-        if (!agyQuotaMounted.current || agyQuotaSeq.current !== seq) return;
-        setAgyQuota((current) => ({
-          status: "error",
-          groups: current.groups,
-          updatedAt: current.updatedAt,
-          error: isManual ? "AGY 额度刷新失败" : "AGY 额度获取失败",
-        }));
-      })
-      .finally(() => {
-        if (!isManual) return;
-        agyQuotaManualInFlight.current = false;
-        if (agyQuotaMounted.current) setAgyQuotaRefreshing(false);
-      });
   };
 
   /** Reads both fixed process rows; an out-of-order response never replaces a newer one. */
@@ -562,20 +546,6 @@ export function SettingsView({
         });
     }
   };
-
-  useEffect(() => {
-    agyQuotaMounted.current = true;
-    loadAgyQuota("read");
-    const timer = window.setInterval(
-      () => loadAgyQuota("read"),
-      AGY_QUOTA_REFRESH_POLL_MS,
-    );
-    return () => {
-      agyQuotaMounted.current = false;
-      window.clearInterval(timer);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api]);
 
   useEffect(() => {
     let live = true;
@@ -1764,13 +1734,13 @@ export function SettingsView({
                   type="button"
                   className="worker-agy-quota-refresh"
                   aria-label="刷新 AGY 账号剩余额度"
-                  disabled={agyQuotaRefreshing || agyQuota.status === "loading"}
-                  onClick={() => loadAgyQuota("refresh")}
+                  disabled={agyQuotaRefreshing || agyQuota?.status === "loading"}
+                  onClick={() => void refreshAgyQuota()}
                 >
                   <RefreshCw
                     size={12}
                     className={
-                      agyQuotaRefreshing || agyQuota.status === "loading"
+                      agyQuotaRefreshing || agyQuota?.status === "loading"
                         ? "worker-spin"
                         : undefined
                     }
@@ -1778,15 +1748,24 @@ export function SettingsView({
                   {agyQuotaRefreshing ? "刷新中…" : "刷新"}
                 </button>
               </div>
-              {agyQuota.status === "loading" && !agyQuota.groups.length ? (
+              {agyQuota && overview ? (
+                <AgyCooldown snapshot={overview} now={now} />
+              ) : null}
+              {(!agyQuota || agyQuota.status === "loading") &&
+              !agyQuota?.groups.length ? (
                 <small>正在获取 AGY 账号剩余额度…</small>
               ) : null}
-              {agyQuota.status === "error" ? (
+              {agyQuota?.status === "error" ? (
                 <div className="worker-error" role="alert">
                   获取失败：{agyQuota.error || "AGY 额度查询失败"}
                 </div>
               ) : null}
-              {agyQuota.groups.length ? (
+              {agyQuotaRefreshError ? (
+                <div className="worker-error" role="alert">
+                  刷新失败：{agyQuotaRefreshError}
+                </div>
+              ) : null}
+              {agyQuota?.groups.length ? (
                 <div className="worker-agy-quota-groups">
                   {agyQuota.groups.map((group) => (
                     <div className="worker-agy-quota-group" key={group.name}>
@@ -1822,10 +1801,10 @@ export function SettingsView({
                     </div>
                   ))}
                 </div>
-              ) : agyQuota.status === "ready" ? (
+              ) : agyQuota?.status === "ready" ? (
                 <small>暂无可用额度数据。</small>
               ) : null}
-              {agyQuota.updatedAt ? (
+              {agyQuota?.updatedAt ? (
                 <small>
                   更新于 {formatQuotaTime(agyQuota.updatedAt, false)} · 每 5 分钟自动更新
                 </small>

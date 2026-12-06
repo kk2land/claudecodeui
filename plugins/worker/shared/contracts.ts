@@ -1033,6 +1033,8 @@ export type WorkerTaskGraphItem = WorkerTaskSummary & {
  * agy starts, or null when no cooldown is active; `agyCooldowns` lists each active pool deadline
  * so the UI can report the Gemini and Claude/GPT pools separately. A host that predates
  * `agyCooldowns` leaves it absent, and the legacy single deadline still applies to every pool.
+ * `agyQuota` is the same cached account-quota snapshot served by `GET /quota/agy`, so every
+ * screen reads balances and effective pool holds from one poll.
  * `liveTasks` is every open task in the same scope plus its recursive upstream rows, unpaged; a
  * host that predates the live graph leaves it absent while a current host always sends an array.
  */
@@ -1042,6 +1044,7 @@ export type WorkerOverviewSnapshot = {
   configUsage: Record<string, WorkerConfigUsage>;
   agyCooldownUntil: string | null;
   agyCooldowns?: AgyQuotaCooldown[];
+  agyQuota?: AgyQuotaSnapshot;
   finished: WorkerHistoryPage<WorkerRecord>;
   notifications: WorkerHistoryPage<WorkerHistoryNotification>;
   liveTasks?: WorkerTaskGraphItem[];

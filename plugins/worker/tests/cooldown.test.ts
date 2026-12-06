@@ -1533,6 +1533,93 @@ test("a successful /usage clears stale pool rows and wakes the freed pool past t
   );
 });
 
+test("healthy Gemini quota keeps its runtime hold while Claude/GPT keeps a separate quota deadline", async (t) => {
+  const root = temporaryRoot("worker-agy-runtime-and-quota-holds-");
+  const payloadFile = path.join(root, "usage.json");
+  const now = Date.parse("2026-12-01T12:00:00Z");
+  const runtimeUntil = new Date(now + 2 * 3600 * 1000).toISOString();
+  const resetClaude = new Date(now + 3 * 3600 * 1000).toISOString();
+  writeUsage(payloadFile, [
+    { name: "Gemini Models", buckets: [quotaBucket("weekly", 1), quotaBucket("5h", 1)] },
+    {
+      name: "Claude and GPT models",
+      buckets: [quotaBucket("weekly", 0, resetClaude), quotaBucket("5h", 1)],
+    },
+  ]);
+  const { service } = createService(
+    t,
+    root,
+    { TEST_SCENARIO: "rate-limit", TEST_AGY_RESET_TEXT: "Resets in 2h" },
+    {
+      now: () => now,
+      executablePaths: {
+        agy: quotaAgyExecutable(root, payloadFile),
+        "agy-acp": agyAcpFixture,
+      },
+    },
+  );
+  configure(service, [
+    modelConfig("agy-gemini", "gemini-4-neon-high"),
+    modelConfig("agy-claude", "claude-sonnet-4-5"),
+  ]);
+
+  const limited = await service.start(
+    "owner-1",
+    startInput({
+      type: "agy",
+      configId: "agy-gemini",
+      prompt: "[scenario:rate-limit] limited",
+      requestId: "runtime-gemini",
+    }),
+  );
+  await waitStatus(service, limited.worker.id, ["failed"]);
+  assert.deepEqual(service.overview().agyCooldowns, [
+    { group: "gemini", until: runtimeUntil, reason: "runtime" },
+  ]);
+
+  // `/usage` reports Gemini at 100% but Claude/GPT's weekly window is exhausted. The runtime row
+  // stays authoritative for Gemini, and the account read adds only Claude/GPT's own quota hold.
+  const refreshed = await service.refreshAgyQuota();
+  assert.deepEqual(
+    refreshed.groups.map((group) =>
+      group.buckets.map((bucket) => bucket.remainingPercent),
+    ),
+    [[100, 100], [0, 100]],
+  );
+  const overview = service.overview();
+  assert.deepEqual(overview.agyQuota, refreshed);
+  assert.deepEqual(overview.agyCooldowns, [
+    { group: "gemini", until: runtimeUntil, reason: "runtime" },
+    { group: "claude-gpt", until: resetClaude },
+  ]);
+  assert.equal(overview.agyCooldownUntil, runtimeUntil);
+
+  await quotaRejection(
+    service.start(
+      "owner-1",
+      startInput({
+        type: "agy",
+        configId: "agy-gemini",
+        requestId: "runtime-gemini-still-held",
+      }),
+    ),
+    "gemini",
+    runtimeUntil,
+  );
+  await quotaRejection(
+    service.start(
+      "owner-1",
+      startInput({
+        type: "agy",
+        configId: "agy-claude",
+        requestId: "claude-quota-held",
+      }),
+    ),
+    "claude-gpt",
+    resetClaude,
+  );
+});
+
 test("a successful /usage releases a legacy row that has no per-pool row to clear", async (t) => {
   const root = temporaryRoot("worker-agy-legacy-release-");
   const payloadFile = path.join(root, "usage.json");

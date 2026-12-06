@@ -193,6 +193,7 @@ test("overview reports active workers, settings, usage, cooldown and both histor
   assert.deepEqual(Object.keys(snapshot).sort(), [
     "agyCooldownUntil",
     "agyCooldowns",
+    "agyQuota",
     "configUsage",
     "finished",
     "liveTasks",
@@ -204,6 +205,12 @@ test("overview reports active workers, settings, usage, cooldown and both histor
   assert.equal(snapshot.workers[0]!.type, "pi");
   assert.equal(snapshot.agyCooldownUntil, null);
   assert.deepEqual(snapshot.agyCooldowns, []);
+  assert.deepEqual(snapshot.agyQuota, {
+    status: "loading",
+    groups: [],
+    updatedAt: null,
+    error: null,
+  });
   assert.deepEqual(snapshot.finished.items.map((item) => item.id), [done.id]);
   // Only legacy worker runs are seeded here; no ledger task exists, so the live graph is empty.
   assert.deepEqual(snapshot.liveTasks, []);

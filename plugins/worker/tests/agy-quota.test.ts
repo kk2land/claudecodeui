@@ -353,6 +353,7 @@ test("WorkerService polls AGY quota on startup and interval, supports manual ref
   const afterCount = Number(fs.readFileSync(counterFile, "utf8"));
   assert.equal(refreshed.status, "ready");
   assert.ok(afterCount >= beforeCount + 1);
+  assert.deepEqual(service.overview().agyQuota, refreshed);
 
   const lines = fs
     .readFileSync(capture, "utf8")

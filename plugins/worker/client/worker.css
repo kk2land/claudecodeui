@@ -916,6 +916,9 @@
   gap: 4px 12px;
   min-width: 0;
 }
+.worker-agy-quota .worker-cooldown {
+  margin: 0;
+}
 .worker-agy-quota-bucket {
   display: inline-flex;
   align-items: baseline;

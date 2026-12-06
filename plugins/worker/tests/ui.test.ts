@@ -362,6 +362,7 @@ function snapshot(overrides: Record<string, unknown> = {}) {
     configUsage: {},
     agyCooldownUntil: null,
     agyCooldowns: [],
+    agyQuota: AGY_QUOTA,
     notifications: { items: [], nextCursor: null },
     ...overrides,
   };
@@ -400,7 +401,6 @@ type Mode = {
   codexProviderModels?: (modelProvider: string, source?: "gateway") => Promise<unknown>;
   piCatalog?: () => Promise<unknown>;
   agyCatalog?: () => Promise<unknown>;
-  agyQuota?: () => Promise<unknown> | unknown;
   refreshAgyQuota?: () => Promise<unknown> | unknown;
   /** `GET /processes`; the default is both shared engines stopped. */
   processes?: () => Promise<unknown> | unknown;
@@ -580,10 +580,6 @@ async function mountPlugin(mode: Mode = {}): Promise<Mounted> {
       if (pathAndQuery === "/catalog/agy") {
         if (mode.agyCatalog) return mode.agyCatalog();
         return AGY_CATALOG;
-      }
-      if (pathAndQuery === "/quota/agy") {
-        if (mode.agyQuota) return mode.agyQuota();
-        return AGY_QUOTA;
       }
       if (pathAndQuery === "/quota/agy/refresh") {
         if (mode.refreshAgyQuota) return mode.refreshAgyQuota();
@@ -7272,6 +7268,101 @@ test("DOM: quota countdowns appear above an empty running task graph", async () 
   }
 });
 
+test("DOM: settings and list show the same AGY runtime and quota holds with healthy Gemini windows", async () => {
+  const gemini = new Date(Date.now() + 65_000).toISOString();
+  const claude = new Date(Date.now() + 125_000).toISOString();
+  const mounted = await mountPlugin({
+    state: () =>
+      snapshot({
+        liveTasks: [],
+        agyCooldownUntil: gemini,
+        agyCooldowns: [
+          { group: "gemini", until: gemini, reason: "runtime" },
+          { group: "claude-gpt", until: claude },
+        ],
+        agyQuota: {
+          status: "ready",
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                {
+                  id: "gemini-weekly",
+                  window: "weekly",
+                  label: "Weekly Limit Remaining",
+                  remainingPercent: 100,
+                  resetAt: null,
+                },
+                {
+                  id: "gemini-5h",
+                  window: "5h",
+                  label: "Five Hour Limit Remaining",
+                  remainingPercent: 100,
+                  resetAt: null,
+                },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                {
+                  id: "claude-weekly",
+                  window: "weekly",
+                  label: "Weekly Limit Remaining",
+                  remainingPercent: 0,
+                  resetAt: claude,
+                },
+                {
+                  id: "claude-5h",
+                  window: "5h",
+                  label: "Five Hour Limit Remaining",
+                  remainingPercent: 100,
+                  resetAt: null,
+                },
+              ],
+            },
+          ],
+          updatedAt: new Date().toISOString(),
+          error: null,
+        },
+      }),
+  });
+  try {
+    await waitFor(
+      () => textOf(mounted.container).includes("Gemini Models 冷却中"),
+      "列表冷却提示",
+    );
+    const listCooldowns = [
+      ...mounted.container.querySelectorAll(".worker-list-view .worker-cooldown"),
+    ];
+    assert.equal(listCooldowns.length, 2);
+    assert.ok(textOf(listCooldowns[0]).includes("运行限流"));
+    assert.ok(textOf(listCooldowns[1]).includes("Claude and GPT models 冷却中"));
+
+    await openSettings(mounted);
+    const quotaBox = mounted.container.querySelector(".worker-agy-quota")!;
+    await waitFor(
+      () =>
+        textOf(quotaBox).includes("Gemini Models") &&
+        textOf(quotaBox).includes("100%") &&
+        textOf(quotaBox).includes("Claude and GPT models"),
+      "设置额度加载",
+    );
+    const settingsCooldowns = [
+      ...quotaBox.querySelectorAll(".worker-cooldown"),
+    ];
+    assert.equal(settingsCooldowns.length, 2);
+    assert.ok(textOf(settingsCooldowns[0]).includes("Gemini Models 冷却中"));
+    assert.ok(textOf(settingsCooldowns[0]).includes("运行限流"));
+    assert.ok(
+      textOf(settingsCooldowns[1]).includes("Claude and GPT models 冷却中"),
+    );
+    assert.equal(textOf(quotaBox).includes("Antigravity 冷却中"), false);
+  } finally {
+    mounted.unmount();
+  }
+});
+
 test("DOM: multiple live cards load initial and subsequent pages independently without blocking or cross-talk", async () => {
   let runBId = "run-b-1";
   let releaseWorkerAFirst: ((value: unknown) => void) | null = null;
@@ -7907,16 +7998,32 @@ test("DOM: shared process stop failure keeps the service error visible", async (
 
 test("DOM: AGY quota sits next to ACP idle timeout, refreshes independently of saving, and recovers from errors", async () => {
   let refreshCount = 0;
+  type QuotaReply = {
+    status: "ready" | "error";
+    groups: Array<{
+      name: string;
+      buckets: Array<{
+        id: string;
+        window: string;
+        label: string;
+        remainingPercent: number;
+        resetAt: string | null;
+      }>;
+    }>;
+    updatedAt: string | null;
+    error: string | null;
+  };
+  let quota: QuotaReply = {
+    status: "error",
+    groups: [],
+    updatedAt: null,
+    error: "agy 额度查询失败",
+  };
   const mounted = await mountPlugin({
-    agyQuota: async () => ({
-      status: "error",
-      groups: [],
-      updatedAt: null,
-      error: "agy 额度查询失败",
-    }),
+    state: () => snapshot({ agyQuota: quota }),
     refreshAgyQuota: async () => {
       refreshCount += 1;
-      return {
+      quota = {
         status: "ready",
         groups: [
           {
@@ -7942,6 +8049,7 @@ test("DOM: AGY quota sits next to ACP idle timeout, refreshes independently of s
         updatedAt: "2026-11-27T10:05:00Z",
         error: null,
       };
+      return quota;
     },
   });
   try {
@@ -7959,6 +8067,7 @@ test("DOM: AGY quota sits next to ACP idle timeout, refreshes independently of s
       () => textOf(quotaBox).includes("获取失败：agy 额度查询失败"),
       "失败状态显示",
     );
+    assert.equal(callsTo(mounted, "/quota/agy").length, 0);
 
     // Even when settings form has an invalid draft value, refreshing quota works independently.
     await typeInto(acpIdleInput, "0");
@@ -7979,13 +8088,14 @@ test("DOM: AGY quota sits next to ACP idle timeout, refreshes independently of s
     );
     assert.equal(refreshCount, 1);
     assert.equal(callsTo(mounted, "/quota/agy/refresh").length, 1);
+    assert.equal(callsTo(mounted, "/quota/agy").length, 0);
     assert.equal(callsTo(mounted, "/settings").length, 0);
   } finally {
     mounted.unmount();
   }
 });
 
-test("DOM: AGY quota manual refresh stays ahead of overlapping 5-minute polls and always re-enables the button", async () => {
+test("DOM: settings shares the overview quota, follows automatic reads, and discards pre-refresh responses", async () => {
   type QuotaReply = {
     status: "ready" | "error";
     groups: Array<{
@@ -8021,99 +8131,89 @@ test("DOM: AGY quota manual refresh stays ahead of overlapping 5-minute polls an
     error: null,
   });
 
-  let getCount = 0;
-  let resolveSlowGet: ((value: QuotaReply) => void) | null = null;
+  let quota = makeQuota(92);
+  let slowPreRefresh: ((value: QuotaReply) => void) | null = null;
+  let slowNextRead = false;
   let resolveManualPost: ((value: QuotaReply) => void) | null = null;
   let rejectManualPost: ((error: Error) => void) | null = null;
   let postMode: "resolve" | "reject" = "resolve";
 
   const mounted = await mountPlugin({
-    agyQuota: () => {
-      getCount += 1;
-      if (getCount === 1) return Promise.resolve(makeQuota(92));
-      return new Promise<QuotaReply>((resolve) => {
-        resolveSlowGet = resolve;
-      });
+    state: () => {
+      if (slowNextRead) {
+        slowNextRead = false;
+        return new Promise<QuotaReply>((resolve) => {
+          slowPreRefresh = resolve;
+        }).then((value) => snapshot({ agyQuota: value }));
+      }
+      return snapshot({ agyQuota: quota });
     },
     refreshAgyQuota: () =>
       new Promise<QuotaReply>((resolve, reject) => {
         if (postMode === "reject") rejectManualPost = reject;
-        else resolveManualPost = resolve;
+        else
+          resolveManualPost = (value) => {
+            quota = value;
+            resolve(value);
+          };
       }),
   });
 
-  const originalSetInterval = mounted.dom.window.setInterval;
-  const pollTicks: Array<() => void> = [];
-  mounted.dom.window.setInterval = ((
-    handler: TimerHandler,
-    timeout?: number,
-    ...args: unknown[]
-  ) => {
-    if (timeout === 5 * 60 * 1000 && typeof handler === "function") {
-      pollTicks.push(handler as () => void);
-    }
-    return (originalSetInterval as (...params: unknown[]) => unknown).apply(
-      mounted.dom.window,
-      [handler, timeout, ...args],
-    );
-  }) as unknown as typeof mounted.dom.window.setInterval;
-
   try {
+    Object.defineProperty(mounted.dom.window.document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
     await openSettings(mounted);
     const quotaBox = mounted.container.querySelector(".worker-agy-quota")!;
     await waitFor(() => textOf(quotaBox).includes("92%"), "初始额度加载");
-    const quotaPollTick = pollTicks[0];
-    assert.ok(quotaPollTick, "设置页应注册 5 分钟额度轮询定时器");
+    assert.equal(callsTo(mounted, "/quota/agy").length, 0);
     const refreshButton = byLabel(
       mounted.container,
       "刷新 AGY 账号剩余额度",
     ) as HTMLButtonElement;
 
-    // 1. Trigger manual POST and fire the 5-minute poll while POST is still in-flight.
+    // An automatic overview read updates the same settings balances.
+    quota = makeQuota(88);
+    mounted.dom.window.document.dispatchEvent(
+      new mounted.dom.window.Event("visibilitychange"),
+    );
+    await waitFor(() => textOf(quotaBox).includes("88%"), "自动读取更新额度");
+
+    // Start a slow pre-refresh overview read, then refresh manually. The old response must be
+    // discarded after the revision restarts the shared overview effect.
+    slowNextRead = true;
+    mounted.dom.window.document.dispatchEvent(
+      new mounted.dom.window.Event("visibilitychange"),
+    );
+    await waitFor(() => Boolean(slowPreRefresh), "刷新前读取已发出");
     refreshButton.click();
     await waitFor(() => refreshButton.disabled, "手动刷新进入进行中状态");
-    const getsBeforeOverlap = callsTo(mounted, "/quota/agy").length;
-    quotaPollTick();
-    await delay(20);
-    // Periodic poll must not send a competing GET while manual refresh is in-flight.
-    assert.equal(callsTo(mounted, "/quota/agy").length, getsBeforeOverlap);
-
     resolveManualPost!(makeQuota(84));
     await waitFor(
       () => textOf(quotaBox).includes("84%") && !refreshButton.disabled,
-      "重叠轮询后手动刷新结果仍落盘且按钮恢复可用",
+      "手动刷新更新共享额度并恢复按钮",
     );
-
-    // 2. Reverse overlap: an older slow GET is in-flight when user clicks manual refresh.
-    quotaPollTick();
-    await waitFor(() => Boolean(resolveSlowGet), "较早定时 GET 已发出");
-    refreshButton.click();
-    await waitFor(() => refreshButton.disabled, "第二次手动刷新进入进行中状态");
-    resolveManualPost!(makeQuota(77));
-    await waitFor(
-      () => textOf(quotaBox).includes("77%") && !refreshButton.disabled,
-      "手动刷新优先显示最新结果",
-    );
-    // Completing the older slow GET afterward must never overwrite the manual update.
-    resolveSlowGet!(makeQuota(61));
+    slowPreRefresh!(makeQuota(61));
     await delay(30);
-    assert.equal(textOf(quotaBox).includes("77%"), true);
+    assert.equal(textOf(quotaBox).includes("84%"), true);
     assert.equal(textOf(quotaBox).includes("61%"), false);
 
-    // 3. Even when manual refresh rejects, the button re-enables and error shows for retry.
+    // A failed manual refresh keeps the last good shared balances and reports the error.
     postMode = "reject";
     refreshButton.click();
     await waitFor(() => Boolean(rejectManualPost), "失败场景手动刷新已发出");
     rejectManualPost!(new Error("network down"));
     await waitFor(
       () =>
-        textOf(quotaBox).includes("获取失败：AGY 额度刷新失败") &&
+        textOf(quotaBox).includes("刷新失败：network down") &&
+        textOf(quotaBox).includes("84%") &&
         !refreshButton.disabled,
-      "手动刷新异常后按钮复位且可重试",
+      "刷新失败保留上次额度并复位按钮",
     );
+    assert.equal(callsTo(mounted, "/quota/agy").length, 0);
     assert.equal(callsTo(mounted, "/settings").length, 0);
   } finally {
-    mounted.dom.window.setInterval = originalSetInterval;
     mounted.unmount();
   }
 });

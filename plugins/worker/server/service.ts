@@ -87,6 +87,7 @@ import type { WorkerHistoryCursor } from "./store.js";
 import type {
   AcpSessionEvidence,
   AgyModelCatalog,
+  AgyQuotaCooldown,
   AgyQuotaSnapshot,
   LegacyWorkerType,
   RunEvidence,
@@ -3914,6 +3915,7 @@ export class WorkerService {
       configUsage: this.store.configUsage(),
       agyCooldownUntil: this.agyCooldownUntil(),
       agyCooldowns: this.agyCooldowns(),
+      agyQuota: this.agyQuotaState,
       finished: this.finishedHistory(query),
       notifications: this.notificationHistory(query),
       liveTasks: this.taskLedger.liveGraph(query),
@@ -4012,7 +4014,7 @@ export class WorkerService {
   }
 
   /** Active pool cooldowns as ISO deadlines, earliest first; a legacy row counts per pool. */
-  agyCooldowns(): Array<{ group: AgyQuotaGroupKind; until: string }> {
+  agyCooldowns(): AgyQuotaCooldown[] {
     return agyPoolCooldowns(this.agyContext());
   }
 

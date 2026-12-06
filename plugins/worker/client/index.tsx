@@ -954,6 +954,7 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
         : "all",
   );
   const [overview, setOverview] = useState<WorkerOverviewSnapshot | null>(null);
+  const [overviewRevision, setOverviewRevision] = useState(0);
   // Snapshots are tagged with the query they answered; a response for a superseded query can
   // never show its rows, even for the one render before the polling effect is cleaned up.
   const [snapshotKey, setSnapshotKey] = useState("");
@@ -1085,8 +1086,10 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
       if (timer) clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
+    // A manual AGY refresh bumps `overviewRevision`; cleaning up this effect marks the previous
+    // poll stale, so a pre-refresh response can never replace the reloaded shared snapshot.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, queryKey]);
+  }, [api, queryKey, overviewRevision]);
 
   const liveOverview = snapshotKey === queryKey ? overview : null;
   const settings = liveOverview?.settings ?? null;
@@ -1233,6 +1236,12 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
               usage={liveOverview?.configUsage ?? {}}
               host={host}
               api={api}
+              overview={liveOverview}
+              now={now}
+              onRefreshAgyQuota={async () => {
+                await api.refreshAgyQuota();
+                setOverviewRevision((value) => value + 1);
+              }}
               onBack={() => go("list")}
               onSaved={(value, notice = "Worker 设置已保存") => {
                 setOverview((current) =>
