@@ -124,7 +124,12 @@ export function parseAgyQuota(stdout: string): AgyQuotaParsed {
       const id =
         (typeof bucket.id === "string" ? bucket.id.trim() : "") ||
         `${name}:${window || label}`;
-      const { resetAt, resetAtMs } = normalizeResetAt(bucket.reset_time);
+      // A reported 100% window carries a placeholder CLI timestamp (often +7d/+5h) that is not a
+      // real wait-for-reset; only partially used or exhausted windows keep a deadline.
+      const { resetAt, resetAtMs } =
+        fraction >= 1
+          ? { resetAt: null, resetAtMs: null }
+          : normalizeResetAt(bucket.reset_time);
       buckets.push({
         id,
         window,
@@ -215,8 +220,8 @@ function poolKey(group: AgyQuotaGroupKind): string {
 }
 
 /**
- * Runtime 429 rows live beside the quota rows: a successful `/usage` says nothing about an active
- * per-minute limit, so those deadlines stay untouched until they expire.
+ * Runtime 429 rows live beside the quota rows. They protect a pool until the next successful
+ * `/usage` confirms that the pool has room again, at which point `applyAgyQuota` clears both.
  */
 function runKey(group: AgyQuotaGroupKind): string {
   return "agy:run:" + group;
@@ -256,7 +261,7 @@ type AgyPoolHold = { until: number; reason?: AgyCooldownReason };
 
 /**
  * Latest active hold for one pool, or null when it may start now. The quota and runtime rows are
- * both authoritative: the read that reported room already cleared the quota row, so whatever
+ * both authoritative: the read that reported room already cleared both rows, so whatever
  * remains is live. A row left by an older plugin version is treated as a quota row, and the
  * pre-pool global row holds back only a pool whose quota is still unknown — an unattributable
  * value never overrides fresh per-pool data.
@@ -319,8 +324,9 @@ export function agyEarliestDeadline(context: AgyLimitContext): number | null {
 }
 
 /**
- * Stores a runtime limit's deadline under its own key without shortening a longer active one. A
- * quota refresh never touches this row; only the limit itself can expire it.
+ * Stores a runtime limit's deadline under its own key without shortening a longer active one.
+ * A new 429 replaces it until that deadline; a later successful `/usage` read that reports room
+ * clears it.
  */
 export function applyAgyPoolCooldown(
   store: AgyCooldownStore,
@@ -331,10 +337,11 @@ export function applyAgyPoolCooldown(
 }
 
 /**
- * Applies a fresh `/usage` read's per-pool statuses to the quota rows. A pool the CLI reported
- * with room has its stale quota row removed; an exhausted pool's row is replaced with this read's
- * reset (never extended by an older value); a pool the CLI did not report is left untouched,
- * keeping the query-failure and unknown-group fallback intact.
+ * Applies a fresh `/usage` read's per-pool statuses. A pool the CLI reported with room has both
+ * its stale quota row and its runtime 429 row removed, since the account now confirms available
+ * quota; an exhausted pool's quota row is replaced with this read's reset (never extended by an
+ * older value); a pool the CLI did not report is left untouched, keeping the query-failure and
+ * unknown-group fallback intact.
  */
 export function applyAgyQuota(
   store: AgyCooldownStore,
@@ -349,6 +356,7 @@ export function applyAgyQuota(
     const current = store.cooldown(key);
     if (status === "available") {
       if (current !== null) store.clearCooldown(key);
+      if (store.cooldown(runKey(group)) !== null) store.clearCooldown(runKey(group));
       continue;
     }
     const reset = parsed.exhausted[group]?.latestResetAtMs ?? null;

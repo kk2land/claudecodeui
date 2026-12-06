@@ -535,9 +535,8 @@ test("quota checks keep runtime cooldowns per pool, fall back to 60s without fut
     { group: "claude-gpt", until: new Date(now + 86_400_000).toISOString() },
   ]);
 
-  // 2. Runtime AGY 429 (a model-less agy config draws from Gemini) cools Gemini for 2h and is
-  // neither cleared by positive quota nor shortened by a 10m reset; the earlier pool wins the
-  // legacy `agyCooldownUntil` view while the Claude/GPT deadline stays untouched.
+  // 2. Runtime AGY 429 (a model-less agy config draws from Gemini) cools Gemini for 2h, but a
+  // successful `/usage` showing room clears that hold: the account balance is authoritative.
   const failedRun = await service.start(
     "owner-1",
     startInput({ type: "agy", configId: "agy-default", requestId: "runtime-2h" }),
@@ -551,18 +550,42 @@ test("quota checks keep runtime cooldowns per pool, fall back to 60s without fut
       name: "Gemini Models",
       buckets: [quotaBucket("5h", 0.8, new Date(now + 3600 * 1000).toISOString())],
     },
+    { name: "Claude and GPT models", buckets: [quotaBucket("5h", 1)] },
   ]);
   await service.refreshAgyQuota();
+  assert.equal(service.overview().agyCooldownUntil, null);
+  assert.deepEqual(service.overview().agyCooldowns, []);
+
+  // A fresh 429 after a healthy read writes a new runtime hold.
+  const limitedAgain = await service.start(
+    "owner-1",
+    startInput({ type: "agy", configId: "agy-default", requestId: "runtime-2h-again" }),
+  );
+  await waitStatus(service, limitedAgain.worker.id, ["failed"]);
   assert.equal(service.overview().agyCooldownUntil, twoHoursDeadline);
 
+  // An exhausted read replaces the quota row with its 10m reset but leaves the longer runtime hold
+  // alone, so the later runtime deadline keeps the pool closed.
   writeUsage(payloadFile, [
     {
       name: "Gemini Models",
       buckets: [quotaBucket("5h", 0, new Date(now + 10 * 60 * 1000).toISOString())],
     },
+    { name: "Claude and GPT models", buckets: [quotaBucket("5h", 1)] },
   ]);
   await service.refreshAgyQuota();
   assert.equal(service.overview().agyCooldownUntil, twoHoursDeadline);
+
+  // Room reported by the next successful read clears that runtime hold as well.
+  writeUsage(payloadFile, [
+    {
+      name: "Gemini Models",
+      buckets: [quotaBucket("5h", 0.8, new Date(now + 3600 * 1000).toISOString())],
+    },
+    { name: "Claude and GPT models", buckets: [quotaBucket("5h", 1)] },
+  ]);
+  await service.refreshAgyQuota();
+  assert.equal(service.overview().agyCooldownUntil, null);
 
   // 3. Exhausted Gemini Models without a valid future reset_time falls back to 60s on a clean service.
   const fallbackRoot = temporaryRoot("worker-agy-quota-fallback-");
@@ -1419,6 +1442,13 @@ test("resume keeps the run's effort, so only a matching pool may stand in", asyn
     }),
     "gemini",
   );
+  // An exhausted read records Gemini's own quota hold so the fallback is the only usable pool.
+  writeUsage(payloadFile, [
+    {
+      name: "Gemini Models",
+      buckets: [quotaBucket("5h", 0, new Date(now + 3600 * 1000).toISOString())],
+    },
+  ]);
   await service.refreshAgyQuota();
   // A "high" resume may use the fallback, and it keeps that level.
   const switched = await service.resume("owner-1", {
@@ -1484,13 +1514,15 @@ test("a successful /usage clears stale pool rows and wakes the freed pool past t
   assert.equal(queued.run.status, "queued");
 
   // The old plugin kept MAX deadlines under the pool keys, so the overview reported Gemini 4497
-  // and Claude/GPT 8389 minutes while Settings showed room again.
+  // and Claude/GPT 8389 minutes while Settings showed room again. The screenshot also carried a
+  // stale runtime hold on Gemini (3398 min) that must not outlive the healthy quota read.
   const db = new Database(path.join(data, "worker.db"));
   try {
     const write = db.prepare(
       "INSERT OR REPLACE INTO cooldowns (engine, until) VALUES (?, ?)",
     );
     write.run("agy:gemini", now + 4497 * 60_000);
+    write.run("agy:run:gemini", now + 3398 * 60_000);
     write.run("agy:claude-gpt", now + 8389 * 60_000);
   } finally {
     db.close();
@@ -1518,6 +1550,17 @@ test("a successful /usage clears stale pool rows and wakes the freed pool past t
     { group: "claude-gpt", until: resetClaude },
   ]);
   assert.equal(service.overview().agyCooldownUntil, resetClaude);
+  const afterRefresh = new Database(path.join(data, "worker.db"));
+  try {
+    assert.deepEqual(
+      afterRefresh
+        .prepare("SELECT engine FROM cooldowns ORDER BY engine")
+        .all(),
+      [{ engine: "agy:claude-gpt" }],
+    );
+  } finally {
+    afterRefresh.close();
+  }
   // Reading room for Gemini dispatches the queued run even though Claude/GPT stays closed.
   assert.equal(
     (await waitStatus(service, queued.worker.id, ["completed"])).latestRun?.status,
@@ -1533,23 +1576,29 @@ test("a successful /usage clears stale pool rows and wakes the freed pool past t
   );
 });
 
-test("healthy Gemini quota keeps its runtime hold while Claude/GPT keeps a separate quota deadline", async (t) => {
+test("100% Gemini quota clears its stale runtime hold while Claude/GPT quota still blocks", async (t) => {
   const root = temporaryRoot("worker-agy-runtime-and-quota-holds-");
   const payloadFile = path.join(root, "usage.json");
   const now = Date.parse("2026-12-01T12:00:00Z");
   const runtimeUntil = new Date(now + 2 * 3600 * 1000).toISOString();
   const resetClaude = new Date(now + 3 * 3600 * 1000).toISOString();
   writeUsage(payloadFile, [
-    { name: "Gemini Models", buckets: [quotaBucket("weekly", 1), quotaBucket("5h", 1)] },
+    {
+      name: "Gemini Models",
+      buckets: [
+        quotaBucket("weekly", 1, new Date(now + 7 * 86_400_000).toISOString()),
+        quotaBucket("5h", 1, new Date(now + 5 * 3600 * 1000).toISOString()),
+      ],
+    },
     {
       name: "Claude and GPT models",
       buckets: [quotaBucket("weekly", 0, resetClaude), quotaBucket("5h", 1)],
     },
   ]);
-  const { service } = createService(
+  const { service, data } = createService(
     t,
     root,
-    { TEST_SCENARIO: "rate-limit", TEST_AGY_RESET_TEXT: "Resets in 2h" },
+    {},
     {
       now: () => now,
       executablePaths: {
@@ -1563,22 +1612,23 @@ test("healthy Gemini quota keeps its runtime hold while Claude/GPT keeps a separ
     modelConfig("agy-claude", "claude-sonnet-4-5"),
   ]);
 
-  const limited = await service.start(
-    "owner-1",
-    startInput({
-      type: "agy",
-      configId: "agy-gemini",
-      prompt: "[scenario:rate-limit] limited",
-      requestId: "runtime-gemini",
-    }),
-  );
-  await waitStatus(service, limited.worker.id, ["failed"]);
+  // The screenshot carried a stale runtime row left by a 429 before the account recovered. A
+  // later 429 writes the same shape, so the shared state must clear it once `/usage` has room.
+  const db = new Database(path.join(data, "worker.db"));
+  try {
+    db.prepare("INSERT OR REPLACE INTO cooldowns (engine, until) VALUES (?, ?)").run(
+      "agy:run:gemini",
+      Date.parse(runtimeUntil),
+    );
+  } finally {
+    db.close();
+  }
   assert.deepEqual(service.overview().agyCooldowns, [
     { group: "gemini", until: runtimeUntil, reason: "runtime" },
   ]);
 
-  // `/usage` reports Gemini at 100% but Claude/GPT's weekly window is exhausted. The runtime row
-  // stays authoritative for Gemini, and the account read adds only Claude/GPT's own quota hold.
+  // `/usage` reports Gemini at 100% while Claude/GPT's weekly window is exhausted. The read is
+  // authoritative: Gemini's stale runtime hold is cleared, leaving only Claude/GPT's quota hold.
   const refreshed = await service.refreshAgyQuota();
   assert.deepEqual(
     refreshed.groups.map((group) =>
@@ -1586,25 +1636,30 @@ test("healthy Gemini quota keeps its runtime hold while Claude/GPT keeps a separ
     ),
     [[100, 100], [0, 100]],
   );
+  // A full window's placeholder future timestamps are not reset deadlines.
+  assert.deepEqual(
+    refreshed.groups[0]?.buckets.map((bucket) => bucket.resetAt),
+    [null, null],
+  );
   const overview = service.overview();
   assert.deepEqual(overview.agyQuota, refreshed);
   assert.deepEqual(overview.agyCooldowns, [
-    { group: "gemini", until: runtimeUntil, reason: "runtime" },
     { group: "claude-gpt", until: resetClaude },
   ]);
-  assert.equal(overview.agyCooldownUntil, runtimeUntil);
+  assert.equal(overview.agyCooldownUntil, resetClaude);
 
-  await quotaRejection(
-    service.start(
-      "owner-1",
-      startInput({
-        type: "agy",
-        configId: "agy-gemini",
-        requestId: "runtime-gemini-still-held",
-      }),
-    ),
-    "gemini",
-    runtimeUntil,
+  // Gemini starts again because the account has room; Claude/GPT stays refused.
+  const reopened = await service.start(
+    "owner-1",
+    startInput({
+      type: "agy",
+      configId: "agy-gemini",
+      requestId: "runtime-gemini-reopened",
+    }),
+  );
+  assert.equal(
+    (await waitStatus(service, reopened.worker.id, ["completed"])).latestRun?.status,
+    "completed",
   );
   await quotaRejection(
     service.start(

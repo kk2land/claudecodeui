@@ -174,6 +174,22 @@ test("parseAgyQuota evaluates each quota pool from raw remaining_fraction only",
     "claude-gpt": { latestResetAtMs: Date.parse("2026-12-04T09:39:22Z") },
   });
 
+  // A full window's future timestamp is a CLI placeholder, not a wait; partial and exhausted
+  // windows keep their real reset deadlines.
+  const futureFull = parseAgyQuota(
+    usageJson([
+      {
+        name: "Gemini Models",
+        buckets: [
+          { window: "weekly", remaining_fraction: 1, reset_time: "2027-01-01T00:00:00Z" },
+          { window: "5h", remaining_fraction: 0.5, reset_time: "2027-01-01T00:00:00Z" },
+        ],
+      },
+    ]),
+  );
+  assert.equal(futureFull.groups[0]?.buckets[0]?.resetAt, null);
+  assert.equal(futureFull.groups[0]?.buckets[1]?.resetAt, "2027-01-01T00:00:00Z");
+
   // When two Gemini Models windows are exhausted, pick the latest valid reset_time.
   const dualExhausted = parseAgyQuota(
     usageJson([

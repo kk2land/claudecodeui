@@ -7268,18 +7268,14 @@ test("DOM: quota countdowns appear above an empty running task graph", async () 
   }
 });
 
-test("DOM: settings and list show the same AGY runtime and quota holds with healthy Gemini windows", async () => {
-  const gemini = new Date(Date.now() + 65_000).toISOString();
+test("DOM: settings and list show the same AGY quota hold when Gemini is at 100%", async () => {
   const claude = new Date(Date.now() + 125_000).toISOString();
   const mounted = await mountPlugin({
     state: () =>
       snapshot({
         liveTasks: [],
-        agyCooldownUntil: gemini,
-        agyCooldowns: [
-          { group: "gemini", until: gemini, reason: "runtime" },
-          { group: "claude-gpt", until: claude },
-        ],
+        agyCooldownUntil: claude,
+        agyCooldowns: [{ group: "claude-gpt", until: claude }],
         agyQuota: {
           status: "ready",
           groups: [
@@ -7329,15 +7325,15 @@ test("DOM: settings and list show the same AGY runtime and quota holds with heal
   });
   try {
     await waitFor(
-      () => textOf(mounted.container).includes("Gemini Models 冷却中"),
+      () => textOf(mounted.container).includes("Claude and GPT models 冷却中"),
       "列表冷却提示",
     );
     const listCooldowns = [
       ...mounted.container.querySelectorAll(".worker-list-view .worker-cooldown"),
     ];
-    assert.equal(listCooldowns.length, 2);
-    assert.ok(textOf(listCooldowns[0]).includes("运行限流"));
-    assert.ok(textOf(listCooldowns[1]).includes("Claude and GPT models 冷却中"));
+    // Gemini has 100% quota, so its stale runtime hold is gone from both views.
+    assert.equal(listCooldowns.length, 1);
+    assert.ok(textOf(listCooldowns[0]).includes("Claude and GPT models 冷却中"));
 
     await openSettings(mounted);
     const quotaBox = mounted.container.querySelector(".worker-agy-quota")!;
@@ -7351,12 +7347,13 @@ test("DOM: settings and list show the same AGY runtime and quota holds with heal
     const settingsCooldowns = [
       ...quotaBox.querySelectorAll(".worker-cooldown"),
     ];
-    assert.equal(settingsCooldowns.length, 2);
-    assert.ok(textOf(settingsCooldowns[0]).includes("Gemini Models 冷却中"));
-    assert.ok(textOf(settingsCooldowns[0]).includes("运行限流"));
-    assert.ok(
-      textOf(settingsCooldowns[1]).includes("Claude and GPT models 冷却中"),
-    );
+    assert.equal(settingsCooldowns.length, 1);
+    assert.ok(textOf(settingsCooldowns[0]).includes("Claude and GPT models 冷却中"));
+    // A full Gemini window carries no reset deadline text.
+    const geminiGroup = [...quotaBox.querySelectorAll(".worker-agy-quota-group")].find(
+      (group) => textOf(group).includes("Gemini Models"),
+    )!;
+    assert.equal(textOf(geminiGroup).includes("重置"), false);
     assert.equal(textOf(quotaBox).includes("Antigravity 冷却中"), false);
   } finally {
     mounted.unmount();
