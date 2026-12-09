@@ -51,6 +51,7 @@ const renderComposer = (initialSession: ProjectSession | null) => {
   const sent: Array<{ type: string; sessionId?: string; content?: string }> = [];
   const established: string[] = [];
   const contexts: SessionEstablishedContext[] = [];
+  const timeline: Array<{ kind: 'addMessage'; sessionId?: string | null; content?: string } | { kind: 'send'; sessionId?: string }> = [];
   const view = renderHook(({ session, trigger = 0 }: { session: ProjectSession | null; trigger?: number }) =>
     useChatComposerState({
       selectedProject: PROJECT,
@@ -66,18 +67,33 @@ const renderComposer = (initialSession: ProjectSession | null) => {
       isLoading: false,
       canAbortSession: false,
       tokenBudget: null,
-      sendMessage: (message) => { sent.push(message as { type: string }); },
+      sendMessage: (message) => {
+        sent.push(message as { type: string });
+        timeline.push({ kind: 'send', sessionId: (message as { sessionId?: string }).sessionId });
+      },
       onSessionEstablished: (sessionId, context) => {
         established.push(sessionId);
         contexts.push(context);
       },
       scrollToBottom: () => undefined,
-      addMessage: () => undefined,
+      addMessage: (message, targetSessionId) => {
+        timeline.push({
+          kind: 'addMessage',
+          sessionId: targetSessionId,
+          content: (message as { content?: string }).content,
+        });
+      },
       setIsUserScrolledUp: () => undefined,
       setPendingPermissionRequests: () => undefined,
     }),
   { initialProps: { session: initialSession, trigger: 0 } as { session: ProjectSession | null; trigger?: number } });
-  return { view, established, contexts, chatSends: () => sent.filter((message) => message.type === 'chat.send') };
+  return {
+    view,
+    established,
+    contexts,
+    timeline,
+    chatSends: () => sent.filter((message) => message.type === 'chat.send'),
+  };
 };
 
 const renderNewChat = () => renderComposer(null);
@@ -132,6 +148,20 @@ test('submitting again while the new chat\'s session is being created allocates 
   // The ignored submit may come from the form: without this the browser would
   // run a native form submission and reload the page.
   assert.equal(secondSubmit.preventDefault.mock.calls.length, 1);
+});
+
+test('the optimistic prompt is added to the allocated session before the socket send', async () => {
+  const { view, timeline } = renderNewChat();
+  await act(async () => { view.result.current.setInput('hello'); });
+  await act(async () => {
+    void view.result.current.handleSubmit({ preventDefault: () => undefined } as never);
+  });
+  await releaseCreates();
+
+  assert.deepEqual(timeline, [
+    { kind: 'addMessage', sessionId: 'session-1', content: 'hello' },
+    { kind: 'send', sessionId: 'session-1' },
+  ]);
 });
 
 test('a failed session creation does not block the retry', async () => {

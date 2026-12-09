@@ -91,6 +91,125 @@ test('the first message keeps its send ID while waiting for the new session to b
   assert.equal(result.current.store.getMessages(SESSION.id)[0].id, 'client-message-1');
 });
 
+test('the submitted prompt stays ahead of the first reply before selection commits', async () => {
+  const { result, rerender } = renderChat(null);
+  act(() => result.current.chat.addMessage({
+    ...prompt(),
+    timestamp: new Date('2026-12-04T02:18:22.000Z'),
+  }, SESSION.id));
+
+  // The new session's assistant stream can arrive before the selection render
+  // commits. The composer already knows the allocated session id, so the
+  // prompt must already be in that session's store ahead of the reply.
+  act(() => result.current.store.appendRealtime(SESSION.id, {
+    id: 'assistant-1',
+    sessionId: SESSION.id,
+    provider: 'codex',
+    kind: 'text',
+    role: 'assistant',
+    content: 'I will check the connection selection logic.',
+    timestamp: '2026-12-04T02:18:31.630Z',
+  }));
+  rerender({ session: SESSION });
+
+  assert.deepEqual(
+    result.current.chat.chatMessages.map((message) => message.content),
+    [prompt().content, 'I will check the connection selection logic.'],
+  );
+
+  const persistedUser = {
+    ...echo(),
+    timestamp: '2026-12-04T02:18:21.333Z',
+    transcriptAnchorId: 'turn-1',
+  };
+  const persistedAssistant: NormalizedMessage = {
+    id: 'codex:turn-1:assistant-1',
+    sessionId: SESSION.id,
+    provider: 'codex',
+    kind: 'text',
+    role: 'assistant',
+    content: 'I will check the connection selection logic.',
+    timestamp: '2026-12-04T02:18:31.630Z',
+  };
+  sessionMessages.mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      data: { messages: [persistedUser, persistedAssistant], total: 2, hasMore: false },
+    }),
+  });
+  await act(async () => { await result.current.store.refreshLatestFromServer(SESSION.id); });
+
+  assert.deepEqual(
+    result.current.store.getMessages(SESSION.id).map((message) => message.content),
+    [prompt().content, 'I will check the connection selection logic.'],
+  );
+});
+
+test('a successful retry drops the earlier creation error and keeps prompt before reply', async () => {
+  const { result, rerender } = renderChat(null);
+  const failure: ChatMessage = {
+    type: 'error',
+    content: 'Failed to start a new session: boom',
+    timestamp: new Date('2026-12-04T02:18:19.000Z'),
+  };
+  act(() => result.current.chat.addMessage(failure));
+  assert.deepEqual(
+    result.current.chat.chatMessages.map((message) => message.content),
+    [failure.content],
+  );
+
+  act(() => result.current.chat.addMessage({
+    ...prompt('retry-send'),
+    timestamp: new Date('2026-12-04T02:18:22.000Z'),
+  }, SESSION.id));
+
+  // The first reply can stream in before the selection render commits; the
+  // retried prompt already sits in the allocated session's store.
+  act(() => result.current.store.appendRealtime(SESSION.id, {
+    id: 'assistant-retry',
+    sessionId: SESSION.id,
+    provider: 'codex',
+    kind: 'text',
+    role: 'assistant',
+    content: 'I will check the connection selection logic.',
+    timestamp: '2026-12-04T02:18:31.630Z',
+  }));
+  rerender({ session: SESSION });
+
+  const expected = [prompt().content, 'I will check the connection selection logic.'];
+  assert.deepEqual(
+    result.current.chat.chatMessages.map((message) => message.content),
+    expected,
+  );
+
+  const persistedUser = {
+    ...echo('retry-send'),
+    timestamp: '2026-12-04T02:18:21.333Z',
+    transcriptAnchorId: 'turn-retry',
+  };
+  const persistedAssistant: NormalizedMessage = {
+    id: 'codex:turn-retry:assistant-retry',
+    sessionId: SESSION.id,
+    provider: 'codex',
+    kind: 'text',
+    role: 'assistant',
+    content: 'I will check the connection selection logic.',
+    timestamp: '2026-12-04T02:18:31.630Z',
+  };
+  sessionMessages.mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      data: { messages: [persistedUser, persistedAssistant], total: 2, hasMore: false },
+    }),
+  });
+  await act(async () => { await result.current.store.refreshLatestFromServer(SESSION.id); });
+
+  assert.deepEqual(
+    result.current.chat.chatMessages.map((message) => message.content),
+    expected,
+  );
+});
+
 test('separate sends of identical text remain separate after native echoes', () => {
   const { result } = renderChat();
   for (const id of ['first-send', 'second-send']) {

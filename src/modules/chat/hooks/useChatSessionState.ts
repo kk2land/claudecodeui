@@ -463,16 +463,23 @@ export function useChatSessionState({
   /*  addMessage                                                       */
   /* ---------------------------------------------------------------- */
 
-  const addMessage = useCallback((msg: ChatMessage) => {
-    if (!activeSessionId) {
+  const addMessage = useCallback((msg: ChatMessage, targetSessionId?: string | null) => {
+    // A brand-new chat knows the session id returned by the gateway before the
+    // first send, while the pre-send render's `activeSessionId` is still null.
+    // Appending to that known target keeps the prompt ahead of the reply that
+    // can stream back before the selection commits.
+    const sessionId = targetSessionId ?? activeSessionId;
+    if (!sessionId) {
       // No session yet — show as pending until the backend creates one
       setPendingUserMessage(msg);
       return;
     }
     const prov = readSelectedProvider();
-    const normalized = chatMessageToNormalized(msg, activeSessionId, prov);
+    const normalized = chatMessageToNormalized(msg, sessionId, prov);
     if (normalized) {
-      sessionStore.appendRealtime(activeSessionId, normalized);
+      sessionStore.appendRealtime(sessionId, normalized);
+      // A retry with a known target supersedes the pre-session draft row.
+      if (!activeSessionId) setPendingUserMessage(null);
     }
   }, [activeSessionId, sessionStore]);
 
