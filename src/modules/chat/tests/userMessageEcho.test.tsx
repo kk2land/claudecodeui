@@ -5,7 +5,7 @@ import { beforeEach, test, vi } from 'vitest';
 
 import { useChatSessionState } from '@/modules/chat/hooks/useChatSessionState';
 import { useSessionStore } from '@/modules/chat/hooks/useSessionStore';
-import type { ChatMessage, NormalizedMessage, ProjectSession } from '@/shared/types';
+import type { ChatMessage, NormalizedMessage, Project, ProjectSession } from '@/shared/types';
 
 const sessionMessages = vi.fn();
 
@@ -33,20 +33,27 @@ const echo = (id = 'client-message-1'): NormalizedMessage => ({
   images: prompt().images, files: prompt().files,
 });
 
-function renderChat(selectedSession: ProjectSession | null = SESSION) {
+function renderChat(
+  selectedSession: ProjectSession | null = SESSION,
+  selectedProject: Project | null = null,
+) {
   const sendMessage = vi.fn();
   const resetStreamingState = vi.fn();
-  return renderHook(({ session }) => {
+  const initialProps: { session: ProjectSession | null; project?: Project | null } = {
+    session: selectedSession,
+    project: selectedProject,
+  };
+  return renderHook(({ session, project }: { session: ProjectSession | null; project?: Project | null }) => {
     const store = useSessionStore();
     const chat = useChatSessionState({
-      isActive: true, selectedProject: null, selectedSession: session,
+      isActive: true, selectedProject: project ?? null, selectedSession: session,
       ws: null, sendMessage, resetStreamingState,
       statusCheckSentAtRef: { current: new Map() },
       lastSeqRef: { current: new Map() },
       sessionStore: store,
     });
     return { chat, store };
-  }, { initialProps: { session: selectedSession } });
+  }, { initialProps });
 }
 
 beforeEach(() => {
@@ -82,8 +89,8 @@ test('native user snapshots and reconnect replay update the original bubble, the
 
 test('the first message keeps its send ID while waiting for the new session to become visible', () => {
   const { result, rerender } = renderChat(null);
-  act(() => result.current.chat.addMessage(prompt()));
-  assert.equal(result.current.chat.chatMessages.length, 1);
+  act(() => result.current.chat.addMessage(prompt(), SESSION.id));
+  assert.equal(result.current.store.getMessages(SESSION.id).length, 1);
 
   rerender({ session: SESSION });
   act(() => result.current.store.appendRealtime(SESSION.id, echo()));
@@ -210,6 +217,78 @@ test('a successful retry drops the earlier creation error and keeps prompt befor
   );
 });
 
+test('a draft failure and its late callback never enter another selected session', async () => {
+  const project = {
+    projectId: 'project-1',
+    displayName: 'Project',
+    fullPath: '/tmp/project',
+  } as Project;
+  const otherSession = { id: 'session-2' } as ProjectSession;
+  const otherRow: NormalizedMessage = {
+    id: 'other-row',
+    sessionId: otherSession.id,
+    provider: 'codex',
+    kind: 'text',
+    role: 'assistant',
+    content: 'Existing session row',
+    timestamp: '2026-12-04T02:18:18.000Z',
+  };
+  const hydratedRow = { ...otherRow, content: 'Hydrated session row' };
+  let resolveHistory: ((value: unknown) => void) | undefined;
+  sessionMessages.mockImplementationOnce(() => new Promise((resolve) => {
+    resolveHistory = resolve;
+  }));
+
+  const { result, rerender } = renderChat(null, project);
+  const failure: ChatMessage = {
+    type: 'error',
+    content: 'Failed to start a new session: boom',
+    timestamp: new Date('2026-12-04T02:18:19.000Z'),
+  };
+  const lateDraftFailure: ChatMessage = {
+    type: 'error',
+    content: 'A draft callback failed late',
+    timestamp: new Date('2026-12-04T02:18:20.000Z'),
+  };
+  act(() => result.current.chat.addMessage(failure));
+  const addDraftMessage = result.current.chat.addMessage;
+  assert.deepEqual(
+    result.current.chat.chatMessages.map((message) => message.content),
+    [failure.content],
+  );
+
+  act(() => result.current.store.appendRealtime(otherSession.id, otherRow));
+  rerender({ session: otherSession, project });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  assert.deepEqual(result.current.chat.chatMessages.map((message) => message.content), [otherRow.content]);
+  assert.deepEqual(
+    result.current.store.getMessages(otherSession.id).map((message) => message.content),
+    [otherRow.content],
+  );
+
+  act(() => addDraftMessage(lateDraftFailure));
+  assert.deepEqual(result.current.chat.chatMessages.map((message) => message.content), [otherRow.content]);
+
+  await act(async () => {
+    resolveHistory?.({
+      ok: true,
+      json: async () => ({ data: { messages: [hydratedRow], total: 1, hasMore: false } }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  assert.deepEqual(result.current.chat.chatMessages.map((message) => message.content), [hydratedRow.content]);
+  assert.deepEqual(
+    result.current.store.getMessages(otherSession.id).map((message) => message.content),
+    [hydratedRow.content],
+  );
+
+  rerender({ session: null, project });
+  assert.deepEqual(result.current.chat.chatMessages, []);
+});
+
 test('separate sends of identical text remain separate after native echoes', () => {
   const { result } = renderChat();
   for (const id of ['first-send', 'second-send']) {
@@ -301,7 +380,7 @@ test('a late native ack or replay never re-adds a row history already took over'
 
 test('the first send stays a single row when its history takeover arrives first', async () => {
   const { result, rerender } = renderChat(null);
-  act(() => result.current.chat.addMessage(prompt()));
+  act(() => result.current.chat.addMessage(prompt(), SESSION.id));
 
   const persisted = { ...echo('provider-generated-id'), clientMessageId: undefined };
   sessionMessages.mockResolvedValue({

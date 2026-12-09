@@ -406,7 +406,6 @@ export function useChatSessionState({
   /*  Derive chatMessages from the store                              */
   /* ---------------------------------------------------------------- */
   const [pendingUserMessage, setPendingUserMessage] = useState<ChatMessage | null>(null);
-  const flushedPendingUserMessageRef = useRef<ChatMessage | null>(null);
 
   // Hidden Chat tabs keep collecting realtime rows without re-rendering the
   // CSS-hidden tree. Activation itself renders once and reads the latest cache.
@@ -418,36 +417,17 @@ export function useChatSessionState({
   }
 
   useEffect(() => {
-    if (!pendingUserMessage) {
-      flushedPendingUserMessageRef.current = null;
-      return;
-    }
-
-    if (!activeSessionId) {
-      return;
-    }
-
-    if (flushedPendingUserMessageRef.current === pendingUserMessage) {
-      return;
-    }
-
-    const prov = readSelectedProvider();
-    const normalized = chatMessageToNormalized(pendingUserMessage, activeSessionId, prov);
-    if (normalized) {
-      sessionStore.appendRealtime(activeSessionId, normalized);
-    }
-
-    flushedPendingUserMessageRef.current = pendingUserMessage;
+    if (!activeSessionId) return;
     setPendingUserMessage(null);
-  }, [activeSessionId, pendingUserMessage, sessionStore]);
+  }, [activeSessionId]);
 
   const storeMessages = activeSessionId ? sessionStore.getMessages(activeSessionId) : NO_MESSAGES;
   const sideQuestions = useSideQuestions(activeSessionId);
 
   const chatMessages = useMemo(() => {
     const all = normalizedToChatMessages(storeMessages);
-    // Show pending user message when no session data exists yet (new session, pre-backend-response)
-    if (pendingUserMessage && all.length === 0) {
+    // A no-target message belongs to the unsaved draft, never to a session.
+    if (!activeSessionId && pendingUserMessage) {
       return [pendingUserMessage];
     }
     // Older pages not loaded yet (`hasMoreMessages`) means a pair older than
@@ -457,7 +437,7 @@ export function useChatSessionState({
       hasOlder: hasMoreMessages,
       failedText: t('sideQuestion.failed'),
     });
-  }, [storeMessages, pendingUserMessage, sideQuestions, hasMoreMessages, t]);
+  }, [activeSessionId, storeMessages, pendingUserMessage, sideQuestions, hasMoreMessages, t]);
 
   /* ---------------------------------------------------------------- */
   /*  addMessage                                                       */
@@ -470,8 +450,9 @@ export function useChatSessionState({
     // can stream back before the selection commits.
     const sessionId = targetSessionId ?? activeSessionId;
     if (!sessionId) {
-      // No session yet — show as pending until the backend creates one
-      setPendingUserMessage(msg);
+      // A late callback from the pre-session draft must not surface in a
+      // session the user has since entered.
+      if (!activeSessionIdRef.current) setPendingUserMessage(msg);
       return;
     }
     const prov = readSelectedProvider();
