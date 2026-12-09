@@ -109,6 +109,18 @@ test('idle: the plain send button, and no send menu', () => {
   assert.ok(!hasMenuTrigger(), 'no menu while nothing runs');
 });
 
+test('a failed session settings read shows a visible retry in the composer', () => {
+  const retry = vi.fn();
+  render(<UiPreferencesProvider><ChatComposer {...props({
+    sessionSettingsFailed: true,
+    onRetrySessionSettings: retry,
+  })} /></UiPreferencesProvider>);
+
+  assert.match(screen.getByRole('alert').textContent ?? '', /Could not load this session’s model settings/);
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  assert.equal(retry.mock.calls.length, 1);
+});
+
 test('queue move buttons name their position and disable movement past the ends', () => {
   const move = vi.fn();
   render(<UiPreferencesProvider><ChatComposer {...props({

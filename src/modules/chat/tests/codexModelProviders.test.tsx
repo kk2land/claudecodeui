@@ -409,3 +409,109 @@ test('a saved model the service now hides keeps its native label and effort with
   await act(async () => { await view.result.current.loadModels('beta'); });
   expect(view.result.current.modelOptionsFor('beta')?.map((option) => option.value)).toEqual(['new-model']);
 });
+
+const gatewayCatalog = (
+  models: string[],
+  defaults: string[] = [],
+  effort: Record<string, string[]> = {},
+  effortDefaults: Record<string, string> = {},
+) => ({
+  modelProvider: 'alpha',
+  models,
+  items: models.map((value) => ({
+    value, label: value, isDefault: defaults.includes(value), hidden: false,
+    ...(effort[value] ? {
+      effort: {
+        values: effort[value].map((level) => ({ value: level })),
+        ...(effortDefaults[value] ? { default: effortDefaults[value] } : {}),
+      },
+    } : {}),
+  })),
+});
+
+test('a blank draft keeps the raw remembered model and effort the default gateway advertises', async () => {
+  vi.spyOn(api.providers, 'codexModelProviders').mockImplementation(() => response(directory));
+  vi.spyOn(api.providers, 'codexModelProviderModels').mockImplementation(() => response(
+    gatewayCatalog(['first', 'second'], ['first'], { first: ['low', 'high'], second: ['max'] }),
+  ));
+  const controls: CodexControls = { ...nativeControls, state: null };
+  const view = renderHook(() => useCodexModelProviders({
+    enabled: true, controls, model: 'ignored', rememberedModel: 'second', rememberedEffort: 'max',
+    knownModels: models, onSessionForked: () => {},
+  }));
+
+  await waitFor(() => expect(view.result.current.draftStatus).toBe('ready'));
+  expect(view.result.current.model).toBe('second');
+  expect(view.result.current.draftEffort).toBe('max');
+});
+
+test('an unavailable remembered model falls back only to the gateway default and resets an unsupported effort', async () => {
+  vi.spyOn(api.providers, 'codexModelProviders').mockImplementation(() => response(directory));
+  vi.spyOn(api.providers, 'codexModelProviderModels').mockImplementation(() => response(
+    gatewayCatalog(['first', 'second'], ['first'], { first: ['low', 'high'], second: ['max'] }),
+  ));
+  const controls: CodexControls = { ...nativeControls, state: null };
+  const view = renderHook(() => useCodexModelProviders({
+    enabled: true, controls, model: 'ignored', rememberedModel: 'retired', rememberedEffort: 'max',
+    knownModels: models, onSessionForked: () => {},
+  }));
+
+  await waitFor(() => expect(view.result.current.draftStatus).toBe('ready'));
+  expect(view.result.current.model).toBe('first');
+  // `first` offers low/high but no `max` and declares no native default.
+  expect(view.result.current.draftEffort).toBe('default');
+});
+
+test('an incompatible remembered effort stays Default even when the gateway declares a named default', async () => {
+  vi.spyOn(api.providers, 'codexModelProviders').mockImplementation(() => response(directory));
+  vi.spyOn(api.providers, 'codexModelProviderModels').mockImplementation(() => response(
+    gatewayCatalog(['first'], [], { first: ['low', 'high'] }, { first: 'high' }),
+  ));
+  const controls: CodexControls = { ...nativeControls, state: null };
+  const view = renderHook(() => useCodexModelProviders({
+    enabled: true, controls, model: 'ignored', rememberedModel: 'first', rememberedEffort: 'max',
+    knownModels: models, onSessionForked: () => {},
+  }));
+
+  await waitFor(() => expect(view.result.current.draftStatus).toBe('ready'));
+  expect(view.result.current.draftEffort).toBe('default');
+});
+
+test('a gateway with no advertised default asks for a model, and Retry recovers one', async () => {
+  vi.spyOn(api.providers, 'codexModelProviders').mockImplementation(() => response(directory));
+  let catalog = gatewayCatalog(['first', 'second']);
+  vi.spyOn(api.providers, 'codexModelProviderModels').mockImplementation(() => response(catalog));
+  const controls: CodexControls = { ...nativeControls, state: null };
+  const view = renderHook(() => useCodexModelProviders({
+    enabled: true, controls, model: 'ignored', rememberedModel: '', knownModels: models, onSessionForked: () => {},
+  }));
+
+  await waitFor(() => expect(view.result.current.draftStatus).toBe('choose'));
+  expect(view.result.current.model).toBe('');
+  // Merely having entries never selects the first one.
+  expect(view.result.current.draftModel).toBe('');
+
+  catalog = gatewayCatalog(['first', 'second'], ['second']);
+  await act(async () => { await view.result.current.retryDraft?.(); });
+  await waitFor(() => expect(view.result.current.draftStatus).toBe('ready'));
+  expect(view.result.current.model).toBe('second');
+});
+
+test('a failed gateway read exposes Retry and resolves once the retry succeeds', async () => {
+  vi.spyOn(api.providers, 'codexModelProviders')
+    .mockImplementationOnce(() => Promise.reject(new Error('directory offline')))
+    .mockImplementation(() => response(directory));
+  vi.spyOn(api.providers, 'codexModelProviderModels').mockImplementation(() => response(
+    gatewayCatalog(['first'], ['first'], { first: ['low'] }),
+  ));
+  const controls: CodexControls = { ...nativeControls, state: null };
+  const view = renderHook(() => useCodexModelProviders({
+    enabled: true, controls, model: 'ignored', rememberedModel: 'first', knownModels: models, onSessionForked: () => {},
+  }));
+
+  await waitFor(() => expect(view.result.current.draftStatus).toBe('error'));
+  expect(view.result.current.draftError).toBeTruthy();
+  await act(async () => { await view.result.current.retryDraft?.(); });
+  await waitFor(() => expect(view.result.current.draftStatus).toBe('ready'));
+  expect(view.result.current.model).toBe('first');
+});

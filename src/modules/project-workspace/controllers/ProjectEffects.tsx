@@ -1,9 +1,8 @@
 import { useEffect } from 'react';
 
 import { usePaletteOpsRegister } from '@/modules/command-palette';
-import { writeSelectedProvider } from '@/shared/selectedProvider';
 import { useProjectEffectsState } from '@/modules/project-workspace/context/ProjectsStateContext';
-import type { LLMProvider, ProjectWorkspaceShellProps } from '@/shared/types';
+import type { ProjectWorkspaceShellProps } from '@/shared/types';
 
 /** Headless controller rendered by ProjectWorkspaceShell to register palette operations and handle service-worker navigation messages. */
 export default function ProjectEffects({
@@ -30,10 +29,6 @@ export default function ProjectEffects({
       const message = event.data;
       if (!message || message.type !== 'notification:navigate') {
         return;
-      }
-
-      if (typeof message.provider === 'string' && message.provider.trim()) {
-        writeSelectedProvider(message.provider as LLMProvider);
       }
 
       setActiveTab('chat');

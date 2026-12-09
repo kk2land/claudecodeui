@@ -103,7 +103,7 @@ const codexControls = (state: CodexSessionState): CodexControls => ({
   pending: false,
   delivery: null,
   hasActiveWorkers: true,
-  control: async () => undefined,
+  control: async () => null,
   steer: async () => undefined,
 });
 

@@ -5,7 +5,9 @@ import { Trans, useTranslation } from "react-i18next";
 import type {
   ProjectSession,
   LLMProvider,
+  CodexModelDraftStatus,
   ProviderModelActions,
+  ProviderModelOption,
   ProviderModelsDefinition,
 } from "@/shared/types";
 import { NextTaskBanner } from "@/modules/task-master";
@@ -24,7 +26,6 @@ import {
 } from "@/shared/ui";
 import ModelGroupList, { type ModelGroup } from "@/modules/chat/composer/ModelGroupList";
 import ModelLibraryPanel from "@/modules/chat/modals/ModelLibraryPanel";
-import { writeSelectedProvider } from '@/shared/selectedProvider';
 
 const PROVIDER_META: { id: LLMProvider; name: string }[] = [
   { id: "claude", name: "Anthropic" },
@@ -62,6 +63,12 @@ type ProviderSelectionEmptyStateProps = {
   providerVisibilityLoading?: boolean;
   providerVisibilityError?: boolean;
   onRetryProviderVisibility?: () => void;
+  /** Native Codex blank-draft resolution: wait, retry, or ask the user to pick. */
+  codexDraftStatus?: CodexModelDraftStatus;
+  codexDraftError?: string | null;
+  onRetryCodexDraft?: () => void;
+  /** Effective native Codex catalog; null means it is pending/failed, undefined means none applies. */
+  codexModelOptions?: ProviderModelOption[] | null;
   providerModelActions: ProviderModelActions;
   providerModelsLoading: boolean;
   tasksEnabled: boolean;
@@ -103,6 +110,10 @@ export default function ProviderSelectionEmptyState({
   providerVisibilityLoading,
   providerVisibilityError,
   onRetryProviderVisibility,
+  codexDraftStatus,
+  codexDraftError,
+  onRetryCodexDraft,
+  codexModelOptions,
   providerModelActions,
   providerModelsLoading,
   tasksEnabled,
@@ -136,9 +147,11 @@ export default function ProviderSelectionEmptyState({
       key: meta.id,
       provider: meta.id,
       name: meta.name,
-      models: providerModelCatalog[meta.id]?.OPTIONS ?? [],
+      models: meta.id === 'codex' && codexModelOptions !== undefined
+        ? codexModelOptions ?? []
+        : providerModelCatalog[meta.id]?.OPTIONS ?? [],
     })),
-    [hiddenModelProviders, providerModelCatalog],
+    [codexModelOptions, hiddenModelProviders, providerModelCatalog],
   );
 
   /**
@@ -165,17 +178,19 @@ export default function ProviderSelectionEmptyState({
   const isProviderHidden = hiddenModelProviders?.includes(provider) === true;
 
   const currentModelLabel = useMemo(() => {
+    if (provider === 'codex' && codexModelOptions !== undefined) {
+      return codexModelOptions?.find((option) => option.value === currentModel)?.label || currentModel;
+    }
     const config = getModelConfig(provider, providerModelCatalog);
     const found = config.OPTIONS.find(
       (o: { value: string; label: string }) => o.value === currentModel,
     );
     return found?.label || currentModel;
-  }, [provider, currentModel, providerModelCatalog]);
+  }, [codexModelOptions, provider, currentModel, providerModelCatalog]);
 
   const handleModelSelect = useCallback(
     (providerId: LLMProvider, modelValue: string) => {
       setProvider(providerId);
-      writeSelectedProvider(providerId);
       setProviderModel(providerId, modelValue);
       setPickerOpen(false);
       setTimeout(() => textareaRef.current?.focus(), 100);
@@ -194,6 +209,37 @@ export default function ProviderSelectionEmptyState({
   };
 
   if (!selectedSession && !currentSessionId) {
+    // Native Codex drafts resolve from the default gateway's catalog; a blank
+    // page waits, retries the failed read, or asks for a model when the gateway
+    // advertises no default to fall back to.
+    if (provider === "codex" && codexDraftStatus && codexDraftStatus !== "session") {
+      if (codexDraftStatus === "loading") {
+        return (
+          <div className="flex h-full items-center justify-center px-4 text-center">
+            <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+              {t("providerSelection.loadingModels", { defaultValue: "Loading models…" })}
+            </p>
+          </div>
+        );
+      }
+      if (codexDraftStatus === "error") {
+        return (
+          <div className="flex h-full items-center justify-center px-4 text-center">
+            <div className="flex flex-col items-center gap-3">
+              <p role="alert" className="text-sm text-muted-foreground">
+                {codexDraftError || t("providerSelection.loadModelsFailed", {
+                  defaultValue: "Unable to load available models.",
+                })}
+              </p>
+              <Button type="button" variant="outline" onClick={onRetryCodexDraft}>
+                {t("providerSelection.retryModels", { defaultValue: "Retry" })}
+              </Button>
+            </div>
+          </div>
+        );
+      }
+    }
     if (providerVisibilityLoading || providerVisibilityError) {
       return (
         <div className="flex h-full items-center justify-center px-4 text-center">
@@ -227,6 +273,13 @@ export default function ProviderSelectionEmptyState({
             <p className="mt-1 text-[13px] text-muted-foreground">
               {t("providerSelection.description")}
             </p>
+            {provider === "codex" && codexDraftStatus === "choose" && (
+              <p role="status" className="mt-2 text-[13px] text-muted-foreground">
+                {t("providerSelection.chooseModelToStart", {
+                  defaultValue: "This gateway lists no default model. Choose a model to start.",
+                })}
+              </p>
+            )}
           </div>
 
           <Dialog open={dialogOpen} onOpenChange={setPickerOpen}>

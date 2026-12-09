@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import type { NavigateFunction } from 'react-router-dom';
 
 import { useProjectsState } from '@/modules/project-workspace/hooks/useProjectsState';
+import { SelectedSessionProvider } from '@/shared/context/SelectedSessionProviderContext';
 import type { IsSessionProcessing,ServerEvent } from '@/shared/types';
 
 type ProjectsState = ReturnType<typeof useProjectsState>;
@@ -148,17 +149,19 @@ export function ProjectsStateProvider({
   );
 
   return (
-    <ProjectEffectsContext.Provider value={effectsState}>
-      <ProjectCommandContext.Provider value={commandState}>
-        <ProjectMainContext.Provider value={mainState}>
-          <ProjectSidebarContext.Provider value={sidebarState}>
-            <ProjectActiveSessionContext.Provider value={activeSessionState}>
-              {children}
-            </ProjectActiveSessionContext.Provider>
-          </ProjectSidebarContext.Provider>
-        </ProjectMainContext.Provider>
-      </ProjectCommandContext.Provider>
-    </ProjectEffectsContext.Provider>
+    <SelectedSessionProvider provider={state.selectedSession?.__provider ?? null}>
+      <ProjectEffectsContext.Provider value={effectsState}>
+        <ProjectCommandContext.Provider value={commandState}>
+          <ProjectMainContext.Provider value={mainState}>
+            <ProjectSidebarContext.Provider value={sidebarState}>
+              <ProjectActiveSessionContext.Provider value={activeSessionState}>
+                {children}
+              </ProjectActiveSessionContext.Provider>
+            </ProjectSidebarContext.Provider>
+          </ProjectMainContext.Provider>
+        </ProjectCommandContext.Provider>
+      </ProjectEffectsContext.Provider>
+    </SelectedSessionProvider>
   );
 }
 

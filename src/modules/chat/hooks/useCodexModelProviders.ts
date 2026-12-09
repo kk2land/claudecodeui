@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { api } from '@/shared/api';
-import { CODEX_MODEL_PROVIDERS_CHANGED_EVENT } from '@/shared/constants';
+import { CODEX_MODEL_PROVIDERS_CHANGED_EVENT, DEFAULT_EFFORT_VALUE } from '@/shared/constants';
 import type {
   CodexBranchForkResult,
   CodexControls,
+  CodexModelDraftStatus,
   CodexModelCatalog,
   CodexModelProviderControls,
   CodexModelProviders,
+  CodexSessionState,
   ProviderModelOption,
 } from '@/shared/types';
 
@@ -19,10 +21,14 @@ type ForkResponseBody = {
 };
 
 /** ChatInterface exposes the saved service and its model catalog to Codex settings and the composer. */
-export function useCodexModelProviders({ enabled, controls, model, onSessionForked }: {
+export function useCodexModelProviders({ enabled, controls, model, rememberedModel = '', rememberedEffort = DEFAULT_EFFORT_VALUE, onSessionForked }: {
   enabled: boolean;
   controls: CodexControls;
   model: string;
+  /** The raw browser-remembered draft model, before any catalog fallback. */
+  rememberedModel?: string;
+  /** The raw browser-remembered draft effort. */
+  rememberedEffort?: string;
   /** The app's own catalog for this provider; native metadata is authoritative, so it is accepted but not consulted. */
   knownModels: ProviderModelOption[];
   /** ChatInterface opens the new branch; the source conversation is never navigated away from on failure. */
@@ -151,10 +157,67 @@ export function useCodexModelProviders({ enabled, controls, model, onSessionFork
 
   const modelOptions = useMemo(() => modelOptionsFor(modelProvider), [modelOptionsFor, modelProvider]);
 
+  /**
+   * A blank draft has no saved selection, so its model and effort come from the
+   * default gateway's own catalog. Keep the raw remembered model when the
+   * catalog advertises it; otherwise only the gateway's advertised default is
+   * acceptable — never the first entry merely because it exists. No default
+   * asks the user to choose. This never rewrites the remembered pair.
+   */
+  const draft = useMemo<{
+    status: CodexModelDraftStatus;
+    model: string;
+    effort: string;
+    error: string | null;
+  }>(() => {
+    if (appliedSelection || !enabled) {
+      return { status: 'session', model: '', effort: DEFAULT_EFFORT_VALUE, error: null };
+    }
+    const failure = errors[modelProvider] ?? directoryError;
+    if (failure) {
+      return { status: 'error', model: '', effort: DEFAULT_EFFORT_VALUE, error: failure };
+    }
+    const catalog = catalogs[modelProvider];
+    if (!directoryLoaded || !catalog) {
+      return { status: 'loading', model: '', effort: DEFAULT_EFFORT_VALUE, error: null };
+    }
+    const advertisedDefault = catalog.items.find(
+      (item) => item.isDefault && !item.hidden && catalog.models.includes(item.value),
+    )?.value;
+    const candidate = rememberedModel && catalog.models.includes(rememberedModel)
+      ? rememberedModel
+      : advertisedDefault;
+    if (!candidate) {
+      return { status: 'choose', model: '', effort: DEFAULT_EFFORT_VALUE, error: null };
+    }
+    const item = catalog.items.find((candidateItem) => candidateItem.value === candidate);
+    const values = item?.effort?.values ?? [];
+    // A native draft keeps the Default sentinel when the remembered effort is
+    // incompatible; a catalog's named default is not substituted for it.
+    const effort = values.length === 0
+      ? DEFAULT_EFFORT_VALUE
+      : values.some((option) => option.value === rememberedEffort)
+        ? rememberedEffort
+        : DEFAULT_EFFORT_VALUE;
+    return { status: 'ready', model: candidate, effort, error: null };
+  }, [appliedSelection, catalogs, directoryError, directoryLoaded, enabled, errors, modelProvider, rememberedEffort, rememberedModel]);
+
   const control = controls.control;
-  const select = useCallback((id: string, nextModel: string | null) => control({
+  // The acknowledgement state lets a caller persist only what the app-server
+  // actually applied on this exact session.
+  const select = useCallback((id: string, nextModel: string | null): Promise<CodexSessionState | null> => control({
     action: 'model-provider', modelProvider: id, model: nextModel,
   }), [control]);
+
+  /** Re-reads the directory and gateway catalog; retry stays available without custom gateways. */
+  const retryDraft = useCallback(async () => {
+    try {
+      await refresh();
+    } catch {
+      // The visible error already explains the failure; the catalog retry below still runs.
+    }
+    await loadModels(modelProvider).catch(() => {});
+  }, [loadModels, modelProvider, refresh]);
 
   const sourceSessionId = controls.sessionId;
   const forkWithHistory = useCallback(async (target: { modelProvider: string; model: string }): Promise<CodexBranchForkResult> => {
@@ -182,6 +245,9 @@ export function useCodexModelProviders({ enabled, controls, model, onSessionFork
   }, [onSessionForked, sourceSessionId]);
 
   return { available, providers: directory?.providers ?? [], modelProvider, selection, appliedSelection, activeSelection,
-    model: appliedSelection ? appliedSelection.model ?? '' : model, modelOptions, modelOptionsFor, loading: loadingProviders.has(modelProvider),
-    pending: controls.pending, error: errors[modelProvider] ?? directoryError, refresh, loadModels, select, forkWithHistory };
+    model: appliedSelection ? appliedSelection.model ?? '' : draft.status === 'ready' ? draft.model : '',
+    draftStatus: draft.status, draftModel: draft.status === 'ready' ? draft.model : '',
+    draftEffort: draft.effort, draftError: draft.error,
+    modelOptions, modelOptionsFor, loading: loadingProviders.has(modelProvider) || draft.status === 'loading',
+    pending: controls.pending, error: errors[modelProvider] ?? directoryError, refresh, loadModels, select, retryDraft, forkWithHistory };
 }

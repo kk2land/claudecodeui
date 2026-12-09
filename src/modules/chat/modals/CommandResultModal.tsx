@@ -20,6 +20,7 @@ import {
 
 import { Badge, Button, Dialog, DialogContent, DialogTitle, Input } from '@/shared/ui';
 import type {
+  CodexModelDraftStatus,
   LLMProvider,
   ProviderModelActions,
   ProviderModelOption,
@@ -31,6 +32,12 @@ type CommandResultModalProps = {
   payload: CommandModalPayload | null;
   onClose: () => void;
   providerModelCatalog: Partial<Record<LLMProvider, ProviderModelsDefinition>>;
+  /** Effective native Codex catalog; null means pending/failed (no generic fallback). */
+  codexModelOptions?: ProviderModelOption[] | null;
+  /** Native Codex blank-draft catalog state; undefined means no native catalog. */
+  codexCatalogStatus?: CodexModelDraftStatus;
+  codexCatalogError?: string | null;
+  onRetryCodexCatalog?: () => void;
   /** Applied to model selection and library tabs only while no existing session is open. */
   hiddenModelProviders?: LLMProvider[];
   providerModelActions: ProviderModelActions;
@@ -234,6 +241,10 @@ function HelpContent({ data }: { data: HelpCommandData }) {
 function ModelsContent({
   data,
   providerModelCatalog,
+  codexModelOptions,
+  codexCatalogStatus,
+  codexCatalogError,
+  onRetryCodexCatalog,
   hiddenModelProviders,
   providerModelActions,
   activeProvider,
@@ -244,6 +255,10 @@ function ModelsContent({
 }: {
   data: ModelCommandData;
   providerModelCatalog: Partial<Record<LLMProvider, ProviderModelsDefinition>>;
+  codexModelOptions?: ProviderModelOption[] | null;
+  codexCatalogStatus?: CodexModelDraftStatus;
+  codexCatalogError?: string | null;
+  onRetryCodexCatalog?: () => void;
   hiddenModelProviders?: LLMProvider[];
   providerModelActions: ProviderModelActions;
   activeProvider: LLMProvider;
@@ -265,6 +280,10 @@ function ModelsContent({
   const providerLabel = data?.current?.providerLabel || getProviderLabel(currentProvider);
   const liveDefinition = providerModelCatalog[currentProvider];
   const availableOptions = useMemo<ProviderModelOption[]>(() => {
+    // Native Codex must offer exactly what the default gateway advertises.
+    if (currentProvider === 'codex' && codexModelOptions !== undefined) {
+      return codexModelOptions ?? [];
+    }
     if (liveDefinition?.OPTIONS && liveDefinition.OPTIONS.length > 0) {
       return liveDefinition.OPTIONS;
     }
@@ -275,7 +294,7 @@ function ModelsContent({
 
     const availableModels = Array.isArray(data?.availableModels) ? data.availableModels : [];
     return availableModels.map((model) => ({ value: model, label: model }));
-  }, [data, liveDefinition]);
+  }, [codexModelOptions, currentProvider, data, liveDefinition]);
   const filteredOptions = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     if (!normalized) {
@@ -289,6 +308,8 @@ function ModelsContent({
   }, [availableOptions, query]);
 
   const hasConcreteSessionId = typeof currentSessionId === 'string' && currentSessionId.trim().length > 0;
+  const nativeCodexCatalogLoading = currentProvider === 'codex' && codexCatalogStatus === 'loading';
+  const nativeCodexCatalogFailed = currentProvider === 'codex' && codexCatalogStatus === 'error';
   // savesPickOnSession changes with the hook's target, which re-renders this.
   const pickSavesOnSession = savesPickOnSession(currentProvider);
   const showSearch = availableOptions.length > 6;
@@ -360,7 +381,21 @@ function ModelsContent({
         <SearchField value={query} onChange={setQuery} placeholder={`Search ${providerLabel} models...`} />
       )}
 
-      {filteredOptions.length > 0 ? (
+      {nativeCodexCatalogLoading ? (
+        <div role="status" className="flex items-center justify-center gap-2 rounded-2xl border border-dashed border-border bg-background/60 px-4 py-10 text-sm text-muted-foreground">
+          <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+          {t('chat:misc.loadingModels', { defaultValue: 'Loading models…' })}
+        </div>
+      ) : nativeCodexCatalogFailed ? (
+        <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-background/60 px-4 py-10 text-center text-sm text-muted-foreground">
+          <p role="alert">{codexCatalogError || t('chat:misc.loadModelsFailed', {
+            defaultValue: 'Unable to load available models.',
+          })}</p>
+          <Button type="button" variant="outline" onClick={onRetryCodexCatalog}>
+            {t('chat:misc.retryModels', { defaultValue: 'Retry' })}
+          </Button>
+        </div>
+      ) : filteredOptions.length > 0 ? (
         <div className="scrollbar-thin -mr-1 min-h-0 flex-1 overflow-y-auto pr-1">
           <div className="grid gap-2 md:grid-cols-2">
             {filteredOptions.map((option, index) => {
@@ -558,6 +593,10 @@ function CommandResultModal({
   payload,
   onClose,
   providerModelCatalog,
+  codexModelOptions,
+  codexCatalogStatus,
+  codexCatalogError,
+  onRetryCodexCatalog,
   hiddenModelProviders,
   providerModelActions,
   activeProvider,
@@ -650,6 +689,10 @@ function CommandResultModal({
             <ModelsContent
               data={payload.data as ModelCommandData}
               providerModelCatalog={providerModelCatalog}
+              codexModelOptions={codexModelOptions}
+              codexCatalogStatus={codexCatalogStatus}
+              codexCatalogError={codexCatalogError}
+              onRetryCodexCatalog={onRetryCodexCatalog}
               hiddenModelProviders={hiddenModelProviders}
               providerModelActions={providerModelActions}
               activeProvider={activeProvider}

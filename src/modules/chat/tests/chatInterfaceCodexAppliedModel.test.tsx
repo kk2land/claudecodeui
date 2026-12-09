@@ -7,7 +7,8 @@ import { beforeEach, test, vi } from 'vitest';
 import '@/modules/i18n';
 import type ChatComposer from '@/modules/chat/composer/ChatComposer';
 import type PlanHandoffContext from '@/modules/chat/context/PlanHandoffContext';
-import type { ChatMessage, CodexModelProviderControls, Project, ProjectSession } from '@/shared/types';
+import type ChatMessagesPane from '@/modules/chat/transcript/ChatMessagesPane';
+import type { ChatMessage, CodexModelProviderControls, CodexSessionState, Project, ProjectSession } from '@/shared/types';
 
 type PlanHandoffContextValue = NonNullable<ContextType<typeof PlanHandoffContext>>;
 
@@ -22,9 +23,31 @@ type PlanHandoffContextValue = NonNullable<ContextType<typeof PlanHandoffContext
 const harness = vi.hoisted(() => ({
   composer: vi.fn((_props: ComponentProps<typeof ChatComposer>) => null),
   syncSessionModel: vi.fn(),
+  acknowledgeNativeModel: vi.fn(),
+  rememberDraftSelection: vi.fn(),
+  setProvider: vi.fn(),
+  sessionSettingsLoaded: true,
   seedSessionSelection: vi.fn(),
   selectProviderModel: vi.fn(async () => {}),
   selectProviderEffort: vi.fn(async () => {}),
+  // The scoped control result a native model pick receives.
+  selectAck: null as CodexSessionState | null,
+  selectError: null as Error | null,
+  nativeSelect: vi.fn(),
+  // A blank draft resolves only after its gateway catalog answers.
+  controlsState: undefined as undefined | null | {
+    runtime: 'app-server' | 'sdk';
+    questions: never[];
+    planHandoffSupported: boolean | undefined;
+    mode: 'default' | 'plan';
+  },
+  hasSelection: true,
+  nativeOptionsPending: false,
+  draftStatus: 'session' as NonNullable<CodexModelProviderControls['draftStatus']>,
+  draftModel: '',
+  draftEffort: 'default',
+  draftError: null as string | null,
+  currentSessionId: 'source-session' as string | null,
   // The hook's own view: a cross-service saved target, or a same-service pending model.
   sameServiceTarget: false,
   // A native catalog overrides the static provider metadata once loaded.
@@ -56,6 +79,7 @@ const harness = vi.hoisted(() => ({
     setInput: vi.fn(), setAttachedFiles: vi.fn(), deleteQueuedDraft: vi.fn(), editQueuedDraft: vi.fn(),
     handleSubmit: vi.fn(),
   },
+  messagesPane: vi.fn((_props: ComponentProps<typeof ChatMessagesPane>) => null),
 }));
 
 vi.mock('@/modules/chat/composer/ChatComposer', async () => {
@@ -69,7 +93,9 @@ vi.mock('@/modules/chat/composer/ChatComposer', async () => {
 });
 vi.mock('@/shared/api', () => ({ api: { providers: { createSession: harness.createSession } } }));
 vi.mock('@/shared/hooks/useProviderCapabilities', () => ({
-  useProviderCapabilities: () => ({ codex: { nativeControls: { planHandoff: harness.planHandoffSupported } } }),
+  useProviderCapabilities: () => ({ codex: { nativeControls: {
+    defaultRuntime: 'app-server', planHandoff: harness.planHandoffSupported,
+  } } }),
 }));
 vi.mock('@/modules/chat/composer/useScheduledMessages', () => ({
   useScheduledMessages: () => ({ scheduledMessages: [], schedule: async () => null, cancel: async () => false }),
@@ -101,6 +127,13 @@ vi.mock('@/modules/chat/hooks/useChatProviderState', () => ({
     selectPermissionMode: () => {}, cyclePermissionMode: () => {},
     resolvePermissionModeForProvider: () => 'default',
     selectProviderModel: harness.selectProviderModel, syncSessionModel: harness.syncSessionModel,
+    acknowledgeNativeModel: harness.acknowledgeNativeModel,
+    rememberDraftSelection: harness.rememberDraftSelection,
+    setProvider: harness.setProvider,
+    rememberedProviderDefaults: {},
+    isSessionSettingsLoaded: () => harness.sessionSettingsLoaded,
+    sessionSettingsFailed: false,
+    retrySessionSettings: () => {},
     seedSessionSelection: harness.seedSessionSelection,
     selectProviderEffort: harness.selectProviderEffort,
     savesPickOnSession: () => false,
@@ -110,10 +143,12 @@ vi.mock('@/modules/chat/hooks/useChatProviderState', () => ({
   }),
 }));
 vi.mock('@/modules/chat/hooks/useCodexControls', () => ({
-  useCodexControls: () => ({ state: {
-    runtime: harness.runtime, questions: [], planHandoffSupported: harness.nativePlanHandoffSupported,
-    mode: harness.mode,
-  } }),
+  useCodexControls: () => ({
+    state: harness.controlsState === undefined ? {
+      runtime: harness.runtime, questions: [], planHandoffSupported: harness.nativePlanHandoffSupported,
+      mode: harness.mode,
+    } : harness.controlsState,
+  }),
 }));
 vi.mock('@/modules/chat/hooks/useCodexModelProviders', () => ({
   useCodexModelProviders: () => {
@@ -126,6 +161,7 @@ vi.mock('@/modules/chat/hooks/useCodexModelProviders', () => ({
       : harness.sameServiceTarget ? sameServiceTarget : activeSelection;
     const shown = appliedSelection ?? activeSelection;
     const shownModel = shown.model ?? 'a-model';
+    const defaultOptions = [{ value: shownModel, label: shownModel, effort: { values: [{ value: 'high' }] } }];
     return {
       // OpenAI-only installations still receive the default service's native catalog.
       available: false,
@@ -134,11 +170,22 @@ vi.mock('@/modules/chat/hooks/useCodexModelProviders', () => ({
         { id: 'beta', name: 'Beta', baseUrl: null, canEdit: true, settings: { type: 'gcp' as const } },
       ],
       modelProvider: shown.modelProvider, model: shownModel,
-      selection: harness.sameServiceTarget ? sameServiceTarget : savedTarget,
+      selection: harness.hasSelection
+        ? harness.sameServiceTarget ? sameServiceTarget : savedTarget
+        : undefined,
       appliedSelection: appliedSelection ?? undefined, activeSelection,
-      modelOptions: harness.nativeOptions ?? [{ value: shownModel, label: shownModel, effort: { values: [{ value: 'high' }] } }],
+      modelOptions: harness.nativeOptionsPending ? null : harness.nativeOptions ?? defaultOptions,
+      draftStatus: harness.draftStatus,
+      draftModel: harness.draftModel,
+      draftEffort: harness.draftEffort,
+      draftError: harness.draftError,
+      retryDraft: async () => {},
       modelOptionsFor: () => null, loading: false, pending: false, error: null,
-      refresh: async () => {}, loadModels: async () => [], select: async () => {},
+      refresh: async () => {}, loadModels: async () => [], select: async (id: string, model: string | null) => {
+        harness.nativeSelect(id, model);
+        if (harness.selectError) throw harness.selectError;
+        return harness.selectAck;
+      },
       forkWithHistory: async () => ({ ok: true, sessionId: 'forked-session' }),
     } satisfies CodexModelProviderControls;
   },
@@ -147,7 +194,7 @@ vi.mock('@/modules/chat/hooks/useChatSessionState', () => ({
   useChatSessionState: () => ({
     chatMessages: harness.chatMessages, addMessage: () => {}, sessionActivity: null,
     isProcessing: harness.isProcessing, canAbortSession: false,
-    currentSessionId: 'source-session', setCurrentSessionId: () => {},
+    currentSessionId: harness.currentSessionId, setCurrentSessionId: () => {},
     isLoadingSessionMessages: harness.isLoadingSessionMessages, isLoadingMoreMessages: false,
     hasMoreMessages: false, totalMessages: harness.chatMessages.length,
     isUserScrolledUp: false, setIsUserScrolledUp: () => {},
@@ -173,7 +220,12 @@ vi.mock('@/modules/chat/hooks/useChatComposerState', () => ({
     };
   },
 }));
-vi.mock('@/modules/chat/transcript/ChatMessagesPane', () => ({ default: () => null }));
+vi.mock('@/modules/chat/transcript/ChatMessagesPane', () => ({
+  default: (props: ComponentProps<typeof ChatMessagesPane>) => {
+    harness.messagesPane(props);
+    return null;
+  },
+}));
 vi.mock('@/modules/chat/modals/CommandResultModal', () => ({ default: () => null }));
 
 const { default: ChatInterface } = await import('@/modules/chat/ChatInterface');
@@ -181,8 +233,12 @@ const { default: ChatInterface } = await import('@/modules/chat/ChatInterface');
 const project: Project = { projectId: 'p1', displayName: 'repo', fullPath: '/work/repo', path: '/work/repo' };
 const session: ProjectSession = { id: 'source-session', provider: 'codex' };
 
-function renderChat(overrides: { onNavigateToSession?: (sessionId: string) => void } = {}) {
-  return render(<ChatInterface isActive selectedProject={project} selectedSession={session} ws={null}
+function renderChat(overrides: {
+  onNavigateToSession?: (sessionId: string) => void;
+  selectedSession?: ProjectSession | null;
+} = {}) {
+  return render(<ChatInterface isActive selectedProject={project}
+    selectedSession={overrides.selectedSession === undefined ? session : overrides.selectedSession} ws={null}
     sendMessage={harness.sendMessage} onNavigateToSession={overrides.onNavigateToSession} />);
 }
 
@@ -207,6 +263,17 @@ beforeEach(() => {
   harness.chatMessages = [];
   harness.isProcessing = false;
   harness.isLoadingSessionMessages = false;
+  harness.selectAck = null;
+  harness.selectError = null;
+  harness.sessionSettingsLoaded = true;
+  harness.controlsState = undefined;
+  harness.hasSelection = true;
+  harness.nativeOptionsPending = false;
+  harness.draftStatus = 'session';
+  harness.draftModel = '';
+  harness.draftEffort = 'default';
+  harness.draftError = null;
+  harness.currentSessionId = 'source-session';
   vi.clearAllMocks();
 });
 
@@ -227,7 +294,155 @@ test('a same-service pending model still syncs, so the control path is unchanged
   await act(async () => { await Promise.resolve(); });
 
   assert.equal(harness.composer.mock.calls.at(-1)![0].model, 'next-model');
+  // Ordinary snapshots only repaint the composer; the remembered pair is
+  // written by the explicit pick path after its own scoped acknowledgement.
   assert.deepEqual(harness.syncSessionModel.mock.calls, [['codex', 'source-session', 'next-model']]);
+});
+
+test('a matching native acknowledgement persists the pair for that session', async () => {
+  harness.selectAck = {
+    runtime: 'app-server', mode: 'default', phase: 'idle', turnId: null, goal: null, questions: [],
+    modelSelection: { modelProvider: 'alpha', model: 'next-model' },
+  };
+  renderChat();
+  await act(async () => { await Promise.resolve(); });
+
+  await act(async () => {
+    harness.composer.mock.calls.at(-1)![0].onSelectModel('next-model');
+    await Promise.resolve();
+  });
+
+  assert.deepEqual(harness.acknowledgeNativeModel.mock.calls,
+    [['codex', 'source-session', 'next-model', 'default']]);
+});
+
+test('a different-model acknowledgement updates no remembered pair', async () => {
+  harness.selectAck = {
+    runtime: 'app-server', mode: 'default', phase: 'idle', turnId: null, goal: null, questions: [],
+    modelSelection: { modelProvider: 'alpha', model: 'some-other-model' },
+  };
+  renderChat();
+  await act(async () => { await Promise.resolve(); });
+
+  await act(async () => {
+    harness.composer.mock.calls.at(-1)![0].onSelectModel('next-model');
+    await Promise.resolve();
+  });
+
+  assert.equal(harness.acknowledgeNativeModel.mock.calls.length, 0);
+});
+
+test('a failed native control result writes no remembered pair', async () => {
+  harness.selectError = new Error('Control failed');
+  renderChat();
+  await act(async () => { await Promise.resolve(); });
+
+  await act(async () => {
+    harness.composer.mock.calls.at(-1)![0].onSelectModel('next-model');
+    await Promise.resolve();
+  });
+
+  assert.equal(harness.acknowledgeNativeModel.mock.calls.length, 0);
+});
+
+test('a native model pick waits for the session settings before sending', async () => {
+  harness.sessionSettingsLoaded = false;
+  harness.selectAck = {
+    runtime: 'app-server', mode: 'default', phase: 'idle', turnId: null, goal: null, questions: [],
+    modelSelection: { modelProvider: 'alpha', model: 'next-model' },
+  };
+  renderChat();
+  await act(async () => { await Promise.resolve(); });
+
+  await act(async () => {
+    harness.composer.mock.calls.at(-1)![0].onSelectModel('next-model');
+    await Promise.resolve();
+  });
+
+  assert.equal(harness.nativeSelect.mock.calls.length, 0);
+  assert.equal(harness.acknowledgeNativeModel.mock.calls.length, 0);
+});
+
+test('a blank native draft rejects generic picks until the gateway catalog confirms one', async () => {
+  harness.controlsState = null;
+  harness.hasSelection = false;
+  harness.nativeOptionsPending = true;
+  harness.draftStatus = 'loading';
+  harness.currentSessionId = null;
+  harness.staticModelOptions = [{ value: 'generic-static', label: 'Generic static model' }];
+  const view = renderChat({ selectedSession: null });
+  await act(async () => { await Promise.resolve(); });
+
+  const pendingProps = harness.composer.mock.calls.at(-1)![0];
+  assert.deepEqual(pendingProps.availableModelOptions, []);
+  await act(async () => {
+    pendingProps.onSelectModel('generic-static');
+    await Promise.resolve();
+  });
+  assert.equal(harness.rememberDraftSelection.mock.calls.length, 0);
+
+  harness.nativeOptionsPending = false;
+  harness.nativeOptions = [{
+    value: 'gateway-model', label: 'Gateway model', effort: { values: [{ value: 'high' }] },
+  }];
+  harness.draftStatus = 'ready';
+  harness.draftModel = 'gateway-model';
+  harness.draftEffort = 'high';
+  view.rerender(<ChatInterface isActive selectedProject={project} selectedSession={null} ws={null}
+    sendMessage={harness.sendMessage} />);
+  await act(async () => { await Promise.resolve(); });
+
+  const readyProps = harness.composer.mock.calls.at(-1)![0];
+  assert.deepEqual(readyProps.availableModelOptions.map((option) => option.value), ['gateway-model']);
+  await act(async () => {
+    readyProps.onSelectModel('gateway-model');
+    await Promise.resolve();
+  });
+  assert.deepEqual(harness.rememberDraftSelection.mock.calls, [['codex', 'gateway-model', 'high']]);
+});
+
+test('a Claude blank draft uses the gateway Codex catalog and remembers a pick without allocating', async () => {
+  harness.provider = 'claude';
+  harness.controlsState = null;
+  harness.hasSelection = false;
+  harness.nativeOptionsPending = true;
+  harness.currentSessionId = null;
+  harness.staticModelOptions = [{ value: 'generic-static', label: 'Generic static model' }];
+  const view = renderChat({ selectedSession: null });
+  await act(async () => { await Promise.resolve(); });
+
+  // Pending: the shared picker receives the native catalog slot as null, so
+  // every provider stays on its own list except Codex, which shows no generic
+  // fallback while the gateway is unresolved.
+  assert.equal(harness.messagesPane.mock.calls.at(-1)![0].codexModelOptions, null);
+
+  harness.nativeOptionsPending = false;
+  harness.nativeOptions = [{
+    value: 'gateway-model', label: 'Gateway model', effort: { values: [{ value: 'high' }] },
+  }];
+  harness.draftStatus = 'ready';
+  harness.draftModel = 'gateway-model';
+  harness.draftEffort = 'high';
+  view.rerender(<ChatInterface isActive selectedProject={project} selectedSession={null} ws={null}
+    sendMessage={harness.sendMessage} />);
+  await act(async () => { await Promise.resolve(); });
+
+  const readyProps = harness.messagesPane.mock.calls.at(-1)![0];
+  assert.deepEqual(readyProps.codexModelOptions?.map((option) => option.value), ['gateway-model']);
+
+  await act(async () => {
+    readyProps.setProvider('codex');
+    readyProps.setProviderModel('codex', 'gateway-model');
+    await Promise.resolve();
+  });
+
+  // One explicit pick switches the draft provider and stores the gateway pair;
+  // it allocates no session and never takes the non-native provider path.
+  assert.deepEqual(harness.setProvider.mock.calls, [['codex']]);
+  assert.deepEqual(harness.rememberDraftSelection.mock.calls, [['codex', 'gateway-model', 'high']]);
+  assert.equal(harness.selectProviderModel.mock.calls.length, 0);
+  assert.equal(harness.nativeSelect.mock.calls.length, 0);
+  assert.equal(harness.createSession.mock.calls.length, 0);
 });
 
 test('a native catalog replaces static metadata even without custom providers', async () => {

@@ -350,8 +350,12 @@ export function useChatSessionState({
 
   const isActiveRef = useRef(isActive);
   const activeSessionIdRef = useRef(activeSessionId);
+  // The selected session's own provider wins over the remembered draft
+  // provider for local echo, mirroring how the shell and git panels attribute.
+  const selectedSessionProviderRef = useRef(selectedSession?.__provider ?? null);
   isActiveRef.current = isActive;
   activeSessionIdRef.current = activeSessionId;
+  selectedSessionProviderRef.current = selectedSession?.__provider ?? null;
 
   /**
    * Sessions this browser view has subscribed to and not yet seen finish. A
@@ -455,7 +459,7 @@ export function useChatSessionState({
       if (!activeSessionIdRef.current) setPendingUserMessage(msg);
       return;
     }
-    const prov = readSelectedProvider();
+    const prov = selectedSessionProviderRef.current ?? readSelectedProvider();
     const normalized = chatMessageToNormalized(msg, sessionId, prov);
     if (normalized) {
       sessionStore.appendRealtime(sessionId, normalized);

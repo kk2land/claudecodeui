@@ -292,7 +292,9 @@ test('turning the flag on moves the composer off a built-in that is no longer li
     ['claude-sonnet-4-6', 'claude-haiku-4-5'],
   );
   await waitFor(() => assert.equal(result.current.currentProviderModel, 'claude-sonnet-4-6'));
-  assert.equal(localStorage.getItem('claude-model'), 'claude-sonnet-4-6');
+  // The catalog fallback is display-only; a flag toggle does not rewrite the pair.
+  assert.equal(localStorage.getItem('claude-model'), 'default');
+  assert.equal(localStorage.getItem('provider-defaults-claude'), null);
 });
 
 test('a rejected toggle surfaces the server error and leaves the catalog alone', async () => {

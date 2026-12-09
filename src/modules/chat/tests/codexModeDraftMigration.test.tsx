@@ -130,7 +130,7 @@ test('switching a new chat to Plan mode moves its draft into the allocated sessi
   await act(async () => { writeDraftMeta('project:project-1', todoMeta); });
   expect(readDraftText('project:project-1')).toBe('write the handler');
 
-  let changing!: Promise<void>;
+  let changing!: Promise<CodexSessionState | null>;
   act(() => { changing = hook.result.current.controls.control({ action: 'mode', mode: 'plan' }); });
   await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
   // Typing while the session is being created must survive the handoff.
@@ -393,8 +393,10 @@ test('switching a new Codex chat to Plan mode seeds its selection while migratin
   });
 
   await waitFor(() => {
-    expect(hook.result.current.providerState.currentProviderModel).toBe('gpt-5.4');
-    expect(hook.result.current.providerState.currentProviderEffort).toBe('high');
+    // The draft uses the browser's remembered pair (its catalog default here),
+    // while the permission still comes from the project.
+    expect(hook.result.current.providerState.currentProviderModel).toBe('gpt-5.2');
+    expect(hook.result.current.providerState.currentProviderEffort).toBe('default');
     expect(hook.result.current.providerState.permissionMode).toBe('acceptEdits');
   });
 
@@ -407,8 +409,8 @@ test('switching a new Codex chat to Plan mode seeds its selection while migratin
     provider: 'codex',
     projectPath: PROJECT.fullPath,
     initialMessage: '',
-    model: 'gpt-5.4',
-    effort: 'high',
+    model: 'gpt-5.2',
+    effort: 'default',
     permissionMode: 'acceptEdits',
   });
   expect(send).toHaveBeenCalledWith(expect.objectContaining({
@@ -425,8 +427,8 @@ test('switching a new Codex chat to Plan mode seeds its selection while migratin
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
   });
-  expect(hook.result.current.providerState.currentProviderModel).toBe('gpt-5.4');
-  expect(hook.result.current.providerState.currentProviderEffort).toBe('high');
+  expect(hook.result.current.providerState.currentProviderModel).toBe('gpt-5.2');
+  expect(hook.result.current.providerState.currentProviderEffort).toBe('default');
   expect(hook.result.current.providerState.permissionMode).toBe('acceptEdits');
   expect(readDraftText('seeded-plan-session')).toBe('plan this feature');
   expect(readDraftText('project:project-1')).toBe('');

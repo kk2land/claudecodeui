@@ -3,14 +3,15 @@ import assert from 'node:assert/strict';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
-import { CODEX_MODEL_PROVIDERS_CHANGED_EVENT } from '@/shared/constants';
+import { CODEX_MODEL_PROVIDERS_CHANGED_EVENT, DEFAULT_EFFORT_VALUE } from '@/shared/constants';
 import type { Project, ProjectSession } from '@/shared/types';
 import { resetUserPreferences } from '@/shared/userSettings';
 
 /**
- * A new chat starts from the selection of its project's latest session, an
- * open session restores what the backend recorded for it, and anything the
- * user picks wins over both, also against a load that overlaps the save.
+ * A new chat drafts from the browser-wide remembered model/effort pair while
+ * still inheriting only the project's permission mode, an open session
+ * restores what the backend recorded for it, and an explicit pick updates the
+ * pair after it succeeds, also against a load that overlaps the save.
  *
  * The api mock is a tiny backend: one session row that saves write and loads
  * read, with hooks to hold a save or a read until the test lets it finish.
@@ -195,16 +196,17 @@ afterEach(() => {
   vi.resetModules();
 });
 
-test('a new chat starts from the project selection until the user picks', async () => {
+test('a new chat drafts from the remembered pair, inherits only the project permission, until the user picks', async () => {
   localStorage.setItem('claude-model', 'sonnet');
   localStorage.setItem('permissionMode-last-claude', 'default');
   const { result } = await renderProviderState(null);
 
   await waitFor(() => {
-    assert.equal(result.current.currentProviderModel, 'opus');
+    assert.equal(result.current.currentProviderModel, 'sonnet');
     assert.equal(result.current.permissionMode, 'acceptEdits');
   });
-  // An overlay, not a new per-provider default that other projects would inherit.
+  // The browser-wide saved pair is untouched by opening the project; the
+  // project contributes only the permission mode.
   assert.equal(localStorage.getItem('claude-model'), 'sonnet');
   assert.equal(localStorage.getItem('permissionMode-last-claude'), 'default');
 
@@ -212,15 +214,20 @@ test('a new chat starts from the project selection until the user picks', async 
     result.current.selectPermissionMode('plan');
   });
   await act(async () => {
-    await result.current.selectProviderModel('claude', 'sonnet');
+    await result.current.selectProviderModel('claude', 'opus');
   });
 
   assert.equal(result.current.permissionMode, 'plan');
-  assert.equal(result.current.currentProviderModel, 'sonnet');
+  assert.equal(result.current.currentProviderModel, 'opus');
+  // A pick updates the remembered pair together.
+  assert.deepEqual(
+    JSON.parse(localStorage.getItem('provider-defaults-claude') ?? '{}'),
+    { model: 'opus', effort: 'default' },
+  );
   assert.equal(backend.savedModes.length, 0);
 });
 
-test('a pick made before the project selection arrives keeps that field only', async () => {
+test('a permission pick made before the project selection arrives keeps it while the model stays remembered', async () => {
   localStorage.setItem('claude-model', 'sonnet');
   const { useChatProviderState } = await import('@/modules/chat/hooks/useChatProviderState');
   const { result } = renderHook(() => useChatProviderState({ selectedSession: null, selectedProject: project }));
@@ -231,50 +238,51 @@ test('a pick made before the project selection arrives keeps that field only', a
   });
 
   await waitFor(() => {
-    assert.equal(result.current.currentProviderModel, 'opus');
+    assert.equal(result.current.currentProviderModel, 'sonnet');
   });
   assert.equal(result.current.permissionMode, 'plan');
 });
 
-test('the empty state shows the project model and its own pick replaces it', async () => {
+test('the empty state shows the remembered model and its own pick replaces it', async () => {
   localStorage.setItem('claude-model', 'sonnet');
   const { result } = await renderProviderState(null);
 
   await waitFor(() => {
-    assert.equal(result.current.providerModels.claude, 'opus');
+    assert.equal(result.current.providerModels.claude, 'sonnet');
   });
 
   // Custom-model housekeeping writes the stored default; that is not a pick.
   act(() => {
     result.current.setStoredProviderModel('claude', 'sonnet');
   });
-  assert.equal(result.current.currentProviderModel, 'opus');
+  assert.equal(result.current.currentProviderModel, 'sonnet');
 
   // The empty-state picker goes through the same pick as the composer.
   await act(async () => {
-    await result.current.selectProviderModel('claude', 'sonnet');
+    await result.current.selectProviderModel('claude', 'opus');
   });
 
-  assert.equal(result.current.currentProviderModel, 'sonnet');
-  assert.equal(result.current.providerModels.claude, 'sonnet');
+  assert.equal(result.current.currentProviderModel, 'opus');
+  assert.equal(result.current.providerModels.claude, 'opus');
 });
 
-test('an effort pick in a new chat is checked against the project model it shows', async () => {
+test('an effort pick in a new chat is checked against the remembered model it shows', async () => {
   localStorage.setItem('claude-model', 'sonnet');
   const { result } = await renderProviderState(null);
   await waitFor(() => {
-    assert.equal(result.current.currentProviderModel, 'opus');
+    assert.equal(result.current.currentProviderModel, 'sonnet');
   });
 
   await act(async () => {
     await result.current.selectProviderEffort('claude', 'max');
   });
 
-  // Sonnet, the provider default, has no max; the opus the chat shows does.
-  assert.equal(result.current.currentProviderEffort, 'max');
+  // Sonnet has no max effort, so the pair's effort becomes Default (not max).
+  assert.equal(result.current.currentProviderEffort, DEFAULT_EFFORT_VALUE);
 });
 
 test('an effort pick in a new chat survives a switch to another provider and back', async () => {
+  localStorage.setItem('provider-defaults-claude', JSON.stringify({ model: 'opus', effort: 'low' }));
   const { result } = await renderProviderState(null);
   await waitFor(() => {
     assert.equal(result.current.currentProviderModel, 'opus');
@@ -339,7 +347,7 @@ test('a mode picked while the session loads survives that load', async () => {
 });
 
 test('a new chat keeps its selection while its new session loads', async () => {
-  localStorage.setItem('claude-model', 'sonnet');
+  localStorage.setItem('provider-defaults-claude', JSON.stringify({ model: 'opus', effort: 'high' }));
   localStorage.setItem('permissionMode-last-claude', 'default');
   backend.beforeRead = gate().promise;
   const { result, rerender, establish } = await renderProviderState(null);
@@ -353,7 +361,7 @@ test('a new chat keeps its selection while its new session loads', async () => {
   establish('claude', 'session-new', { model: 'opus', effort: 'high', permissionMode: 'acceptEdits' });
   rerender({ selectedSession: session('session-new') });
 
-  // The row has not answered yet; nothing may fall back to sonnet/default.
+  // The row has not answered yet; nothing may fall back to the catalog default.
   assert.equal(result.current.currentProviderModel, 'opus');
   assert.equal(result.current.permissionMode, 'acceptEdits');
 });
@@ -485,7 +493,7 @@ test('a failed load keeps a seed only when it belongs to the session\'s provider
   const { api } = await import('@/shared/api');
   const loadFailed = vi.spyOn(console, 'error').mockImplementation(() => {});
   vi.spyOn(api.providers, 'sessionActiveModel').mockRejectedValue(new Error('offline'));
-  localStorage.setItem('claude-model', 'sonnet');
+  localStorage.setItem('provider-defaults-claude', JSON.stringify({ model: 'opus', effort: 'low' }));
   const { result, rerender, establish } = await renderProviderState(null);
   await waitFor(() => {
     assert.equal(result.current.currentProviderModel, 'opus');
@@ -501,6 +509,7 @@ test('a failed load keeps a seed only when it belongs to the session\'s provider
 
   // A seed under another provider is not this session's and is replaced.
   loadFailed.mockClear();
+  act(() => result.current.setStoredProviderModel('claude', 'sonnet'));
   rerender({ selectedSession: null });
   establish('codex', 'session-other', { model: 'opus' });
   rerender({ selectedSession: session('session-other') });
@@ -585,6 +594,7 @@ test('savesPickOnSession answers from the same target the save uses', async () =
 });
 
 test('a project switch during the first reply turns picks into defaults', async () => {
+  localStorage.setItem('provider-defaults-claude', JSON.stringify({ model: 'opus', effort: 'low' }));
   const { result, rerender, establish } = await renderProviderState(null);
   establish('claude', 'session-new', { model: 'opus' });
 
@@ -688,7 +698,7 @@ test('a send that answers after an existing session was opened leaves that sessi
   assert.equal(result.current.permissionMode, 'plan');
 });
 
-test('a blank Codex draft re-reads the project selection when the default gateway changes', async () => {
+test('a blank Codex draft keeps its remembered pair when the default gateway changes, while re-reading permission', async () => {
   localStorage.setItem('codex-model', 'gpt-5.6-sol');
   localStorage.setItem('codex-effort', 'low');
   backend.project = { model: 'gpt-5.6-terra', effort: 'max', permissionMode: 'acceptEdits' };
@@ -698,13 +708,13 @@ test('a blank Codex draft re-reads the project selection when the default gatewa
     result.current.setProvider('codex');
   });
   await waitFor(() => {
-    assert.equal(result.current.currentProviderModel, 'gpt-5.6-terra');
-    assert.equal(result.current.currentProviderEffort, 'max');
+    assert.equal(result.current.currentProviderModel, 'gpt-5.6-sol');
+    assert.equal(result.current.currentProviderEffort, 'low');
     assert.equal(result.current.permissionMode, 'acceptEdits');
   });
 
-  // The default gateway changes while the draft is open. The re-read is held
-  // so the immediate invalidation is observable before it answers.
+  // The default gateway changes while the draft is open. The permission
+  // re-read is held so the answers can be observed.
   const reread = gate();
   backend.beforeProjectRead = reread.promise;
   const readsBefore = backend.projectReads;
@@ -713,8 +723,7 @@ test('a blank Codex draft re-reads the project selection when the default gatewa
     window.dispatchEvent(new Event(CODEX_MODEL_PROVIDERS_CHANGED_EVENT));
   });
 
-  // The previous gateway's inherited model and effort are gone at once, so the
-  // composer falls back to the provider defaults; the permission mode stays.
+  // The gateway change never touches the remembered model/effort pair.
   assert.equal(result.current.currentProviderModel, 'gpt-5.6-sol');
   assert.equal(result.current.currentProviderEffort, 'low');
   assert.equal(result.current.permissionMode, 'acceptEdits');
@@ -726,13 +735,15 @@ test('a blank Codex draft re-reads the project selection when the default gatewa
 
   await waitFor(() => {
     assert.equal(backend.projectReads, readsBefore + 1);
-    assert.equal(result.current.currentProviderModel, 'gpt-5.6-luna');
-    assert.equal(result.current.currentProviderEffort, 'high');
+    assert.equal(result.current.currentProviderModel, 'gpt-5.6-sol');
+    assert.equal(result.current.currentProviderEffort, 'low');
   });
   assert.equal(result.current.permissionMode, 'acceptEdits');
+  assert.equal(localStorage.getItem('codex-model'), 'gpt-5.6-sol');
+  assert.equal(localStorage.getItem('codex-effort'), 'low');
 });
 
-test('a failed gateway refresh keeps the draft permission mode and does not restore the old model', async () => {
+test('a failed gateway refresh keeps the draft permission mode and the remembered pair', async () => {
   const loadFailed = vi.spyOn(console, 'error').mockImplementation(() => {});
   localStorage.setItem('codex-model', 'gpt-5.6-sol');
   localStorage.setItem('codex-effort', 'low');
@@ -746,7 +757,7 @@ test('a failed gateway refresh keeps the draft permission mode and does not rest
     result.current.setProvider('codex');
   });
   await waitFor(() => {
-    assert.equal(result.current.currentProviderModel, 'gpt-5.6-terra');
+    assert.equal(result.current.currentProviderModel, 'gpt-5.6-sol');
     assert.equal(result.current.permissionMode, 'acceptEdits');
   });
 
@@ -802,16 +813,24 @@ test('a native model sync no longer discards the effort and permission a slow re
   const { result } = await renderProviderState({ id: 'codex-paused', __provider: 'codex' } as ProjectSession);
   await waitFor(() => assert.equal(backend.reads, 1));
 
+  // Until the session's own row answers, an edit is refused rather than saved
+  // with a half-loaded model.
   await act(async () => {
-    await result.current.selectProviderEffort('codex', 'low');
+    await result.current.selectProviderEffort('codex', 'low').catch((error: Error) => {
+      assert.match(error.message, /still loading/);
+    });
   });
+  assert.equal(backend.row.effort, 'high');
+
   // ChatInterface calls this once app-server confirmed the applied model.
   act(() => result.current.syncSessionModel('codex', 'codex-paused', 'gpt-5.6-terra'));
   backend.beforeRead = null;
   await act(async () => { responseGate.open(); });
 
-  // The pick started while the read ran, so it reads the row again.
-  await waitFor(() => assert.equal(backend.reads, 2));
+  await waitFor(() => assert.equal(result.current.currentProviderModel, 'gpt-5.6-terra'));
+  await act(async () => {
+    await result.current.selectProviderEffort('codex', 'low');
+  });
   await waitFor(() => assert.equal(result.current.permissionMode, 'default'));
   assert.equal(result.current.currentProviderModel, 'gpt-5.6-terra');
   assert.equal(result.current.currentProviderEffort, 'low');

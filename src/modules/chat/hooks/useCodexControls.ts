@@ -22,12 +22,14 @@ type Args = {
   /** Bumped on every New Session click; a new chat's allocation stays scoped to the click that started it. */
   newSessionTrigger?: number;
   options: Record<string, unknown>;
+  /** Read at allocation time so the composer's single resolved selection wins over an earlier prop render. */
+  resolveOptions?: () => Record<string, unknown>;
   sendMessage(message: unknown): void;
   onSessionEstablished(sessionId: string, context: SessionEstablishedContext): void;
 };
 
 /** ChatInterface owns this controller; all native controls wait for a scoped server acknowledgement. */
-export function useCodexControls({ enabled, sessionId, project, chatActive = true, newSessionTrigger, options, sendMessage, onSessionEstablished }: Args): CodexControls {
+export function useCodexControls({ enabled, sessionId, project, chatActive = true, newSessionTrigger, options, resolveOptions, sendMessage, onSessionEstablished }: Args): CodexControls {
   const { subscribe } = useWebSocket();
   const nativeControls = useProviderCapabilities().codex?.nativeControls;
   const goalsEnabled = nativeControls?.goal === true;
@@ -56,9 +58,11 @@ export function useCodexControls({ enabled, sessionId, project, chatActive = tru
     creation.current = null;
     return () => { creation.current = null; };
   }, [allocationScope]);
-  const pending = useRef(new Map<string, { sessionId: string; synchronize: boolean; resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>());
+  const pending = useRef(new Map<string, { sessionId: string; synchronize: boolean; resolve(state: CodexSessionState | null): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>());
   const optionsRef = useRef(options);
   useEffect(() => { optionsRef.current = options; }, [options]);
+  const resolveOptionsRef = useRef(resolveOptions);
+  useEffect(() => { resolveOptionsRef.current = resolveOptions; }, [resolveOptions]);
 
   useEffect(() => subscribe((event) => {
     const sid = typeof event.sessionId === 'string' ? event.sessionId : null;
@@ -92,7 +96,7 @@ export function useCodexControls({ enabled, sessionId, project, chatActive = tru
       clearTimeout(entry.timer);
       pending.current.delete(String(event.requestId));
       setPendingSessions(new Set([...pending.current.values()].map((item) => item.sessionId)));
-      if (event.ok) entry.resolve(); else {
+      if (event.ok) entry.resolve((event.codexState as CodexSessionState | undefined) ?? null); else {
         // Keep the machine-readable reason on the rejection so a caller can act
         // on it (for example the cross-service fork requirement) instead of
         // matching the server's English message.
@@ -112,7 +116,7 @@ export function useCodexControls({ enabled, sessionId, project, chatActive = tru
     pending.current.clear();
   }, []);
 
-  const send = useCallback(async (sid: string, action: unknown, synchronize = false) => {
+  const send = useCallback(async (sid: string, action: unknown, synchronize = false): Promise<CodexSessionState | null> => {
     // A new automatic state -> goal/get refresh supersedes an earlier one that
     // never got its receipt. Only these read-only reconciliation calls may be
     // dropped: a user mutation keeps waiting for its own receipt, because a
@@ -128,7 +132,7 @@ export function useCodexControls({ enabled, sessionId, project, chatActive = tru
     const requestId = createUuid();
     setErrors((old) => ({ ...old, [sid]: null }));
     setPendingSessions((old) => new Set([...old, sid]));
-    await new Promise<void>((resolve, reject) => {
+    return await new Promise<CodexSessionState | null>((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.current.delete(requestId);
         setPendingSessions(new Set([...pending.current.values()].map((item) => item.sessionId)));
@@ -145,14 +149,19 @@ export function useCodexControls({ enabled, sessionId, project, chatActive = tru
   const ensureSession = useCallback(async () => {
     if (sessionId) return sessionId;
     if (!project) throw new Error('Select a project first.');
+    // Snapshot the composer's selection and New Session trigger when allocation
+    // begins so POST and onSessionEstablished describe the same chat even if
+    // options change while the request is in flight.
+    const { model, effort, permissionMode } = resolveOptionsRef.current?.() ?? optionsRef.current;
+    // A native blank draft has not resolved a model yet; allocating now would
+    // POST an empty model and let the server pick something the user did not see.
+    if (typeof model === 'string' && !model.trim()) {
+      throw new Error('Choose a model before starting Codex.');
+    }
     if (creation.current?.scope === allocationScope && creation.current.promise) return creation.current.promise;
     const entry: NonNullable<typeof creation.current> = { scope: allocationScope, promise: null };
     creation.current = entry;
     setCreatingSession(entry);
-    // Snapshot the composer's selection and New Session trigger when allocation
-    // begins so POST and onSessionEstablished describe the same chat even if
-    // options change while the request is in flight.
-    const { model, effort, permissionMode } = optionsRef.current;
     const selection = {
       ...(model !== undefined ? { model } : {}),
       ...(effort !== undefined ? { effort } : {}),
@@ -210,7 +219,7 @@ export function useCodexControls({ enabled, sessionId, project, chatActive = tru
       if (action.action === 'goal' && !goalsEnabled) throw new Error('Codex Goals are disabled.');
       sid = await ensureSession();
       if (action.action === 'goal') setVisibleGoals((old) => new Set([...old, sid]));
-      await send(sid, action);
+      return await send(sid, action);
     } catch (error) {
       setErrors((old) => ({ ...old, [sid]: {
         message: error instanceof Error ? error.message : String(error),

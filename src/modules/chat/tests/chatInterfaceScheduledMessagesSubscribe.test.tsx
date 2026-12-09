@@ -78,6 +78,7 @@ vi.mock('@/modules/chat/hooks/useChatProviderState', () => ({
     currentProviderModel: 'openai/gpt-5.6-sol', currentProviderEffort: 'high', currentProviderEffortOptions: harness.effortOptions,
     permissionMode: harness.permissionMode,
     selectProviderEffort: harness.selectProviderEffort, selectProviderModel: harness.selectProviderModel,
+    isSessionSettingsLoaded: () => true,
     seedSessionSelection: harness.seedSessionSelection, savesPickOnSession: () => false, hiddenModelProviders: [] }),
 }));
 vi.mock('@/modules/chat/hooks/useCodexControls', () => ({

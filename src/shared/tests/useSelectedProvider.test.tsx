@@ -4,6 +4,7 @@ import { act, renderHook } from '@testing-library/react';
 import { beforeEach, test } from 'vitest';
 
 import { useSelectedProvider } from '@/shared/hooks/useSelectedProvider';
+import { SelectedSessionProvider } from '@/shared/context/SelectedSessionProviderContext';
 import { writeSelectedProvider } from '@/shared/selectedProvider';
 import {
   resetUserPreferences,
@@ -97,4 +98,24 @@ test('the panel releases its subscription when it unmounts', () => {
   stopCounting();
   assert.equal(withPanelMounted, 1, 'the counter itself must be notified once per write');
   assert.equal(liveSubscribers, 1, 'only the counter should remain; the panel leaked');
+});
+
+test('an open session’s provider wins over the remembered draft provider', () => {
+  writeSelectedProvider('claude');
+
+  const { result } = renderHook(() => useSelectedProvider(), {
+    wrapper: ({ children }) => <SelectedSessionProvider provider="codex">{children}</SelectedSessionProvider>,
+  });
+
+  assert.equal(result.current, 'codex');
+});
+
+test('without an open session the subscribed draft provider answers', () => {
+  writeSelectedProvider('cursor');
+
+  const { result } = renderHook(() => useSelectedProvider(), {
+    wrapper: ({ children }) => <SelectedSessionProvider provider={null}>{children}</SelectedSessionProvider>,
+  });
+
+  assert.equal(result.current, 'cursor');
 });

@@ -80,6 +80,12 @@ type ChatComposerProps = {
   availableModelOptions: ProviderModelOption[];
   onSelectModel: (model: string) => void;
   modelsLoading: boolean;
+  /** Native model catalog failure, shown inside the model menu with a retry. */
+  modelOptionsError?: string | null;
+  onRetryModelOptions?: () => void;
+  /** The open session's own model/effort read failed; retry before saving. */
+  sessionSettingsFailed?: boolean;
+  onRetrySessionSettings?: () => void;
   tokenBudget: Record<string, unknown> | null;
   onShowTokenUsage: () => void;
   /** Clears the session's context; absent when the session cannot be cleared. */
@@ -200,6 +206,10 @@ export default function ChatComposer({
   availableModelOptions,
   onSelectModel,
   modelsLoading,
+  modelOptionsError,
+  onRetryModelOptions,
+  sessionSettingsFailed = false,
+  onRetrySessionSettings,
   tokenBudget,
   onClearContext,
   onShowTokenUsage,
@@ -617,6 +627,19 @@ export default function ChatComposer({
         onCancel={onCancelScheduledMessage}
       />
 
+      {sessionSettingsFailed && (
+        <div className="mx-auto mb-2 flex w-full chat-content-width items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-foreground">
+          <span role="alert" className="min-w-0 flex-1">
+            {t('composer.sessionSettingsFailed', {
+              defaultValue: 'Could not load this session’s model settings. Retry before changing them.',
+            })}
+          </span>
+          <Button type="button" variant="outline" size="sm" onClick={onRetrySessionSettings}>
+            {t('composer.retrySessionSettings', { defaultValue: 'Retry' })}
+          </Button>
+        </div>
+      )}
+
       {isEditingSentMessage && (
         <div className="mx-auto mb-2 flex w-full chat-content-width items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-foreground">
           <PencilIcon className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -1023,6 +1046,8 @@ export default function ChatComposer({
                   modelOptions={availableModelOptions}
                   onSelectModel={onSelectModel}
                   modelsLoading={modelsLoading}
+                  modelOptionsError={modelOptionsError}
+                  onRetryModelOptions={onRetryModelOptions}
                   onOpen={codexModelProviders?.available
                     ? () => { void codexModelProviders.loadModels(codexModelProviders.modelProvider).catch(() => {}); }
                     : undefined}

@@ -149,7 +149,7 @@ const codexControls = (runtime: CodexSessionState['runtime'], sessionId: string 
   error: null,
   pending: false,
   delivery: null,
-  control: async () => {},
+  control: async () => null,
   steer: async () => {},
 });
 

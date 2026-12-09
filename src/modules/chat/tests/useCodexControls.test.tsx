@@ -66,6 +66,24 @@ test('the first remote model selection allocates a session and survives navigati
   expect(create).toHaveBeenCalledTimes(1);
 });
 
+test('an unresolved native draft model refuses to allocate a session', async () => {
+  const create = vi.spyOn(api.providers, 'createSession');
+  const project = { projectId: 'project', fullPath: '/project' } as Project;
+  const hook = renderHook(() => useCodexControls({
+    enabled: true, sessionId: null, project,
+    options: { model: '' },
+    resolveOptions: () => ({ model: '', effort: 'default' }),
+    sendMessage: vi.fn(), onSessionEstablished: vi.fn(),
+  }));
+
+  await act(async () => {
+    await expect(hook.result.current.control({ action: 'mode', mode: 'plan' }))
+      .rejects.toThrow(/Choose a model/);
+  });
+  expect(create).not.toHaveBeenCalled();
+  expect(hook.result.current.pending).toBe(false);
+});
+
 test('reports Worker activity for the current native session', async () => {
   workerPlugin.enabled = true;
   const listeners = new Set<(event: ServerEvent) => void>();

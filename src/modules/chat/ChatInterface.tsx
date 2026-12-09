@@ -196,6 +196,12 @@ function ChatInterface({
     providerModelActions,
     selectProviderModel,
     syncSessionModel,
+    acknowledgeNativeModel,
+    isSessionSettingsLoaded,
+    sessionSettingsFailed,
+    retrySessionSettings,
+    rememberDraftSelection,
+    rememberedProviderDefaults,
     seedSessionSelection,
     savesPickOnSession,
     selectProviderEffort,
@@ -228,10 +234,23 @@ function ChatInterface({
     onNavigateToSession?.(sessionId);
   }, [seedSessionSelection, setCurrentSessionId, onSessionEstablished, onNavigateToSession]);
 
+  // The single selection the composer shows; early session allocation reads it
+  // at the moment of the send, not from an earlier prop render.
+  const composerModelRef = useRef(currentProviderModel);
+  const composerEffortRef = useRef(currentProviderEffort);
+  // Whether this deployment starts new Codex chats on the native app-server.
+  // The SDK runtime has no gateway catalog and must not wait for one.
+  const codexAppServerDefault = providerCapabilities.codex?.nativeControls?.defaultRuntime === 'app-server';
+  const isBlankComposerDraft = !selectedSession?.id && !currentSessionId;
   const codexControls = useCodexControls({
     enabled: provider === 'codex', sessionId: selectedSession?.id || currentSessionId,
     project: selectedProject, chatActive: isActive, newSessionTrigger,
     options: { model: currentProviderModel, effort: currentProviderEffort, permissionMode },
+    resolveOptions: () => ({
+      model: composerModelRef.current,
+      effort: composerEffortRef.current,
+      permissionMode,
+    }),
     sendMessage, onSessionEstablished: handleSessionEstablished,
   });
 
@@ -242,21 +261,50 @@ function ChatInterface({
   }, [onNavigateToSession]);
 
   const codexModelProviders = useCodexModelProviders({
-    enabled: provider === 'codex' && codexControls.state?.runtime !== 'sdk',
+    // A blank draft on an app-server deployment needs the default gateway
+    // catalog even when the picker is opened while another provider is shown;
+    // an SDK deployment never does.
+    enabled: provider === 'codex'
+      ? (codexControls.state ? codexControls.state.runtime !== 'sdk' : codexAppServerDefault)
+      : isBlankComposerDraft && codexAppServerDefault,
     controls: codexControls, model: currentProviderModel,
+    rememberedModel: rememberedProviderDefaults?.codex?.model ?? '',
+    rememberedEffort: rememberedProviderDefaults?.codex?.effort ?? DEFAULT_EFFORT_VALUE,
     knownModels: providerModelCatalog.codex?.OPTIONS ?? currentProviderModelOptions,
     onSessionForked: handleSessionForked,
   });
-  const composerModel = codexModelProviders.selection ? codexModelProviders.model : currentProviderModel;
+  // A native Codex blank draft resolves through the default gateway's catalog;
+  // every other draft and every existing session keeps the provider state's model.
+  const codexBlankDraft = provider === 'codex' && codexControls.state === null
+    && isBlankComposerDraft && codexAppServerDefault;
+  const codexModelDraftStatus = codexModelProviders.draftStatus ?? 'session';
+  const composerModel = codexModelProviders.selection
+    ? codexModelProviders.model
+    : codexBlankDraft ? codexModelProviders.model : currentProviderModel;
   // A loaded native catalog is authoritative, including an empty list and a
   // model with no reasoning choices; only an unanswered catalog may keep the
   // static provider metadata. `available` describes the settings card, not
   // whether the default OpenAI service has a catalog. A stale catalog from a
   // previous Codex view must never describe another provider or an SDK thread.
   const codexCatalogActive = provider === 'codex' && codexControls.state?.runtime !== 'sdk';
-  const nativeModelOptions = codexCatalogActive ? codexModelProviders.modelOptions : null;
+  // An app-server deployment has a native catalog even before its first
+  // session snapshot answers; an SDK deployment never does.
+  const nativeCatalogExpected = codexCatalogActive
+    && (codexControls.state !== null || codexAppServerDefault);
+  const nativeModelOptions = nativeCatalogExpected ? codexModelProviders.modelOptions : null;
   const nativeModelOption = nativeModelOptions?.find((option) => option.value === composerModel) ?? null;
-  const composerModelOptions = nativeModelOptions ?? currentProviderModelOptions;
+  // A native catalog that is still loading, failed, or genuinely empty must
+  // not borrow the static provider list; only non-native paths keep that list.
+  const composerModelOptions = nativeCatalogExpected
+    ? nativeModelOptions ?? []
+    : currentProviderModelOptions;
+  const codexCatalogStatus = codexBlankDraft
+    ? codexModelProviders.draftStatus
+    : nativeCatalogExpected
+      ? codexModelProviders.error
+        ? 'error'
+        : codexModelProviders.modelOptions === null ? 'loading' : 'ready'
+      : undefined;
   const composerEffortOptions = nativeModelOptions
     ? nativeModelOption?.effort?.values ?? []
     : composerModel ? currentProviderEffortOptions : [];
@@ -277,7 +325,22 @@ function ChatInterface({
       ? nativeDefault
       : DEFAULT_EFFORT_VALUE;
   };
-  const composerEffort = effortForNativeModel(nativeModelOptions, composerModel, currentProviderEffort);
+  // A native blank draft uses the gateway's own effort choice; sessions and
+  // other providers keep reconciling against their catalog.
+  const composerEffort = codexBlankDraft && codexModelDraftStatus === 'ready'
+    ? codexModelProviders.draftEffort ?? DEFAULT_EFFORT_VALUE
+    : effortForNativeModel(nativeModelOptions, composerModel, currentProviderEffort);
+  // A blank native draft must not allocate or send until its gateway catalog
+  // resolves one model/effort pair, or the user picks one.
+  const codexDraftBlocked = codexBlankDraft && codexModelDraftStatus !== 'ready';
+  // Voice allocation, like send and /plan, must wait for a resolved draft pair.
+  const composerCodexControls = codexDraftBlocked
+    ? { ...codexControls, createVoiceSession: undefined }
+    : codexControls;
+  useEffect(() => {
+    composerModelRef.current = composerModel;
+    composerEffortRef.current = composerEffort;
+  }, [composerEffort, composerModel]);
   const composerSessionId = selectedSession?.id || currentSessionId;
   const { available: codexModelProvidersAvailable, selection: codexModelSelection, appliedSelection: codexAppliedSelection,
     select: selectCodexModel, modelProvider: codexModelProvider } = codexModelProviders;
@@ -285,12 +348,17 @@ function ChatInterface({
   // another service is a branch-form value and must never replace the source's
   // model in the shared provider-state controller.
   const confirmedCodexModel = codexAppliedSelection?.model;
+  // Ordinary snapshots only repaint the composer. The remembered pair is
+  // written by the explicit pick path after its own acknowledgement.
   useEffect(() => {
-    if (!composerSessionId || !confirmedCodexModel || confirmedCodexModel === currentProviderModel) return;
+    if (!composerSessionId || !confirmedCodexModel) return;
+    if (confirmedCodexModel === currentProviderModel) return;
     let active = true;
     // Keep the shared model/effort controller in sync with the native control
     // acknowledgement; otherwise reasoning choices would still use the old model.
-    queueMicrotask(() => { if (active) syncSessionModel('codex', composerSessionId, confirmedCodexModel); });
+    queueMicrotask(() => {
+      if (active) syncSessionModel('codex', composerSessionId, confirmedCodexModel);
+    });
     return () => { active = false; };
   }, [composerSessionId, confirmedCodexModel, currentProviderModel, syncSessionModel]);
 
@@ -303,6 +371,7 @@ function ChatInterface({
   // the handoff is only offered while this client can reach the server.
   const planHandoffEnabled = provider === 'codex'
     && codexControls.state?.runtime === 'app-server'
+    && !codexDraftBlocked
     && codexControls.state.planHandoffSupported === true
     && providerCapabilities.codex?.nativeControls?.planHandoff === true
     && isConnected;
@@ -503,7 +572,7 @@ function ChatInterface({
     currentProviderModel: composerModel,
     currentProviderEffort: composerEffort,
     isLoading: isProcessing,
-    codexControls: provider === 'codex' ? codexControls : undefined,
+    codexControls: provider === 'codex' ? composerCodexControls : undefined,
     // Native predictions exist only for the app-server runtime that advertises
     // the integration; SDK compatibility has no such native method. Before the
     // first snapshot arrives, retain the user's opt-in for that first message;
@@ -657,22 +726,73 @@ function ChatInterface({
   // Lets a workflow card fetch its agents' timelines for this session.
   const transcriptSessionValue = useMemo(() => ({ sessionId: currentSessionId }), [currentSessionId]);
 
+  /**
+   * The effort a native draft stores for a model pick. The Default sentinel
+   * stays Default when the new model does not advertise it; the catalog's
+   * named default is only an executable fallback, not a remembered choice.
+   */
+  const draftEffortForModel = (
+    options: typeof nativeModelOptions,
+    model: string,
+    requested: string,
+  ): string => {
+    if (!options) return requested || DEFAULT_EFFORT_VALUE;
+    const values = options.find((option) => option.value === model)?.effort?.values ?? [];
+    if (values.length === 0) return DEFAULT_EFFORT_VALUE;
+    return values.some((value) => value.value === requested) ? requested : DEFAULT_EFFORT_VALUE;
+  };
+
+  // A native blank-draft pick is only a remembered pair: no native session is
+  // allocated. A pick outside the loaded gateway catalog is ignored rather than
+  // remembered as a model the gateway would reject.
+  const rememberCodexDraftPick = useCallback((model: string) => {
+    const known = codexModelProviders.modelOptions;
+    if (!known?.some((option) => option.value === model)) {
+      throw new Error('Choose a model from the loaded gateway catalog.');
+    }
+    const effort = draftEffortForModel(
+      known,
+      model,
+      codexModelProviders.draftEffort ?? DEFAULT_EFFORT_VALUE,
+    );
+    rememberDraftSelection?.('codex', model, effort);
+  }, [codexModelProviders.draftEffort, codexModelProviders.modelOptions, rememberDraftSelection]);
+
   // The first remote model pick also needs session controls: they allocate a
   // new session before saving it, so the built-in default cannot replace it.
   const selectSessionModel = useCallback(async (targetProvider: LLMProvider, model: string) => {
+    if (targetProvider === 'codex' && isBlankComposerDraft && codexAppServerDefault) {
+      rememberCodexDraftPick(model);
+      return { scope: 'default' as const, model };
+    }
     if (targetProvider === 'codex' && codexCatalogActive && (codexModelProvidersAvailable || codexModelSelection)) {
-      await selectCodexModel(codexModelProvider, model);
+      // A quick open must not apply a control before this session's own row has
+      // answered; the backend owns the route until then.
+      if (composerSessionId && isSessionSettingsLoaded('codex', composerSessionId) === false) {
+        throw new Error('Session settings are still loading.');
+      }
+      const acknowledged = await selectCodexModel(codexModelProvider, model);
+      const applied = acknowledged?.modelSelection;
+      // Only an acknowledgement naming this exact route on the open session
+      // updates the remembered pair; a mismatch or failure writes nothing.
+      if (applied?.modelProvider === codexModelProvider && applied.model === model && composerSessionId) {
+        const effort = effortForNativeModel(codexModelProviders.modelOptions, model, composerEffort);
+        acknowledgeNativeModel?.('codex', composerSessionId, model, effort);
+      }
       return { scope: 'session' as const, model };
     }
     return selectProviderModel(targetProvider, model);
-  }, [codexCatalogActive, codexModelProvidersAvailable, codexModelSelection, selectCodexModel, codexModelProvider, selectProviderModel]);
+  }, [acknowledgeNativeModel, codexAppServerDefault, codexCatalogActive, codexModelProvider,
+    codexModelProviders.modelOptions, codexModelProvidersAvailable, codexModelSelection, composerEffort,
+    composerSessionId, isBlankComposerDraft, isSessionSettingsLoaded, rememberCodexDraftPick,
+    selectCodexModel, selectProviderModel]);
 
-  // A pick anywhere (empty state or /model modal) also replaces the model a new
-  // chat takes from its project; selectProviderModel owns that default.
+  // A pick anywhere (empty state or /model modal) follows the same draft or
+  // session path as the composer's own model menu.
   const pickProviderModel = useCallback((targetProvider: LLMProvider, model: string) => {
-    selectProviderModel(targetProvider, model)
+    selectSessionModel(targetProvider, model)
       .catch((error) => console.error('Error changing the model:', error));
-  }, [selectProviderModel]);
+  }, [selectSessionModel]);
   const handleSelectComposerModel = useCallback((model: string) => {
     selectSessionModel(provider, model)
       .catch((error) => console.error('Error changing the active session model:', error));
@@ -680,11 +800,19 @@ function ChatInterface({
 
   const handleSelectComposerEffort = useCallback(async (effort: string) => {
     try {
+      if (provider === 'codex' && codexCatalogActive && codexBlankDraft) {
+        // The gateway fallback model on screen is what the pair must store,
+        // not the provider's separate catalog model.
+        const draftModel = codexModelProviders.draftModel || composerModel;
+        if (draftModel) rememberDraftSelection?.('codex', draftModel, effort);
+        return;
+      }
       await selectProviderEffort(provider, effort);
     } catch (error) {
       console.error('Error changing the active session reasoning effort:', error);
     }
-  }, [provider, selectProviderEffort]);
+  }, [codexBlankDraft, codexCatalogActive, codexModelProviders.draftModel, composerModel, provider,
+    rememberDraftSelection, selectProviderEffort]);
 
   // Mirrors ChatComposer's own visibility check so the message pane can
   // reserve space for floating status tabs. Codex's status is inside the input
@@ -740,13 +868,26 @@ function ChatInterface({
               provider={provider}
               setProvider={setProvider}
               textareaRef={textareaRef}
-              providerModels={providerModels}
+              // The blank page shows the same resolved model the composer sends
+              // and creates with, including a native Codex gateway fallback.
+              providerModels={providerModels && composerModel !== providerModels[provider]
+                ? { ...providerModels, [provider]: composerModel }
+                : providerModels}
               setProviderModel={pickProviderModel}
               providerModelCatalog={providerModelCatalog}
               hiddenModelProviders={hiddenModelProviders}
               providerVisibilityLoading={providerVisibilityLoading}
               providerVisibilityError={providerVisibilityError}
               onRetryProviderVisibility={retryProviderVisibility}
+              codexDraftStatus={codexBlankDraft ? codexModelProviders.draftStatus : undefined}
+              codexDraftError={codexModelProviders.draftError}
+              onRetryCodexDraft={codexModelProviders.retryDraft}
+              // A blank draft on an app-server deployment resolves Codex from
+              // the default gateway even while another provider is shown; a
+              // pending read stays null (no generic fallback).
+              codexModelOptions={nativeCatalogExpected || (isBlankComposerDraft && codexAppServerDefault)
+                ? codexModelProviders.modelOptions
+                : undefined}
               providerModelActions={providerModelActions}
               providerModelsLoading={providerModelsLoading}
               tasksEnabled={tasksEnabled}
@@ -822,6 +963,10 @@ function ChatInterface({
           availableModelOptions={composerModelOptions}
           onSelectModel={handleSelectComposerModel}
           modelsLoading={providerModelsLoading || codexModelProviders.loading}
+          modelOptionsError={nativeCatalogExpected ? codexModelProviders.error : null}
+          onRetryModelOptions={nativeCatalogExpected ? codexModelProviders.retryDraft : undefined}
+          sessionSettingsFailed={Boolean(selectedSession) && sessionSettingsFailed}
+          onRetrySessionSettings={retrySessionSettings}
           tokenBudget={tokenBudget}
           onShowTokenUsage={showCostModal}
           onClearContext={supportsContextClearing && (currentSessionId || selectedSession?.id) ? handleClearContextClick : undefined}
@@ -836,7 +981,7 @@ function ChatInterface({
           onClearInput={handleClearInput}
           onSubmit={handleSubmit}
           isDragActive={isDragActive}
-          codexControls={provider === 'codex' ? codexControls : undefined}
+          codexControls={provider === 'codex' ? composerCodexControls : undefined}
           codexModelProviders={provider === 'codex' && codexControls.state?.runtime !== 'sdk' ? codexModelProviders : undefined}
           onExecutePlan={() => handleVoiceTranscript(t('codex.implementPrompt'), false)}
           queuedDrafts={queuedDrafts}
@@ -920,6 +1065,12 @@ function ChatInterface({
         payload={commandModalPayload}
         onClose={closeCommandModal}
         providerModelCatalog={providerModelCatalog}
+        codexModelOptions={nativeCatalogExpected
+          ? codexModelProviders.modelOptions
+          : undefined}
+        codexCatalogStatus={codexCatalogStatus}
+        codexCatalogError={codexModelProviders.draftError ?? codexModelProviders.error}
+        onRetryCodexCatalog={codexModelProviders.retryDraft}
         hiddenModelProviders={hiddenModelProviders}
         providerModelActions={providerModelActions}
         activeProvider={provider}

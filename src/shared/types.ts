@@ -2400,6 +2400,13 @@ export type CodexComposerPrediction = {
 export type CodexModelSelection = { modelProvider: string; model: string | null };
 
 /**
+ * How a native Codex blank draft resolves its model and effort from the
+ * default gateway's catalog. `session` means an open thread owns the route;
+ * `choose` means the catalog has no advertised default to fall back to.
+ */
+export type CodexModelDraftStatus = 'session' | 'loading' | 'error' | 'choose' | 'ready';
+
+/**
  * Authentication a custom-gateway model provider uses.
  *
  * `none` sends no key, `environmentVariable` names the variable the app-server
@@ -2530,6 +2537,16 @@ export type CodexModelProviderControls = {
   /** Route the native thread really runs, which the settings show as "currently using". */
   activeSelection?: CodexModelSelection;
   model: string;
+  /** Blank-draft resolution status; `session` when an open thread owns the route. */
+  draftStatus?: CodexModelDraftStatus;
+  /** The model a blank draft resolves to, or '' while unresolved/choosing. */
+  draftModel?: string;
+  /** The effort the resolved draft model actually accepts. */
+  draftEffort?: string;
+  /** Why the gateway directory/catalog could not resolve; null when it did. */
+  draftError?: string | null;
+  /** Re-reads the gateway directory and its model catalog for a blank draft. */
+  retryDraft?(): Promise<void>;
   modelOptions: ProviderModelOption[] | null;
   /**
    * Model catalog of a service the settings are only previewing, such as a
@@ -2542,7 +2559,7 @@ export type CodexModelProviderControls = {
   error: string | null;
   refresh(): Promise<void>;
   loadModels(modelProvider: string): Promise<string[]>;
-  select(modelProvider: string, model: string | null): Promise<void>;
+  select(modelProvider: string, model: string | null): Promise<CodexSessionState | null>;
   /**
    * Copies the whole conversation into a new session on `target` without
    * touching this conversation's saved selection, queue or drafts. On success
@@ -2658,7 +2675,8 @@ export type CodexControls = {
   error: string | null;
   pending: boolean;
   delivery: QueuedDelivery | null;
-  control(action: CodexControlAction | { action: 'queue-resume' } | { action: 'queue-recover'; decision: 'queue' | 'discard' }): Promise<void>;
+  /** Resolves with the acknowledged native state; null when the receipt carried none. */
+  control(action: CodexControlAction | { action: 'queue-resume' } | { action: 'queue-recover'; decision: 'queue' | 'discard' }): Promise<CodexSessionState | null>;
   steer(): Promise<void>;
 };
 // ---------------------------

@@ -10,7 +10,7 @@ import CommandResultModal from '@/modules/chat/modals/CommandResultModal';
 import ModelLibraryPanel from '@/modules/chat/modals/ModelLibraryPanel';
 import ProviderSelectionEmptyState from '@/modules/chat/transcript/ProviderSelectionEmptyState';
 import { readSelectedProvider } from '@/shared/selectedProvider';
-import type { LLMProvider, ProjectSession, ProviderModelActions, ProviderModelsDefinition } from '@/shared/types';
+import type { LLMProvider, ProjectSession, ProviderModelActions, ProviderModelOption, ProviderModelsDefinition } from '@/shared/types';
 import { resetUserPreferences, writeUserPreference } from '@/shared/userSettings';
 
 const apiState = vi.hoisted(() => ({
@@ -90,6 +90,92 @@ function renderModelsCommand(provider: LLMProvider, hiddenModelProviders: LLMPro
     onSelectProviderModel={async (_provider, model) => ({ scope: sessionId ? 'session' : 'default', model })}
   />);
 }
+
+test('the empty-page picker lists the effective native Codex catalog and switches provider in one pick', () => {
+  const setProvider = vi.fn();
+  const setProviderModel = vi.fn();
+  const codexModelOptions: ProviderModelOption[] = [
+    { value: 'gateway/only-model', label: 'Gateway Only' },
+  ];
+  render(<ProviderSelectionEmptyState
+    selectedSession={null} currentSessionId={null} provider="claude" setProvider={setProvider}
+    textareaRef={{ current: null }} providerModels={MODELS} setProviderModel={setProviderModel}
+    providerModelCatalog={CATALOGS} providerModelActions={ACTIONS} providerModelsLoading={false}
+    hiddenModelProviders={[]} tasksEnabled={false} isTaskMasterInstalled={false} setInput={() => {}}
+    codexModelOptions={codexModelOptions}
+  />);
+
+  fireEvent.click(screen.getByRole('button', { name: /Click to change model/ }));
+  const picker = within(screen.getByRole('dialog'));
+  // The gateway-only id replaces the generic Codex list instead of being omitted.
+  assert.equal(Boolean(picker.queryByText('Gateway Only')), true);
+  assert.equal(Boolean(picker.queryByText('codex built in')), false);
+
+  fireEvent.click(picker.getByText('Gateway Only'));
+  assert.deepEqual(setProvider.mock.calls, [['codex']]);
+  assert.deepEqual(setProviderModel.mock.calls, [['codex', 'gateway/only-model']]);
+});
+
+test('a blank native Codex draft waits for its catalog instead of showing generic models', () => {
+  render(<ProviderSelectionEmptyState
+    selectedSession={null} currentSessionId={null} provider="codex" setProvider={() => {}}
+    textareaRef={{ current: null }} providerModels={MODELS} setProviderModel={() => {}}
+    providerModelCatalog={CATALOGS} providerModelActions={ACTIONS} providerModelsLoading={false}
+    hiddenModelProviders={[]} tasksEnabled={false} isTaskMasterInstalled={false} setInput={() => {}}
+    codexDraftStatus="loading" codexModelOptions={null}
+  />);
+
+  assert.equal(Boolean(screen.queryByText('Loading models…')), true);
+  assert.equal(Boolean(screen.queryByText('codex built in')), false);
+});
+
+test('the /models modal offers the effective native Codex catalog', () => {
+  const codexModelOptions: ProviderModelOption[] = [{ value: 'gateway/only-model', label: 'Gateway Only' }];
+  render(<CommandResultModal
+    payload={{ kind: 'models', data: { current: { provider: 'codex', model: 'gateway/only-model' } } }}
+    onClose={() => {}} providerModelCatalog={CATALOGS} codexModelOptions={codexModelOptions}
+    providerModelActions={ACTIONS} hiddenModelProviders={[]}
+    activeProvider="codex" activeProviderModel="gateway/only-model" currentSessionId={null}
+    savesPickOnSession={() => false}
+    onSelectProviderModel={async (_provider, model) => ({ scope: 'default', model })}
+  />);
+
+  assert.equal(Boolean(screen.queryByText('Gateway Only')), true);
+  assert.equal(Boolean(screen.queryByText('codex built in')), false);
+});
+
+test('the /models modal never substitutes generic Codex models while the native catalog loads', () => {
+  render(<CommandResultModal
+    payload={{ kind: 'models', data: { current: { provider: 'codex', model: 'a-model' } } }}
+    onClose={() => {}} providerModelCatalog={CATALOGS} codexModelOptions={null}
+    codexCatalogStatus="loading"
+    providerModelActions={ACTIONS} hiddenModelProviders={[]}
+    activeProvider="codex" activeProviderModel="a-model" currentSessionId={null}
+    savesPickOnSession={() => false}
+    onSelectProviderModel={async (_provider, model) => ({ scope: 'default', model })}
+  />);
+
+  assert.equal(Boolean(screen.queryByText('Loading models…')), true);
+  assert.equal(Boolean(screen.queryByText('codex built in')), false);
+});
+
+test('the /models modal shows a failed native catalog and retries it', () => {
+  const retry = vi.fn();
+  render(<CommandResultModal
+    payload={{ kind: 'models', data: { current: { provider: 'codex', model: 'a-model' } } }}
+    onClose={() => {}} providerModelCatalog={CATALOGS} codexModelOptions={null}
+    codexCatalogStatus="error" codexCatalogError="Gateway offline" onRetryCodexCatalog={retry}
+    providerModelActions={ACTIONS} hiddenModelProviders={[]}
+    activeProvider="codex" activeProviderModel="a-model" currentSessionId={null}
+    savesPickOnSession={() => false}
+    onSelectProviderModel={async (_provider, model) => ({ scope: 'default', model })}
+  />);
+
+  assert.equal(Boolean(screen.queryByText('Gateway offline')), true);
+  assert.equal(Boolean(screen.queryByText('codex built in')), false);
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  assert.equal(retry.mock.calls.length, 1);
+});
 
 beforeEach(() => {
   localStorage.clear();

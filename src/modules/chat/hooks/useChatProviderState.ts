@@ -11,7 +11,13 @@ import type { PendingPermissionRequest, PermissionMode,
   ProviderModelsDefinition,
   SessionEstablishedContext } from '@/shared/types';
 import { CODEX_MODEL_PROVIDERS_CHANGED_EVENT, DEFAULT_EFFORT_VALUE } from '@/shared/constants';
-import { readSelectedProvider, writeSelectedProvider } from '@/shared/selectedProvider';
+import {
+  readProviderDraftDefaults,
+  readSelectedProvider,
+  writeProviderDraftDefaults,
+  writeSelectedProvider,
+} from '@/shared/selectedProvider';
+import type { ProviderDraftDefaults } from '@/shared/selectedProvider';
 
 const FALLBACK_PROVIDER_EFFORT_VALUES: Partial<Record<LLMProvider, readonly string[]>> = {
   // Superset used only before the model catalog loads; `ultracode` belongs to the
@@ -55,9 +61,6 @@ const pickTargetFor = (session: ComposerSession | null, targetProvider: LLMProvi
 
 /** How long a session load waits for that session's selection saves before reading anyway. */
 const SESSION_SAVE_WAIT_MS = 10_000;
-
-/** localStorage key holding the user's default model for one provider. */
-const providerModelStorageKey = (provider: LLMProvider): string => `${provider}-model`;
 
 /**
  * Fallback permission-mode matrix used only until the backend capability
@@ -196,17 +199,26 @@ export function useChatProviderState({
   // that validates them arrives asynchronously per provider.
   const [providerModels, setProviderModels] = useState<Record<LLMProvider, string>>(() => {
     return PROVIDERS.reduce<Record<LLMProvider, string>>((acc, targetProvider) => {
-      acc[targetProvider] = localStorage.getItem(providerModelStorageKey(targetProvider))
+      acc[targetProvider] = readProviderDraftDefaults(targetProvider).model
         || FALLBACK_DEFAULT_MODEL[targetProvider];
       return acc;
     }, {} as Record<LLMProvider, string>);
   });
   const [providerEfforts, setProviderEfforts] = useState<Partial<Record<LLMProvider, string>>>(() => {
     return PROVIDERS.reduce<Partial<Record<LLMProvider, string>>>((acc, targetProvider) => {
-      acc[targetProvider] = localStorage.getItem(`${targetProvider}-effort`) || DEFAULT_EFFORT_VALUE;
+      acc[targetProvider] = readProviderDraftDefaults(targetProvider).effort || DEFAULT_EFFORT_VALUE;
       return acc;
     }, {});
   });
+  // The pair exactly as remembered, before any catalog fallback changes what
+  // is displayed. Native Codex blank drafts resolve from this raw model and
+  // effort against the default gateway's own catalog.
+  const [rememberedProviderDefaults, setRememberedProviderDefaults] = useState<
+    Partial<Record<LLMProvider, Partial<ProviderDraftDefaults>>>
+  >(() => PROVIDERS.reduce<Partial<Record<LLMProvider, Partial<ProviderDraftDefaults>>>>((acc, targetProvider) => {
+    acc[targetProvider] = readProviderDraftDefaults(targetProvider);
+    return acc;
+  }, {}));
 
   /**
    * Backend-owned capability matrix keyed by provider. Drives the permission
@@ -260,24 +272,6 @@ export function useChatProviderState({
     setProjectSelection((current) => (
       current?.provider === targetProvider && current[field] !== null ? { ...current, [field]: null } : current
     ));
-  }, []);
-
-  const setStoredProviderModel = useCallback((targetProvider: LLMProvider, model: string) => {
-    setProviderModels((previous) => (
-      previous[targetProvider] === model
-        ? previous
-        : { ...previous, [targetProvider]: model }
-    ));
-    localStorage.setItem(providerModelStorageKey(targetProvider), model);
-  }, []);
-
-  const setStoredProviderEffort = useCallback((targetProvider: LLMProvider, effort: string) => {
-    setProviderEfforts((previous) => (
-      previous[targetProvider] === effort
-        ? previous
-        : { ...previous, [targetProvider]: effort }
-    ));
-    localStorage.setItem(`${targetProvider}-effort`, effort);
   }, []);
 
   const loadProviderModels = useCallback(async () => {
@@ -378,15 +372,8 @@ export function useChatProviderState({
     return Boolean(FALLBACK_PROVIDER_EFFORT_VALUES[targetProvider]?.length);
   }, [providerCapabilities]);
 
-  const pickStoredOrCurrent = (
-    storageKey: string,
-    current: string,
-    def: ProviderModelsDefinition,
-  ): string => {
-    const stored = localStorage.getItem(storageKey);
-    if (stored && def.OPTIONS.some((o) => o.value === stored)) {
-      return stored;
-    }
+  /** A catalog default is an in-memory fallback only; it never rewrites the remembered pair. */
+  const pickAvailableOrDefault = (current: string, def: ProviderModelsDefinition): string => {
     if (current && def.OPTIONS.some((o) => o.value === current)) {
       return current;
     }
@@ -448,6 +435,67 @@ export function useChatProviderState({
 
     return DEFAULT_EFFORT_VALUE;
   }, [getAllowedEffortValues]);
+  // The session read uses the latest catalog but must not restart merely
+  // because that catalog arrived while the request was already in flight.
+  const reconcileStoredEffortRef = useRef(reconcileStoredEffort);
+  useLayoutEffect(() => {
+    reconcileStoredEffortRef.current = reconcileStoredEffort;
+  });
+
+  /**
+   * Stores one provider's draft pair exactly as given. Callers either pass an
+   * effort already reconciled against the catalog in use, or the gateway's own
+   * effort choice for a native Codex draft.
+   */
+  const persistProviderDefaults = useCallback((
+    targetProvider: LLMProvider,
+    model: string,
+    effort: string,
+  ) => {
+    setProviderModels((previous) => (
+      previous[targetProvider] === model ? previous : { ...previous, [targetProvider]: model }
+    ));
+    setProviderEfforts((previous) => (
+      previous[targetProvider] === effort ? previous : { ...previous, [targetProvider]: effort }
+    ));
+    setRememberedProviderDefaults((previous) => (
+      previous[targetProvider]?.model === model && previous[targetProvider]?.effort === effort
+        ? previous
+        : { ...previous, [targetProvider]: { model, effort } }
+    ));
+    writeProviderDraftDefaults(targetProvider, { model, effort });
+  }, []);
+
+  /**
+   * Remembers one provider's draft pair. Only an explicit user action calls
+   * this: opening a session, a notification, a send or a catalog fallback
+   * leaves the pair exactly as it was.
+   */
+  const rememberProviderDefaults = useCallback((
+    targetProvider: LLMProvider,
+    model: string,
+    requestedEffort: string,
+  ) => {
+    persistProviderDefaults(targetProvider, model, reconcileStoredEffort(targetProvider, model, requestedEffort));
+  }, [persistProviderDefaults, reconcileStoredEffort]);
+
+  /**
+   * An explicit draft pick that already resolved model and effort from the
+   * catalog on screen. Native Codex uses this so a gateway-only model or
+   * effort is stored verbatim instead of being re-validated against the
+   * provider's generic catalog.
+   */
+  const rememberDraftSelection = useCallback((
+    targetProvider: LLMProvider,
+    model: string,
+    effort: string,
+  ) => {
+    persistProviderDefaults(targetProvider, model, effort || DEFAULT_EFFORT_VALUE);
+  }, [persistProviderDefaults]);
+
+  const setStoredProviderModel = useCallback((targetProvider: LLMProvider, model: string) => {
+    rememberProviderDefaults(targetProvider, model, providerEfforts[targetProvider] ?? DEFAULT_EFFORT_VALUE);
+  }, [providerEfforts, rememberProviderDefaults]);
 
   // One reconciliation pass over every provider, mirroring the effort effect
   // below. This was four copy-pasted eleven-line effects, one per provider.
@@ -460,15 +508,11 @@ export function useChatProviderState({
         continue;
       }
 
-      const storageKey = providerModelStorageKey(targetProvider);
       const currentModel = providerModels[targetProvider];
-      const nextModel = pickStoredOrCurrent(storageKey, currentModel, catalog);
+      const nextModel = pickAvailableOrDefault(currentModel, catalog);
 
       if (nextModel !== currentModel) {
         reconciledModels[targetProvider] = nextModel;
-      }
-      if (localStorage.getItem(storageKey) !== nextModel) {
-        localStorage.setItem(storageKey, nextModel);
       }
     }
 
@@ -489,7 +533,6 @@ export function useChatProviderState({
       }
 
       nextEfforts[targetProvider] = nextEffort;
-      localStorage.setItem(`${targetProvider}-effort`, nextEffort);
       hasUpdates = true;
     }
 
@@ -498,15 +541,17 @@ export function useChatProviderState({
     }
   }, [providerEfforts, providerModels, reconcileStoredEffort]);
 
-  // Still remembered, so a new chat after this session starts with its provider.
-  useEffect(() => {
-    if (!selectedSession?.__provider || selectedSession.__provider === storedProvider) {
-      return;
-    }
-
-    setProvider(selectedSession.__provider);
-    writeSelectedProvider(selectedSession.__provider);
-  }, [storedProvider, selectedSession]);
+  /**
+   * An explicit provider choice remembers the draft provider at once, even if
+   * the draft is never sent. Opening an existing session does not call this,
+   * so the remembered draft provider stays separate from that session's.
+   */
+  const selectProvider = useCallback((nextProvider: LLMProvider) => {
+    setProvider(nextProvider);
+    // While an existing session is open its provider is its own; a draft
+    // selection is the one remembered for the next new chat.
+    if (!selectedSession) writeSelectedProvider(nextProvider);
+  }, [selectedSession]);
 
   useEffect(() => {
     // A stored choice or a just-closed session may belong to a hidden provider.
@@ -516,10 +561,9 @@ export function useChatProviderState({
     }
     const nextProvider = PROVIDERS.find((targetProvider) => !hiddenModelProviders.includes(targetProvider));
     if (nextProvider) {
-      setProvider(nextProvider);
-      writeSelectedProvider(nextProvider);
+      selectProvider(nextProvider);
     }
-  }, [hiddenModelProviders, provider, selectedSession]);
+  }, [hiddenModelProviders, provider, selectProvider, selectedSession]);
 
   // Permission prompts belong to a session, not to the transient provider
   // selection that is synchronized after navigation.
@@ -557,6 +601,14 @@ export function useChatProviderState({
 
   /** Model and reasoning effort recorded for the open session by the backend. */
   const [sessionSelection, setSessionSelection] = useState<SessionProviderSelection | null>(null);
+  // The session key whose authoritative row has answered. Session edits wait
+  // for this key so a quick open cannot save against a half-loaded row.
+  const [loadedSessionKey, setLoadedSessionKey] = useState<string | null>(null);
+  // A failed row read for one scoped session. It stays separate from loading so
+  // the composer can offer a retry instead of repeating "still loading".
+  const [failedSessionKey, setFailedSessionKey] = useState<string | null>(null);
+  // A manual retry re-runs the same session-scoped read without a global loop.
+  const [sessionSelectionRetry, setSessionSelectionRetry] = useState(0);
   const selectedSessionId = selectedSession?.id?.trim() || null;
   const selectedSessionKey = selectedSessionId
     ? getSessionSelectionKey(provider, selectedSessionId)
@@ -635,6 +687,25 @@ export function useChatProviderState({
     pickTargetFor(composerSessionRef.current, targetProvider)
   ), []);
 
+  /**
+   * Whether this session's own row has answered. Session model/effort edits
+   * wait for it so a quick open cannot persist a half-loaded pair.
+   */
+  const isSessionSettingsLoaded = useCallback((targetProvider: LLMProvider, sessionId: string) => (
+    loadedSessionKey === getSessionSelectionKey(targetProvider, sessionId)
+  ), [loadedSessionKey]);
+  const isSessionSettingsFailed = useCallback((targetProvider: LLMProvider, sessionId: string) => {
+    const targetKey = getSessionSelectionKey(targetProvider, sessionId);
+    return failedSessionKey === targetKey && loadedSessionKey !== targetKey;
+  }, [failedSessionKey, loadedSessionKey]);
+  const sessionSettingsFailed = Boolean(selectedSessionKey
+    && failedSessionKey === selectedSessionKey
+    && loadedSessionKey !== selectedSessionKey);
+  const retrySessionSettings = useCallback(() => {
+    setFailedSessionKey(null);
+    setSessionSelectionRetry((previous) => previous + 1);
+  }, []);
+
   const trackSessionSave = useCallback(<T>(
     sessionId: string,
     field: ProjectSelectionField,
@@ -689,15 +760,6 @@ export function useChatProviderState({
     && projectSelection.projectPath === selectedProjectPath
     ? projectSelection
     : null;
-  // Only a model the catalog lists is offered, so a deleted custom model is
-  // never recorded on a new session. The effort belongs to that model, so it
-  // goes when the model does (not listed, or replaced by the user's pick).
-  const projectModel = activeProjectSelection?.model
-    && providerModelCatalog[provider]?.OPTIONS.some((option) => option.value === activeProjectSelection.model)
-    ? activeProjectSelection.model
-    : null;
-  const projectEffort = projectModel ? activeProjectSelection?.effort ?? null : null;
-
   // Picks belong to one new chat; a provider switch inside it keeps them.
   useEffect(() => {
     pickedProjectFieldsRef.current = new Map();
@@ -904,9 +966,10 @@ export function useChatProviderState({
     const targetSessionKey = selectedSessionId ? getSessionSelectionKey(targetProvider, selectedSessionId) : null;
     if (!selectedSessionId || !targetSessionKey) {
       setSessionSelection(null);
+      setLoadedSessionKey(null);
+      setFailedSessionKey(null);
       return;
     }
-
     const abort = new AbortController();
     const { signal } = abort;
     // One deadline for the whole load, however often it reads again, so a hung
@@ -969,14 +1032,23 @@ export function useChatProviderState({
             }
             return own && stillSaving.has(field) ? own[field] : row[field];
           };
+          const model = resolve('model');
+          const rawEffort = resolve('effort');
+          // Stored rows can still carry an effort from the model they ran
+          // before. Keep only a value the loaded model actually accepts.
+          const effort = stillSaving.has('effort') || !model
+            ? rawEffort
+            : reconcileStoredEffortRef.current(targetProvider, model, rawEffort ?? DEFAULT_EFFORT_VALUE);
           return {
             provider: targetProvider,
             sessionId: selectedSessionId,
-            model: resolve('model'),
-            effort: resolve('effort'),
+            model,
+            effort,
             permissionMode: resolve('permissionMode'),
           };
         });
+        setLoadedSessionKey(targetSessionKey);
+        setFailedSessionKey((current) => (current === targetSessionKey ? null : current));
       } catch (error) {
         if (
           !signal.aborted
@@ -984,6 +1056,7 @@ export function useChatProviderState({
           && selectedSessionKeyRef.current === targetSessionKey
         ) {
           console.error('Error loading the session model and reasoning effort:', error);
+          setFailedSessionKey(targetSessionKey);
           // Keep what this session already shows (its seed, or a pick).
           setSessionSelection((current) => (
             current?.sessionId === selectedSessionId && current.provider === targetProvider ? current : {
@@ -1001,16 +1074,21 @@ export function useChatProviderState({
     return () => {
       abort.abort();
     };
-  }, [selectedSessionId, provider, waitForSessionSaves]);
+  }, [selectedSessionId, provider, sessionSelectionRetry, waitForSessionSaves]);
 
   /**
-   * Adopts a confirmed native model without changing defaults or losing the
-   * session's loaded effort. Also before the row has answered: the confirmed
-   * model then stands in, and the load merges its effort and permission mode.
+   * Adopts a model the native snapshot reports for the open session. This only
+   * repaints the composer's model/effort metadata; writing the remembered pair
+   * belongs to the explicit pick path after its scoped acknowledgement.
    */
-  const syncSessionModel = useCallback((targetProvider: LLMProvider, sessionId: string, model: string) => {
+  const syncSessionModel = useCallback((
+    targetProvider: LLMProvider,
+    sessionId: string,
+    model: string,
+  ) => {
     const targetSessionKey = getSessionSelectionKey(targetProvider, sessionId);
-    if (selectedSessionKeyRef.current !== targetSessionKey) return;
+    const isCurrentSession = selectedSessionKeyRef.current === targetSessionKey;
+    if (!isCurrentSession) return;
     if (sessionSelection?.provider === targetProvider && sessionSelection.sessionId === sessionId
       && sessionSelection.model === model) return;
     // Advance only the model generation: a read still in flight stays valid so
@@ -1021,6 +1099,23 @@ export function useChatProviderState({
       ? { ...current, model }
       : { provider: targetProvider, sessionId, model, effort: null, permissionMode: null });
   }, [sessionSelection]);
+
+  /**
+   * Records a native model pick only after the app-server acknowledgement names
+   * that exact model on that exact session. The pair uses the effort the
+   * composer resolved for the acknowledged model; an unloaded session writes
+   * nothing so a quick open cannot store a half-loaded pair.
+   */
+  const acknowledgeNativeModel = useCallback((
+    targetProvider: LLMProvider,
+    sessionId: string,
+    model: string,
+    effort: string,
+  ) => {
+    if (loadedSessionKey !== getSessionSelectionKey(targetProvider, sessionId)) return false;
+    persistProviderDefaults(targetProvider, model, effort || DEFAULT_EFFORT_VALUE);
+    return true;
+  }, [loadedSessionKey, persistProviderDefaults]);
 
   /**
    * Applies a model choice.
@@ -1034,11 +1129,6 @@ export function useChatProviderState({
     model: string,
     sessionId?: string | null,
   ) => {
-    setStoredProviderModel(targetProvider, model);
-    // Also when a new chat already has its id but no selected session yet,
-    // while the project selection still shows.
-    clearProjectSelectionField(targetProvider, 'model');
-
     // An explicit id lets a caller save on the chat it captured at click time;
     // otherwise the composer's own target decides (and there may be none).
     const normalizedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
@@ -1046,9 +1136,26 @@ export function useChatProviderState({
       ? { provider: targetProvider, sessionId: normalizedSessionId }
       : resolvePickTarget(targetProvider);
     if (!target) {
+      // Also when a new chat already has its id but no selected session yet,
+      // while the project selection still shows.
+      clearProjectSelectionField(targetProvider, 'model');
+      // A draft updates the remembered pair immediately; model-only keeps the
+      // current effort when the model supports it and otherwise becomes Default.
+      rememberProviderDefaults(
+        targetProvider,
+        model,
+        providerEfforts[targetProvider] ?? DEFAULT_EFFORT_VALUE,
+      );
       return { scope: 'default' as const, model };
     }
     const { sessionId: targetSessionId } = target;
+    // A quick open must not save against a row that has not answered yet.
+    if (!isSessionSettingsLoaded(targetProvider, targetSessionId)) {
+      throw new Error(isSessionSettingsFailed(targetProvider, targetSessionId)
+        ? 'Session settings failed to load. Retry before changing them.'
+        : 'Session settings are still loading.');
+    }
+    clearProjectSelectionField(targetProvider, 'model');
 
     const mutationId = sessionModelMutationIdRef.current + 1;
     sessionModelMutationIdRef.current = mutationId;
@@ -1065,19 +1172,47 @@ export function useChatProviderState({
     }
 
     const storedModel = body.data?.model?.trim() || model;
+    // An existing chat updates the pair only after its own save succeeded and
+    // only from its own loaded row: never another session's latest effort.
+    const ownSelection = sessionSelectionRef.current;
+    const own = ownSelection?.provider === targetProvider && ownSelection.sessionId === targetSessionId
+      ? ownSelection
+      : null;
+    // The server's model-only update echoes the previous row's effort. That is
+    // an input to reconciliation, not an already-compatible pair.
+    const returnedEffort = body.data?.effort?.trim() || null;
+    const currentModel = own?.model ?? providerModels[targetProvider];
+    const currentEffort = own
+      ? reconcileStoredEffort(targetProvider, currentModel, own.effort ?? DEFAULT_EFFORT_VALUE)
+      : null;
+    // The server echoes the previous row's effort. If that value was not valid
+    // for the model just shown, the user already saw it reconciled (usually
+    // Default), and switching models again must not revive it.
+    const returnedEffortWasShown = !returnedEffort
+      || !own?.model
+      || returnedEffort === DEFAULT_EFFORT_VALUE
+      || getAllowedEffortValues(targetProvider, own.model).includes(returnedEffort);
+    const storedEffort = reconcileStoredEffort(
+      targetProvider,
+      storedModel,
+      (returnedEffortWasShown ? returnedEffort : null) ?? currentEffort ?? DEFAULT_EFFORT_VALUE,
+    );
+    persistProviderDefaults(targetProvider, storedModel, storedEffort);
     if (sessionModelMutationIdRef.current === mutationId && isComposerTarget(targetSessionId)) {
       setSessionSelection((current) => (current?.sessionId === targetSessionId
-        ? { ...current, model: storedModel }
+        ? { ...current, model: storedModel, effort: storedEffort }
         : {
           provider: targetProvider,
           sessionId: targetSessionId,
           model: storedModel,
-          effort: body.data?.effort?.trim() || null,
+          effort: storedEffort,
           permissionMode: null,
         }));
     }
     return { scope: 'session' as const, model: storedModel };
-  }, [clearProjectSelectionField, isComposerTarget, resolvePickTarget, setStoredProviderModel, trackSessionSave]);
+  }, [clearProjectSelectionField, getAllowedEffortValues, isComposerTarget, isSessionSettingsFailed,
+    isSessionSettingsLoaded, providerEfforts, providerModels,
+    persistProviderDefaults, reconcileStoredEffort, rememberProviderDefaults, resolvePickTarget, trackSessionSave]);
 
   /**
    * Applies an effort choice optimistically and persists it for the open
@@ -1095,20 +1230,26 @@ export function useChatProviderState({
     const target = normalizedSessionId
       ? { provider: targetProvider, sessionId: normalizedSessionId }
       : resolvePickTarget(targetProvider);
-    // A new chat showing the project's model keeps the pick with that model: the
-    // provider default is checked against the provider's own model and would drop it.
-    if (!target && targetProvider === provider && projectModel) {
-      pickedProjectFieldsRef.current.set(`${targetProvider}:effort`, effort);
-      setProjectSelection((current) => (current ? { ...current, effort } : current));
-      return { scope: 'default' as const, effort };
-    }
-    setStoredProviderEffort(targetProvider, effort);
-    clearProjectSelectionField(targetProvider, 'effort');
 
     if (!target) {
+      clearProjectSelectionField(targetProvider, 'effort');
+      // A draft remembers the pair at once, using the model the draft actually
+      // shows for that provider (not another provider's latest pick).
+      rememberProviderDefaults(
+        targetProvider,
+        providerModels[targetProvider],
+        effort,
+      );
       return { scope: 'default' as const, effort };
     }
     const { sessionId: targetSessionId } = target;
+    // A quick open must not save against a row that has not answered yet.
+    if (!isSessionSettingsLoaded(targetProvider, targetSessionId)) {
+      throw new Error(isSessionSettingsFailed(targetProvider, targetSessionId)
+        ? 'Session settings failed to load. Retry before changing them.'
+        : 'Session settings are still loading.');
+    }
+    clearProjectSelectionField(targetProvider, 'effort');
 
     const mutationId = sessionEffortMutationIdRef.current + 1;
     sessionEffortMutationIdRef.current = mutationId;
@@ -1134,6 +1275,19 @@ export function useChatProviderState({
       }
 
       const storedEffort = body.data?.effort?.trim() || effort;
+      // The pair follows the session's own model (B), never another chat's
+      // latest pick (A). It is written only once the save succeeded and the
+      // session's settings have answered.
+      const loadedSelection = sessionSelectionRef.current;
+      const own = loadedSelection?.provider === targetProvider && loadedSelection.sessionId === targetSessionId
+        ? loadedSelection
+        : previousSelection;
+      // A session from before explicit model/effort storage shows the draft
+      // pair the composer displays; use that instead of another session's pick.
+      const sessionModelForPair = own?.model ?? providerModels[targetProvider] ?? null;
+      if (sessionModelForPair) {
+        persistProviderDefaults(targetProvider, sessionModelForPair, storedEffort);
+      }
       if (sessionEffortMutationIdRef.current === mutationId && isComposerTarget(targetSessionId)) {
         setSessionSelection((current) => (current?.sessionId === targetSessionId
           ? { ...current, effort: storedEffort }
@@ -1158,7 +1312,9 @@ export function useChatProviderState({
       }
       throw error;
     }
-  }, [clearProjectSelectionField, isComposerTarget, projectModel, provider, resolvePickTarget, setStoredProviderEffort, trackSessionSave]);
+  }, [clearProjectSelectionField, isComposerTarget, isSessionSettingsFailed, isSessionSettingsLoaded,
+    persistProviderDefaults, providerModels,
+    rememberProviderDefaults, resolvePickTarget, trackSessionSave]);
 
   /**
    * Whether a model pick for a provider is saved on a session, for the /model
@@ -1169,13 +1325,11 @@ export function useChatProviderState({
     pickTargetFor(composerSession, targetProvider) !== null
   ), [composerSession]);
 
-  // The open session's model wins over the per-provider default, so switching
-  // sessions shows (and sends) what each session actually runs with. What it
-  // has not recorded comes from the project's latest session.
-  const currentProviderModel = sessionModel ?? projectModel ?? providerModels[provider];
-  const displayedProviderModels = useMemo(() => (
-    projectModel ? { ...providerModels, [provider]: projectModel } : providerModels
-  ), [projectModel, provider, providerModels]);
+  // The open session's model wins over the remembered draft pair, so switching
+  // sessions shows (and sends) what each session actually runs with. A blank
+  // draft comes from the browser-wide remembered pair, not project history.
+  const currentProviderModel = sessionModel ?? providerModels[provider];
+  const displayedProviderModels = providerModels;
   const currentProviderEffortOptions = useMemo(() => {
     return getEffortOptionsForModel(provider, currentProviderModel);
   }, [currentProviderModel, getEffortOptionsForModel, provider]);
@@ -1184,12 +1338,10 @@ export function useChatProviderState({
       provider,
       currentProviderModel,
       activeSessionSelection?.effort
-        ?? projectEffort
         ?? providerEfforts[provider]
         ?? DEFAULT_EFFORT_VALUE,
     );
   }, [
-    projectEffort,
     activeSessionSelection?.effort,
     currentProviderModel,
     provider,
@@ -1236,6 +1388,9 @@ export function useChatProviderState({
       newSessionTrigger: sendNewSessionTrigger,
       projectPath: normalizedProjectPath,
     });
+    // The gateway just created this session with the selection below, so it is
+    // authoritative: a pick before navigation may be saved on it.
+    setLoadedSessionKey(getSessionSelectionKey(targetProvider, sessionId));
     setSessionSelection({
       provider: targetProvider,
       sessionId,
@@ -1334,7 +1489,13 @@ export function useChatProviderState({
     applyProviderCatalog(targetProvider, result.models);
 
     if (providerModels[targetProvider] === existing.value) {
-      setStoredProviderModel(targetProvider, result.models.DEFAULT);
+      // Deleting a custom model only repaints the in-memory fallback; the
+      // remembered draft pair must not be rewritten by catalog housekeeping.
+      setProviderModels((previous) => (
+        previous[targetProvider] === result.models.DEFAULT
+          ? previous
+          : { ...previous, [targetProvider]: result.models.DEFAULT }
+      ));
     }
     if (provider === targetProvider && sessionModel === existing.value) {
       setSessionSelection((current) => current ? {
@@ -1348,7 +1509,6 @@ export function useChatProviderState({
     providerModels,
     readModelMutationResponse,
     sessionModel,
-    setStoredProviderModel,
   ]);
 
   /**
@@ -1378,7 +1538,7 @@ export function useChatProviderState({
 
   return {
     provider,
-    setProvider,
+    setProvider: selectProvider,
     // The empty state reads this record, so it must show the model that is sent.
     providerModels: displayedProviderModels,
     setStoredProviderModel,
@@ -1401,7 +1561,13 @@ export function useChatProviderState({
     providerModelActions,
     selectProviderModel,
     syncSessionModel,
+    acknowledgeNativeModel,
+    isSessionSettingsLoaded,
+    sessionSettingsFailed,
+    retrySessionSettings,
     selectProviderEffort,
+    rememberDraftSelection,
+    rememberedProviderDefaults,
     seedSessionSelection,
     savesPickOnSession,
     resolvePermissionModeForProvider,

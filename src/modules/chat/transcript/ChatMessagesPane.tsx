@@ -8,7 +8,9 @@ import type { BackgroundTaskSummary,
   ProjectSession,
   LLMProvider,
   ProviderModelActions,
-  ProviderModelsDefinition } from '@/shared/types';
+  ProviderModelsDefinition,
+  CodexModelDraftStatus,
+  ProviderModelOption } from '@/shared/types';
 import { getIntrinsicMessageKey } from '@/modules/chat/utils/messageKeys';
 import { groupConsecutiveTools, isToolGroupItem } from '@/modules/chat/utils/toolGrouping';
 import { shouldHideWorkerExec } from '@/modules/chat/utils/workerExecVisibility';
@@ -53,6 +55,12 @@ type ChatMessagesPaneProps = {
   providerVisibilityLoading?: boolean;
   providerVisibilityError?: boolean;
   onRetryProviderVisibility?: () => void;
+  /** Native Codex blank-draft resolution, so the empty page can wait, retry or prompt. */
+  codexDraftStatus?: CodexModelDraftStatus;
+  codexDraftError?: string | null;
+  onRetryCodexDraft?: () => void;
+  /** Effective native Codex catalog for the empty-page picker. */
+  codexModelOptions?: ProviderModelOption[] | null;
   providerModelActions: ProviderModelActions;
   providerModelsLoading: boolean;
   tasksEnabled: boolean;
@@ -126,6 +134,10 @@ function ChatMessagesPane({
   providerVisibilityLoading,
   providerVisibilityError,
   onRetryProviderVisibility,
+  codexDraftStatus,
+  codexDraftError,
+  onRetryCodexDraft,
+  codexModelOptions,
   providerModelActions,
   providerModelsLoading,
   tasksEnabled,
@@ -273,6 +285,10 @@ function ChatMessagesPane({
           providerVisibilityLoading={providerVisibilityLoading}
           providerVisibilityError={providerVisibilityError}
           onRetryProviderVisibility={onRetryProviderVisibility}
+          codexDraftStatus={codexDraftStatus}
+          codexDraftError={codexDraftError}
+          onRetryCodexDraft={onRetryCodexDraft}
+          codexModelOptions={codexModelOptions}
           providerModelActions={providerModelActions}
           providerModelsLoading={providerModelsLoading}
           tasksEnabled={tasksEnabled}

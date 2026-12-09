@@ -25,6 +25,9 @@ type ComposerModelMenuProps = {
   modelOptions: ProviderModelOption[];
   onSelectModel: (model: string) => void;
   modelsLoading: boolean;
+  /** A failed native catalog read keeps the menu empty and offers a retry. */
+  modelOptionsError?: string | null;
+  onRetryModelOptions?: () => void;
   /** Refresh the active model catalog when the picker opens. */
   onOpen?(): void;
 };
@@ -41,6 +44,8 @@ function ComposerModelMenu({
   modelOptions,
   onSelectModel,
   modelsLoading,
+  modelOptionsError,
+  onRetryModelOptions,
   onOpen,
 }: ComposerModelMenuProps) {
   const { t } = useTranslation('chat');
@@ -149,12 +154,26 @@ function ComposerModelMenu({
                   <ComposerMenuHeading>
                     {t('composer.model', { defaultValue: 'Model' })}
                   </ComposerMenuHeading>
-                  {modelOptions.length === 0 && modelsLoading && (
+                  {modelOptions.length === 0 && modelOptionsError && (
+                    <div className="space-y-1.5 px-2.5 py-1.5">
+                      <p role="alert" className="text-sm text-muted-foreground">{modelOptionsError}</p>
+                      {onRetryModelOptions && (
+                        <button
+                          type="button"
+                          onClick={onRetryModelOptions}
+                          className="text-xs font-medium text-primary hover:underline"
+                        >
+                          {t('composer.retryModels', { defaultValue: 'Retry' })}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {modelOptions.length === 0 && !modelOptionsError && modelsLoading && (
                     <p className="px-2.5 py-1.5 text-sm text-muted-foreground">
                       {t('composer.loadingModels', { defaultValue: 'Loading models…' })}
                     </p>
                   )}
-                  {modelOptions.length === 0 && !modelsLoading && <p className="px-2.5 py-1.5 text-sm text-muted-foreground">
+                  {modelOptions.length === 0 && !modelOptionsError && !modelsLoading && <p className="px-2.5 py-1.5 text-sm text-muted-foreground">
                     {t('mobileComposer.noModels', { defaultValue: 'No models available' })}
                   </p>}
                   {modelOptions.map((option) => (

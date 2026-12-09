@@ -28,3 +28,65 @@ export function readSelectedProvider(): LLMProvider {
 export function writeSelectedProvider(provider: LLMProvider): void {
   writeUserPreference('selectedProvider', provider);
 }
+
+//----------------- REMEMBERED DRAFT MODEL + EFFORT ------------
+
+/** The model and reasoning effort a new draft for one provider starts with. */
+export type ProviderDraftDefaults = {
+  model: string;
+  effort: string;
+};
+
+/** The remembered pair for one provider is browser-wide, shared by every project. */
+const pairStorageKey = (provider: LLMProvider): string => `provider-defaults-${provider}`;
+
+/** The keys each provider's model and effort were stored under before the pair. */
+const legacyModelStorageKey = (provider: LLMProvider): string => `${provider}-model`;
+const legacyEffortStorageKey = (provider: LLMProvider): string => `${provider}-effort`;
+
+/**
+ * Reads the remembered model/effort pair for one provider.
+ *
+ * The pair is authoritative. A browser that never wrote one falls back to the
+ * old individual keys once, so an upgrade keeps the selection it already had.
+ * Missing fields are omitted so the caller can apply its own catalog default.
+ */
+export function readProviderDraftDefaults(provider: LLMProvider): Partial<ProviderDraftDefaults> {
+  try {
+    const raw = localStorage.getItem(pairStorageKey(provider));
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const { model, effort } = parsed as { model?: unknown; effort?: unknown };
+        return {
+          ...(typeof model === 'string' && model ? { model } : {}),
+          ...(typeof effort === 'string' && effort ? { effort } : {}),
+        };
+      }
+    }
+  } catch {
+    // A corrupt pair is treated as unset; the legacy keys below may still hold a value.
+  }
+
+  try {
+    const model = localStorage.getItem(legacyModelStorageKey(provider));
+    const effort = localStorage.getItem(legacyEffortStorageKey(provider));
+    return {
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+/** Writes the remembered pair; automatic catalog fallbacks never call this. */
+export function writeProviderDraftDefaults(provider: LLMProvider, defaults: ProviderDraftDefaults): void {
+  try {
+    localStorage.setItem(pairStorageKey(provider), JSON.stringify(defaults));
+  } catch {
+    // A full or unavailable localStorage only costs persistence, not this session.
+  }
+}
+
+// ---------------------------

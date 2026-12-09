@@ -1765,6 +1765,12 @@ export function useChatComposerState({
       };
       let targetSessionId = selectedSession?.id || currentSessionId || null;
       if (!targetSessionId) {
+        // A blank Codex draft (including /plan or another early allocation)
+        // needs a resolved model before the first session row is created.
+        if (provider === 'codex' && !currentProviderModel.trim()) {
+          addMessage({ type: 'error', content: t('codex.modelRequired'), timestamp: new Date() });
+          return;
+        }
         let createdSessionName = sessionSummary;
         try {
           const response = await api.providers.createSession({
@@ -1982,6 +1988,7 @@ export function useChatComposerState({
       askSideQuestionAndClear,
       attachedFiles,
       buildSendOptions,
+      currentProviderModel,
       currentSessionId,
       editingAnchorId,
       executeCommand,

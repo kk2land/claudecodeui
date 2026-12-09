@@ -82,7 +82,7 @@ test('a new browser starts Codex chats on the catalog default before the catalog
   assert.equal(result.current.currentProviderModel, 'gpt-5.6-sol');
 });
 
-test('a browser that remembered GPT-5.4 moves to the catalog default once the catalog loads', async () => {
+test('a browser that remembered GPT-5.4 shows the catalog default once loaded without rewriting the saved pair', async () => {
   localStorage.setItem('codex-model', 'gpt-5.4');
   codexCatalog = CODEX_CATALOG;
 
@@ -92,5 +92,8 @@ test('a browser that remembered GPT-5.4 moves to the catalog default once the ca
     assert.equal(result.current.providerModelCatalog.codex?.DEFAULT, 'gpt-5.6-sol');
     assert.equal(result.current.currentProviderModel, 'gpt-5.6-sol');
   });
-  assert.equal(localStorage.getItem('codex-model'), 'gpt-5.6-sol');
+  // A catalog fallback is display-only: the remembered selection survives so a
+  // transient catalog failure can restore it.
+  assert.equal(localStorage.getItem('codex-model'), 'gpt-5.4');
+  assert.equal(localStorage.getItem('provider-defaults-codex'), null);
 });

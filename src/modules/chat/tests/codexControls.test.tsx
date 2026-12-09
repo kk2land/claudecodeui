@@ -183,7 +183,7 @@ test('/compact with arguments keeps the draft and explains how to run the comman
 
 test('a compact admission preserves text typed while it was pending', async () => {
   const codex = controls({ phase: 'idle', turnId: null });
-  let acknowledge!: () => void;
+  let acknowledge!: (state: CodexSessionState | null) => void;
   vi.mocked(codex.control).mockImplementation(() => new Promise((resolve) => { acknowledge = resolve; }));
   const h = composer(codex, false);
   await act(async () => { h.result.current.setInput('/compact'); });
@@ -194,7 +194,7 @@ test('a compact admission preserves text typed while it was pending', async () =
   textarea.value = 'my next prompt';
   await act(async () => {
     h.result.current.handleInputChange({ target: textarea } as ChangeEvent<HTMLTextAreaElement>);
-    acknowledge();
+    acknowledge(null);
     await submission;
   });
   expect(h.result.current.input).toBe('my next prompt');

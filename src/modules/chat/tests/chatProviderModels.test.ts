@@ -90,7 +90,7 @@ test('a provider with no stored model falls back to its own default, not another
   );
 });
 
-test('choosing a model persists it under that provider’s key only', async () => {
+test('choosing a model persists it in that provider’s remembered pair only', async () => {
   const { result } = await renderProviderState();
   await waitFor(() => {
     assert.ok(result.current.providerModels.codex);
@@ -102,16 +102,16 @@ test('choosing a model persists it under that provider’s key only', async () =
   });
 
   assert.equal(result.current.providerModels.codex, 'codex-chosen');
-  assert.equal(localStorage.getItem('codex-model'), 'codex-chosen');
+  assert.deepEqual(JSON.parse(localStorage.getItem('provider-defaults-codex') ?? '{}').model, 'codex-chosen');
   assert.equal(
     result.current.providerModels.claude,
     claudeBefore,
     'setting one provider must not disturb another',
   );
-  assert.equal(localStorage.getItem('claude-model'), null);
+  assert.equal(localStorage.getItem('provider-defaults-claude'), null);
 });
 
-test('a native session model acknowledgement updates reasoning metadata without changing new-chat defaults', async () => {
+test('a native session model acknowledgement updates reasoning metadata; an explicit effort pick updates the pair', async () => {
   const { api } = await import('@/shared/api');
   vi.spyOn(api.providers, 'models').mockImplementation((provider) => okJson({ success: true, data: provider === 'codex' ? { models: {
     DEFAULT: 'base-model', OPTIONS: [
@@ -130,6 +130,11 @@ test('a native session model acknowledgement updates reasoning metadata without 
   assert.deepEqual(result.current.currentProviderEffortOptions.map((option) => option.value), ['ultra']);
   await act(async () => { await result.current.selectProviderEffort('codex', 'ultra', 'native-selection'); });
   assert.equal(result.current.currentProviderEffort, 'ultra');
+  // An explicit pick on the open chat updates the remembered pair after success.
+  assert.deepEqual(
+    JSON.parse(localStorage.getItem('provider-defaults-codex') ?? '{}'),
+    { model: 'next-model', effort: 'ultra' },
+  );
   assert.equal(localStorage.getItem('codex-model'), 'base-model');
   act(() => { result.current.syncSessionModel('codex', 'another-session', 'base-model'); });
   assert.equal(result.current.currentProviderModel, 'next-model');
