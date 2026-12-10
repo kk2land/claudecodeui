@@ -1,18 +1,51 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 
 import type { CodexRpcClient, CodexRpcFrame } from '@/shared/index.js';
-import { AppError, findApplicationRoot, getModuleDirectory, isCodexGoalEnabled } from '@/shared/index.js';
+import {
+  AppError,
+  findApplicationRoot,
+  getModuleDirectory,
+  isCodexGoalEnabled,
+  readObjectRecord,
+  readOptionalString,
+} from '@/shared/index.js';
+
+import {
+  codexAuthCoordinator,
+  registerCodexAuthRenewalRunner,
+} from './codex-auth-coordinator.js';
+import type {
+  CodexAuthCoordinatorLike,
+  CodexManagedChat,
+  CodexManagedWriterLease,
+} from './codex-auth-coordinator.js';
 
 type PendingRequest = {
   resolve(value: unknown): void;
   reject(error: Error): void;
   timer: ReturnType<typeof setTimeout>;
 };
+
+/**
+ * The primary's current ChatGPT credentials, read from the same auth store
+ * Codex itself manages. `refresh_token` is deliberately not part of this
+ * snapshot: a follower never forwards it.
+ */
+type FollowerCredentials = {
+  accessToken: string;
+  accountId: string;
+  lastRefresh: string | null;
+};
+
+/** Production cadence for noticing a primary-written refresh after a follower 401 exit. */
+const FOLLOWER_AUTH_POLL_MS = 5_000;
 
 // A rollout can be observed empty for a few milliseconds while Codex flushes
 // its session metadata. Only these history-reading RPCs may repeat: neither
@@ -38,6 +71,61 @@ function isEmptyRolloutMetadataError(error: unknown): boolean {
   return Boolean(match) && match![1] === match![2];
 }
 
+/**
+ * Reads the credentials the primary keeps in `$CODEX_HOME/auth.json`. Failure
+ * is a hard follower-auth failure; it never falls back to managed login. No
+ * token value is included in an error message.
+ */
+async function readFollowerCredentials(): Promise<FollowerCredentials> {
+  const home = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
+  let record: Record<string, unknown> | null;
+  try {
+    record = readObjectRecord(JSON.parse(await readFile(path.join(home, 'auth.json'), 'utf8')));
+  } catch {
+    throw new AppError('Codex follower auth is unavailable.', {
+      code: 'CODEX_FOLLOWER_AUTH_UNAVAILABLE',
+      statusCode: 503,
+    });
+  }
+  const tokens = readObjectRecord(record?.tokens) ?? {};
+  const accessToken = readOptionalString(tokens.access_token);
+  const accountId = readOptionalString(tokens.account_id);
+  if (!accessToken || !accountId) {
+    throw new AppError('Codex follower auth has no ChatGPT tokens for the selected account.', {
+      code: 'CODEX_FOLLOWER_AUTH_UNAVAILABLE',
+      statusCode: 503,
+    });
+  }
+  const rawLastRefresh = record?.last_refresh;
+  const lastRefresh = typeof rawLastRefresh === 'string' && rawLastRefresh.length > 0 ? rawLastRefresh : null;
+  return { accessToken, accountId, lastRefresh };
+}
+
+/**
+ * True only when the primary wrote a nonempty `last_refresh` for the same
+ * account that differs from the child's snapshot. An absent old timestamp is
+ * allowed; an access-token change alone is not evidence of a refresh.
+ */
+function hasNewerFollowerCredentials(next: FollowerCredentials, previous: FollowerCredentials): boolean {
+  return next.accountId === previous.accountId
+    && next.lastRefresh !== null
+    && next.lastRefresh !== previous.lastRefresh;
+}
+
+/**
+ * Best-effort fallback when stderr survives. Only an app-server line that
+ * names both a 401 and an auth/token/credential/login failure can schedule a
+ * follower restart; tool and MCP lines are excluded so their own 401s cannot
+ * look like Codex auth loss. The structured refresh request is the primary
+ * signal and is tracked separately.
+ */
+function isFollowerAuthExit(stderr: string): boolean {
+  return stderr.split('\n').some((line) =>
+    /\b401\b/.test(line)
+    && /\b(?:unauthorized|auth|token|credential|login)\b/i.test(line)
+    && !/\b(?:tool|mcp)\b/i.test(line));
+}
+
 /** Providers' runtime and fork adapter share this lazy, bidirectional stdio connection. */
 export class CodexAppServerTransport implements CodexRpcClient {
   private child: ChildProcessWithoutNullStreams | null = null;
@@ -51,7 +139,8 @@ export class CodexAppServerTransport implements CodexRpcClient {
   private stderr = '';
   private closed = false;
   private stopping: Promise<void> | null = null;
-  // Keep a timed-out SIGTERM target blocked until its exit is confirmed.
+  // Keep a timed-out stop target (or a detached child awaiting exit) blocked
+  // until its exit is confirmed.
   private stopTarget: ChildProcessWithoutNullStreams | null = null;
   private launcherPath: string | null = null;
   private cliVersion: string | null = null;
@@ -59,12 +148,52 @@ export class CodexAppServerTransport implements CodexRpcClient {
   // that child exits. Logical Worker ownership is independent of this value.
   private connectionInstanceId: string | null = null;
   private workerMcpUrl: string | null = null;
+  /**
+   * Auth role frozen for the current child. Production chooses it when the
+   * child starts: the shared auth coordinator grants the single managed writer
+   * slot, otherwise the child is a standby follower. It never changes while a
+   * child lives, so a mid-life election cannot turn an ephemeral child managed.
+   */
+  private readonly childModes = new WeakMap<ChildProcessWithoutNullStreams, 'managed' | 'follower'>();
+  private readonly authCoordinator: CodexAuthCoordinatorLike | null;
+  private managedChatRegistration: CodexManagedChat | null = null;
+  /**
+   * Real exit barriers for every live child this transport started. A stream
+   * EPIPE clears `child` early, so shutdown still needs the process identity
+   * and a barrier that resolves only when that process exits.
+   */
+  private readonly childExitBarriers = new Map<ChildProcessWithoutNullStreams, Promise<void>>();
+  /** Credentials injected into the current child; never contains a refresh token. */
+  private followerCredentials: FollowerCredentials | null = null;
+  private followerAuthPoll: ReturnType<typeof setTimeout> | null = null;
+  /** Child whose structured unauthorized refresh most recently failed. */
+  private followerAuthFailureChild: ChildProcessWithoutNullStreams | null = null;
+  /**
+   * Incremented by demand, stop and close so a start awaiting the coordinator's
+   * writer election cannot spawn after invalidation, and a detached child's
+   * later exit cannot revive a superseded auth recovery.
+   */
+  private startGeneration = 0;
 
   constructor(private readonly options: {
     spawn?: () => ChildProcessWithoutNullStreams;
     timeoutMs?: number;
     stopTimeoutMs?: number;
-  } = {}) {}
+    /** Explicit transport mode; production otherwise elects through the auth coordinator. */
+    authMode?: 'managed' | 'follower';
+    /** Test seam for the follower 401 restart poll; production uses 5 seconds. */
+    authRefreshPollMs?: number;
+    /** Explicit coordinator for tests; production uses the shared singleton. */
+    authCoordinator?: CodexAuthCoordinatorLike;
+    /** Short-lived renewal transports must not register as live chat connections. */
+    forAuthRenewal?: boolean;
+  } = {}) {
+    // A custom spawn is an isolated test seam and stays managed unless the
+    // caller supplies a coordinator explicitly. Production has no spawn seam.
+    this.authCoordinator = options.authMode || options.forAuthRenewal || (options.spawn && !options.authCoordinator)
+      ? null
+      : options.authCoordinator ?? codexAuthCoordinator;
+  }
 
   /** Providers' composition boundary supplies the disabled Worker declaration before lazy startup. */
   setWorkerMcpUrl(url: string | null): void {
@@ -192,6 +321,10 @@ export class CodexAppServerTransport implements CodexRpcClient {
     if (this.closed) return Promise.reject(new Error('Codex app-server is shutting down.'));
     if (this.isStopping) return Promise.reject(new AppError('Codex app-server is stopping.', { code: 'CODEX_APP_SERVER_STOPPING', statusCode: 409 }));
     if (this.ready) return this.ready;
+    this.startGeneration++;
+    // A real caller demand starting a child supersedes a pending post-401 poll,
+    // even while the auth file timestamp is unchanged.
+    this.cancelFollowerAuthPoll();
     const ready = this.start();
     this.ready = ready;
     void ready.catch(() => { if (this.ready === ready) this.ready = null; });
@@ -201,30 +334,59 @@ export class CodexAppServerTransport implements CodexRpcClient {
   private async start(): Promise<void> {
     this.ensureInstanceId();
     const require = createRequire(import.meta.url);
-    let child: ChildProcessWithoutNullStreams;
-    if (this.options.spawn) {
-      child = this.options.spawn();
-    } else {
-      this.readBundledIdentity();
-      if (!this.launcherPath || !this.cliVersion) {
-        throw new AppError('The bundled Codex CLI is not installed.', { code: 'CODEX_APP_SERVER_UNAVAILABLE', statusCode: 503 });
+    const generation = this.startGeneration;
+    let lease: CodexManagedWriterLease | null = null;
+    let mode: 'managed' | 'follower' = 'managed';
+    if (this.options.authMode) {
+      mode = this.options.authMode;
+    } else if (this.authCoordinator) {
+      // Election is synchronous with respect to this spawn: either this child
+      // takes the one managed writer slot and its SQLite transaction, or it is
+      // born a standby follower. The role is frozen for the child's lifetime.
+      lease = await this.authCoordinator.reserveManagedWriter();
+      if (generation !== this.startGeneration || this.closed || this.isStopping) {
+        lease?.release();
+        throw this.closed
+          ? new Error('Codex app-server is shutting down.')
+          : new AppError('Codex app-server is stopping.', { code: 'CODEX_APP_SERVER_STOPPING', statusCode: 409 });
       }
-      const launcher = this.launcherPath;
-      // This private connection owns every subscription. Release unsubscribed
-      // threads promptly so SDK compatibility can resume their latest rollout.
-      child = spawn(process.execPath, [launcher, 'app-server', '--listen', 'stdio://', '-c', 'thread_unload_delay_secs=0',
-        '-c', `features.goals=${isCodexGoalEnabled()}`,
-        // A complete, disabled transport also makes prediction-only overrides
-        // valid when config.toml has no Worker entry. Owner tokens stay per thread.
-        ...(this.workerMcpUrl ? ['-c', `mcp_servers.cloudcli_workers.url=${JSON.stringify(this.workerMcpUrl)}`,
-          '-c', 'mcp_servers.cloudcli_workers.enabled=false'] : [])], {
-        env: process.env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
+      mode = lease ? 'managed' : 'follower';
     }
+    const follower = mode === 'follower';
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      if (this.options.spawn) {
+        child = this.options.spawn();
+      } else {
+        this.readBundledIdentity();
+        if (!this.launcherPath || !this.cliVersion) {
+          throw new AppError('The bundled Codex CLI is not installed.', { code: 'CODEX_APP_SERVER_UNAVAILABLE', statusCode: 503 });
+        }
+        const launcher = this.launcherPath;
+        // This private connection owns every subscription. Release unsubscribed
+        // threads promptly so SDK compatibility can resume their latest rollout.
+        child = spawn(process.execPath, [launcher, 'app-server', '--listen', 'stdio://', '-c', 'thread_unload_delay_secs=0',
+          '-c', `features.goals=${isCodexGoalEnabled()}`,
+          // The follower never reads or writes managed credentials. This keeps
+          // the injected tokens in the child's memory for its lifetime.
+          ...(follower ? ['-c', 'cli_auth_credentials_store="ephemeral"'] : []),
+          // A complete, disabled transport also makes prediction-only overrides
+          // valid when config.toml has no Worker entry. Owner tokens stay per thread.
+          ...(this.workerMcpUrl ? ['-c', `mcp_servers.cloudcli_workers.url=${JSON.stringify(this.workerMcpUrl)}`,
+            '-c', 'mcp_servers.cloudcli_workers.enabled=false'] : [])], {
+          env: process.env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+      }
+    } catch (error) {
+      lease?.release();
+      throw error;
+    }
+    this.childModes.set(child, mode);
     this.child = child;
     this.startedAt = child.pid != null ? Date.now() : null;
     this.stderr = '';
+    let childStderr = '';
     const reader = createInterface({ input: child.stdout });
     reader.on('line', (line) => {
       if (this.child !== child || !line.trim()) return;
@@ -236,11 +398,59 @@ export class CodexAppServerTransport implements CodexRpcClient {
         // Ignore banners without treating stderr or non-JSON stdout as RPC replies.
       }
     });
-    child.stderr.on('data', (chunk) => { this.stderr = (this.stderr + String(chunk)).slice(-2000); });
+    child.stderr.on('data', (chunk) => {
+      childStderr = (childStderr + String(chunk)).slice(-2000);
+      if (this.child === child) this.stderr = childStderr;
+    });
+    let managedRegistration: CodexManagedChat | null = null;
+    let leaseReleased = false;
+    const releaseLease = () => {
+      if (leaseReleased) return;
+      leaseReleased = true;
+      lease?.release();
+    };
+    // The shared transaction is released only on the real exit barrier, never
+    // on an EPIPE or other stream failure that precedes it.
+    child.once('exit', () => {
+      releaseLease();
+      if (managedRegistration && this.managedChatRegistration === managedRegistration) {
+        this.managedChatRegistration = null;
+        this.authCoordinator?.registerManagedChat(null);
+      }
+    });
+    // A child that failed to spawn has no pid: error/close evidence is its
+    // real exit barrier, so the writer slot cannot leak forever.
+    const releaseAfterSpawnFailure = () => { if (child.pid == null) releaseLease(); };
+    child.once('error', releaseAfterSpawnFailure);
+    let resolveExit!: () => void;
+    const barrier = new Promise<void>((resolve) => { resolveExit = resolve; });
+    this.childExitBarriers.set(child, barrier);
+    const onExit = () => {
+      this.childExitBarriers.delete(child);
+      resolveExit();
+    };
+    child.once('exit', onExit);
+    child.once('close', onExit);
+    // A stream failure detaches the child from new RPC traffic, but the process
+    // may still be alive. Keep its credentials and auth evidence for the real
+    // exit without re-emitting onExit or replaying pending requests.
+    let detachedFollower: {
+      credentials: FollowerCredentials;
+      authFailure: boolean;
+      generation: number;
+    } | null = null;
     const fail = (error: Error, exited = false) => {
       if (this.child !== child) return;
       // Pipe errors during SIGTERM are not proof that the process has exited.
       if (this.stopTarget === child && !exited) return;
+      const followerChild = this.childModes.get(child) === 'follower';
+      if (!exited && followerChild && this.followerCredentials) {
+        detachedFollower = {
+          credentials: this.followerCredentials,
+          authFailure: this.followerAuthFailureChild === child,
+          generation: this.startGeneration,
+        };
+      }
       reader.close();
       // A broken pipe does not prove the child has exited; release the process too.
       if (!exited && !child.killed) child.kill('SIGTERM');
@@ -252,6 +462,12 @@ export class CodexAppServerTransport implements CodexRpcClient {
       // survives this transport; listeners still receive the exited identity.
       const instanceId = this.connectionInstanceId;
       this.connectionInstanceId = null;
+      this.followerCredentials = null;
+      this.followerAuthFailureChild = null;
+      if (this.managedChatRegistration) {
+        this.managedChatRegistration = null;
+        this.authCoordinator?.registerManagedChat(null);
+      }
       for (const entry of this.pending.values()) {
         clearTimeout(entry.timer);
         entry.reject(error);
@@ -260,10 +476,25 @@ export class CodexAppServerTransport implements CodexRpcClient {
       for (const listener of this.exits) listener(error, instanceId ?? undefined);
     };
     child.on('error', fail);
-    child.on('exit', (code, signal) => fail(this.stopTarget === child
-      ? new AppError('Codex app-server was stopped.', { code: 'CODEX_APP_SERVER_STOPPED', statusCode: 409 })
-      : code === 0 ? new AppError('Codex app-server exited normally.', { code: 'CODEX_APP_SERVER_CLEAN_EXIT', statusCode: 503 })
-      : new Error(`Codex app-server exited (${code ?? signal}). ${this.stderr.trim().split('\n').at(-1) ?? ''}`), true));
+    child.on('exit', (code, signal) => {
+      const stopped = this.stopTarget === child;
+      const current = this.child === child;
+      const credentials = detachedFollower?.credentials ?? (current ? this.followerCredentials : null);
+      const authFailure = detachedFollower?.authFailure
+        || (current && this.followerAuthFailureChild === child)
+        || isFollowerAuthExit(childStderr);
+      const recoveryGeneration = detachedFollower?.generation ?? this.startGeneration;
+      fail(stopped
+        ? new AppError('Codex app-server was stopped.', { code: 'CODEX_APP_SERVER_STOPPED', statusCode: 409 })
+        : code === 0 ? new AppError('Codex app-server exited normally.', { code: 'CODEX_APP_SERVER_CLEAN_EXIT', statusCode: 503 })
+        : new Error(`Codex app-server exited (${code ?? signal}). ${childStderr.trim().split('\n').at(-1) ?? ''}`),
+        true);
+      if (this.stopTarget === child) this.stopTarget = null;
+      if (mode === 'follower' && code !== 0 && !stopped && !this.closed && !this.isStopping
+        && credentials && !this.child && recoveryGeneration === this.startGeneration && authFailure) {
+        this.scheduleFollowerAuthRestart(credentials);
+      }
+    });
     child.stdin.on('error', fail);
     child.stdout.on('error', fail);
     child.stderr.on('error', () => {});
@@ -280,10 +511,69 @@ export class CodexAppServerTransport implements CodexRpcClient {
       // apart from an internal/alpha identity.
       this.cliVersion = initialized?.userAgent?.match(/^[^/\s]+\/([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)/)?.[1] ?? this.cliVersion;
       await this.write({ method: 'initialized', params: {} }, child);
+      if (follower) await this.authorizeFollower(child);
+      if (mode === 'managed' && this.authCoordinator && this.child === child) {
+        // Idle renewal reuses this live managed connection instead of spawning
+        // a second managed writer. `call` never starts or reopens a child, and
+        // the connection guard keeps a stale registration from using a later one.
+        const registration: CodexManagedChat = {
+          request: <T,>(method: string, params?: unknown) => this.isCurrentConnection(child)
+            ? this.call(method, params) as Promise<T>
+            : Promise.reject<T>(new Error('Codex app-server connection changed during auth renewal.')),
+        };
+        managedRegistration = registration;
+        this.managedChatRegistration = registration;
+        this.authCoordinator.registerManagedChat(registration);
+      }
     } catch (error) {
-      if (this.child === child && this.stopTarget !== child && !child.killed) child.kill('SIGTERM');
+      // Keep this child owned until it actually exits. Reusing the stopTarget
+      // fence blocks a later request from spawning and overwriting `this.child`
+      // while the SIGTERM drain is in flight; fail() clears it on the real exit.
+      if (this.child === child && this.stopTarget !== child) {
+        this.stopTarget = child;
+        if (!child.killed) child.kill('SIGTERM');
+      }
       throw error;
     }
+  }
+
+  /**
+   * Injects the primary's short-lived access token after `initialized` and
+   * before any caller request can run. The response type is checked because a
+   * failed login must fail the connection rather than silently continue with
+   * managed auth.
+   */
+  private async authorizeFollower(child: ChildProcessWithoutNullStreams): Promise<void> {
+    const credentials = await readFollowerCredentials();
+    if (this.child !== child) throw new Error('Codex app-server connection changed during follower auth.');
+    let response: { type?: unknown } | undefined;
+    try {
+      response = await this.call('account/login/start', {
+        type: 'chatgptAuthTokens',
+        accessToken: credentials.accessToken,
+        chatgptAccountId: credentials.accountId,
+      }) as { type?: unknown } | undefined;
+    } catch (error) {
+      // Only an actual server-side login rejection may be rewritten. Lifecycle
+      // and transport failures (stop, timeout, clean exit, close) must surface
+      // unchanged so callers can distinguish them from auth rejection.
+      if (error instanceof AppError && error.code === 'CODEX_APP_SERVER_REJECTED') {
+        // Never propagate an app-server message that could echo token material.
+        throw new AppError('Codex did not accept the follower auth tokens.', {
+          code: 'CODEX_FOLLOWER_AUTH_FAILED',
+          statusCode: 502,
+        });
+      }
+      throw error;
+    }
+    if (response?.type !== 'chatgptAuthTokens') {
+      throw new AppError('Codex did not accept the follower auth tokens.', {
+        code: 'CODEX_FOLLOWER_AUTH_FAILED',
+        statusCode: 502,
+      });
+    }
+    if (this.child !== child) throw new Error('Codex app-server connection changed during follower auth.');
+    this.followerCredentials = credentials;
   }
 
   private call(method: string, params?: unknown): Promise<unknown> {
@@ -325,7 +615,12 @@ export class CodexAppServerTransport implements CodexRpcClient {
   private receive(frame: CodexRpcFrame, child: ChildProcessWithoutNullStreams): void {
     if (frame.method) {
       if (frame.id !== undefined) {
-        const handler = this.requests.values().next().value;
+        // The follower owns this one Codex-native auth signal. In managed mode
+        // it keeps flowing to the runtime's existing unsupported-request path.
+        const handler = this.child === child && this.childModes.get(child) === 'follower'
+          && frame.method === 'account/chatgptAuthTokens/refresh'
+          ? (request: CodexRpcFrame) => this.refreshFollowerAuth(request, child)
+          : this.requests.values().next().value;
         void (handler ? handler(frame) : Promise.reject(new Error(`Unsupported request: ${frame.method}`)))
           .then((result) => this.write({ id: frame.id, result }, child))
           .catch((error: Error) => this.write({ id: frame.id, error: { code: -32603, message: error.message } }, child).catch(() => {}));
@@ -353,48 +648,163 @@ export class CodexAppServerTransport implements CodexRpcClient {
 
   async close(): Promise<void> {
     this.closed = true;
-    const child = this.child;
-    if (!child) return;
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => { child.kill('SIGKILL'); }, 2000);
-      child.once('exit', () => { clearTimeout(timer); resolve(); });
-      child.kill('SIGTERM');
-    });
+    this.startGeneration++;
+    this.cancelFollowerAuthPoll();
+    const children = [...this.childExitBarriers.entries()];
+    await Promise.all(children.map(async ([child, exited]) => {
+      const alive = () => this.childExitBarriers.has(child)
+        && child.exitCode == null && child.signalCode == null;
+      // Let a deployed proxy finish its own SIGTERM cleanup before escalating.
+      const timer = setTimeout(() => {
+        if (alive()) child.kill('SIGKILL');
+      }, this.options.stopTimeoutMs ?? 5_000);
+      try {
+        if (alive() && !child.killed) child.kill('SIGTERM');
+      } catch {
+        // A concurrent exit is handled by the barrier above.
+      }
+      try {
+        await exited;
+      } finally {
+        clearTimeout(timer);
+      }
+    }));
   }
 
   /** The runtime router stops the managed PID without eagerly launching a replacement. */
   async stop(): Promise<void> {
+    this.cancelFollowerAuthPoll();
+    this.startGeneration++;
     if (this.stopping) return this.stopping;
     const child = this.child;
-    if (!child) return;
-    this.stopTarget = child;
+    const barriers = [...this.childExitBarriers.values()];
+    if (!barriers.length) return;
+    // Only the current child gets SIGTERM here. A detached old child was
+    // already signalled by fail() and close() owns any SIGKILL escalation.
+    const target = child ?? [...this.childExitBarriers.keys()][0]!;
+    this.stopTarget = target;
     const stopping = new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout>;
       const cleanup = () => {
         clearTimeout(timer);
-        child.off('exit', onExit);
-        child.off('error', onError);
+        child?.off('error', onError);
       };
-      const onExit = () => { cleanup(); resolve(); };
-      const onError = (error: Error) => {
+      const failStop = (error: Error) => {
+        if (settled) return;
+        settled = true;
         cleanup();
-        if (!child.killed && this.stopTarget === child) this.stopTarget = null;
+        if (!child?.killed && this.stopTarget === target) this.stopTarget = null;
         reject(error);
       };
-      const timer = setTimeout(() => {
+      const onError = (error: Error) => failStop(error);
+      const onExited = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
         cleanup();
         reject(new AppError('Codex app-server has not exited after SIGTERM. Retry stopping it.', { code: 'CODEX_APP_SERVER_STOP_TIMEOUT', statusCode: 504 }));
       }, this.options.stopTimeoutMs ?? 5000);
-      child.once('exit', onExit);
-      child.once('error', onError);
-      try {
-        if (!child.kill('SIGTERM')) onError(new Error('Could not send SIGTERM to Codex app-server.'));
-      } catch (error) {
-        onError(error instanceof Error ? error : new Error(String(error)));
+      child?.once('error', onError);
+      void Promise.all(barriers).then(onExited, onExited);
+      if (child) {
+        try {
+          if (!child.kill('SIGTERM')) failStop(new Error('Could not send SIGTERM to Codex app-server.'));
+        } catch (error) {
+          failStop(error instanceof Error ? error : new Error(String(error)));
+        }
       }
     });
     this.stopping = stopping;
     try { await stopping; }
     finally { if (this.stopping === stopping) this.stopping = null; }
+  }
+
+  /**
+   * Handles Codex's structured external-auth 401. If the primary already wrote
+   * a newer same-account token, return it so the live child can continue; else
+   * reject the RPC and let Codex fail that turn. The child is never killed and
+   * no exit polling starts while it is alive.
+   */
+  private async refreshFollowerAuth(frame: CodexRpcFrame, child: ChildProcessWithoutNullStreams): Promise<unknown> {
+    const params = readObjectRecord(frame.params) ?? {};
+    if (params.reason !== 'unauthorized') {
+      throw new Error('Unsupported Codex auth refresh request.');
+    }
+    try {
+      const previous = this.followerCredentials;
+      if (!previous) throw new Error('Codex follower auth is not initialized.');
+      const previousAccountId = readOptionalString(params.previousAccountId);
+      if (previousAccountId && previousAccountId !== previous.accountId) {
+        throw new Error('Codex follower auth account does not match the requested account.');
+      }
+      const next = await readFollowerCredentials();
+      if (!this.isCurrentConnection(child)) {
+        throw new Error('Codex app-server connection changed during follower auth.');
+      }
+      if (next.accountId !== previous.accountId) {
+        throw new Error('Codex follower auth belongs to another account.');
+      }
+      if (!hasNewerFollowerCredentials(next, previous)) {
+        throw new Error('Codex follower auth has no refreshed token yet.');
+      }
+      // Replacing the snapshot clears the old failure state, so a later callback
+      // is judged against the token actually handed to this child.
+      this.followerCredentials = next;
+      this.followerAuthFailureChild = null;
+      return { accessToken: next.accessToken, chatgptAccountId: next.accountId };
+    } catch (error) {
+      if (this.child === child) this.followerAuthFailureChild = child;
+      throw error;
+    }
+  }
+
+  /** Starts the single unref'd timer that watches for a primary-written refresh. */
+  private scheduleFollowerAuthRestart(previous: FollowerCredentials): void {
+    if (this.followerAuthPoll || this.closed || this.isStopping) return;
+    const timer = setTimeout(() => {
+      void this.checkFollowerAuthRefresh(previous, timer);
+    }, this.options.authRefreshPollMs ?? FOLLOWER_AUTH_POLL_MS);
+    timer.unref?.();
+    this.followerAuthPoll = timer;
+  }
+
+  /**
+   * Polls the same auth file once. A newer snapshot starts exactly one child
+   * through the shared launch promise; otherwise the timer re-arms. The timer
+   * identity remains set across the read so stop/close/demand can cancel it.
+   */
+  private async checkFollowerAuthRefresh(
+    previous: FollowerCredentials,
+    timer: ReturnType<typeof setTimeout>,
+  ): Promise<void> {
+    if (this.followerAuthPoll !== timer || this.closed || this.isStopping || this.child) return;
+    let next: FollowerCredentials | null = null;
+    try {
+      next = await readFollowerCredentials();
+    } catch {
+      // A temporarily missing or partial file is not a launch signal.
+    }
+    if (this.followerAuthPoll !== timer || this.closed || this.isStopping || this.child) return;
+    if (next && hasNewerFollowerCredentials(next, previous)) {
+      // `ensureReady` owns the single launch promise and cancels this poll.
+      this.cancelFollowerAuthPoll();
+      void this.ensureReady().catch(() => {});
+      return;
+    }
+    this.followerAuthPoll = null;
+    this.scheduleFollowerAuthRestart(previous);
+  }
+
+  private cancelFollowerAuthPoll(): void {
+    if (!this.followerAuthPoll) return;
+    clearTimeout(this.followerAuthPoll);
+    this.followerAuthPoll = null;
   }
 }
 
@@ -405,3 +815,15 @@ export class CodexAppServerTransport implements CodexRpcClient {
  * service.
  */
 export const codexAppServerTransport = new CodexAppServerTransport();
+
+// Idle renewal runs a short-lived managed auth-only transport inside the
+// coordinator's already-held transaction. Registration only stores a function;
+// no filesystem access or timer starts on import.
+registerCodexAuthRenewalRunner(async () => {
+  const transport = new CodexAppServerTransport({ authMode: 'managed', forAuthRenewal: true });
+  try {
+    await transport.request('account/read', { refreshToken: true });
+  } finally {
+    await transport.close();
+  }
+});

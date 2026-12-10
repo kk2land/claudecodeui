@@ -61,12 +61,15 @@ test('bundled app-server supplies Worker MCP without config.toml entries and iso
   // executable, so keep that same app-server command line: the caller env,
   // stdio pipes and the disabled Worker declaration this smoke asserts.
   const binary = process.env.CLOUDCLI_CODEX_TEST_BINARY;
-  const client = new CodexAppServerTransport(binary ? { spawn: () => spawn(binary, [
-    'app-server', '--listen', 'stdio://', '-c', 'thread_unload_delay_secs=0',
-    '-c', `features.goals=${isCodexGoalEnabled()}`,
-    '-c', `mcp_servers.cloudcli_workers.url=${JSON.stringify(url)}`,
-    '-c', 'mcp_servers.cloudcli_workers.enabled=false',
-  ], { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] }) } : undefined);
+  const client = new CodexAppServerTransport({
+    authMode: 'managed',
+    spawn: binary ? () => spawn(binary, [
+      'app-server', '--listen', 'stdio://', '-c', 'thread_unload_delay_secs=0',
+      '-c', `features.goals=${isCodexGoalEnabled()}`,
+      '-c', `mcp_servers.cloudcli_workers.url=${JSON.stringify(url)}`,
+      '-c', 'mcp_servers.cloudcli_workers.enabled=false',
+    ], { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] }) : undefined,
+  });
   client.setWorkerMcpUrl(url);
   const completed = new Set<string>();
   client.onNotification((frame) => {

@@ -1,5 +1,6 @@
 import type { CodexWorkerBridge, StageLogBridge } from '@/shared/index.js';
 
+import { codexAuthCoordinator } from './list/codex/codex-auth-coordinator.js';
 import { codexAppServerRuntime } from './list/codex/codex-app-server.runtime.js';
 import { codexAppServerTransport } from './list/codex/codex-app-server.transport.js';
 import { codexRuntime } from './list/codex/codex-runtime.provider.js';
@@ -39,6 +40,26 @@ export { resolveCodexCommandLine } from './list/codex/codex-cli.js';
 
 export { initializeSessionsWatcher } from './services/sessions-watcher.service.js';
 export { closeSessionsWatcher } from './services/sessions-watcher.service.js';
+
+// startCodexAuthCoordination: server bootstrap calls this from the real listen
+// callback ahead of its first await so shared-auth election starts immediately.
+export function startCodexAuthCoordination(): void {
+  void codexAuthCoordinator.start().catch((error) => {
+    console.warn('[Codex auth] Startup coordination failed.', error instanceof Error ? error.message : String(error));
+  });
+}
+
+// closeCodexAuthCoordination: shutdown calls this after provider runtimes have
+// closed, so managed writers have exited before the SQLite lock is released.
+export async function closeCodexAuthCoordination(): Promise<void> {
+  await codexAuthCoordinator.close();
+}
+
+// quiesceCodexAuthCoordination: shutdown calls this before provider runtimes
+// close, so the cadence starts no new election or renewal during teardown.
+export async function quiesceCodexAuthCoordination(): Promise<void> {
+  await codexAuthCoordinator.quiesce();
+}
 
 
 // setCodexWorkerBridge: used by the server composition root to inject Worker

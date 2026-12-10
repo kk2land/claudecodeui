@@ -59,7 +59,7 @@ test('production spawn preserves Goals flags and supplies a disabled Worker tran
       const h = fakeProcess();
       const spawn = t.mock.method(childProcess, 'spawn', () => h.child);
       syncBuiltinESMExports();
-      const transport = new CodexAppServerTransport({ timeoutMs: 100 });
+      const transport = new CodexAppServerTransport({ timeoutMs: 100, authMode: 'managed' });
       transport.setWorkerMcpUrl('http://127.0.0.1:3001/api/worker-mcp');
       h.onFrame((frame) => { if (frame.id !== undefined) h.reply({ id: frame.id, result: {} }); });
       try {

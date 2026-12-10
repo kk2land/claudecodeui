@@ -308,6 +308,48 @@ Settings → Agents → Codex → **Account** then shows the signed-in account's
 
 If the app-server exits or a refresh fails, the last values are kept and marked out of date rather than reset to a full quota; refreshing restores current values. An account change clears the cache so one account's quota can never appear under another. The feature is off by default, never polls, and does not keep the app-server alive.
 
+That variable controls the quota card only. Auth roles are coordinated across
+CloudCLI processes instead: every chat app-server that resolves the same
+canonical `$CODEX_HOME/auth.json` (falling back to `~/.codex`, following
+directory and file symlinks even when the shared target does not exist yet)
+competes for one SQLite writer lock under
+`<system-user-home>/.cloudcli/locks/codex-auth/<sha256>.sqlite`. The process
+that wins the `BEGIN IMMEDIATE` election is the single **manager** for the
+lifetime of that CloudCLI process, not merely while one child runs. A second,
+in-process managed-writer slot still allows only one managed app-server at a
+time; releasing that slot does not release leadership. The manager proactively
+renews the access JWT through `account/read {refreshToken: true}` when the
+token is within five minutes of expiry, even with no chat open, but an idle
+fresh, missing, or non-ChatGPT auth file also keeps leadership. When the owner
+process exits or shuts down gracefully, a standby automatically takes over on
+the next cadence with no chat demand. If the effective system user home cannot
+be resolved, the process stays non-managed rather than locking under a
+workspace `HOME`.
+
+Every other process is a **standby follower**. Its private app-server starts
+with `cli_auth_credentials_store="ephemeral"`, reads the manager-written
+`access_token` and `account_id`, and injects them with
+`account/login/start` before the first chat request; it never forwards the
+refresh token, writes credentials, or falls back to managed login. A missing or
+unusable auth file is an explicit error. Followers answer Codex's live
+`account/chatgptAuthTokens/refresh` request only with a newer same-account
+token, and after an abnormal auth exit restart one idle child only once
+`auth.json` has a nonempty `last_refresh` different from that child's snapshot.
+Turns are never replayed. Auth mode is frozen per child, so a healthy live
+chat is not restarted merely because an election is won.
+
+For a coordinated rollout, upgrade every instance sharing that auth file before
+relying on the lock; an older uncoordinated instance can still write
+concurrently. A graceful service shutdown stops new elections and renewals and
+waits for chat and temporary managed writers to actually exit before releasing
+SQLite, including after a stream error while the process is still draining.
+If the host is killed abruptly (for example `SIGKILL`), SQLite releases the
+transaction immediately while a deployed proxy may still be draining. This
+coordination covers CloudCLI's chat app-servers only: SDK runs and independent
+Worker auth stay outside this lock scope. Chat app-servers on API-only or
+missing-auth installs still participate in the election, so they never become
+a duplicate managed writer.
+
 ### Removed DeepSeek Harness provider
 
 The `dsh` chat provider is gone: it is no longer registered, so it cannot be
