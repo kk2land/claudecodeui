@@ -155,15 +155,6 @@ function readMessageTime(m: NormalizedMessage): number | null {
   return Number.isFinite(time) ? time : null;
 }
 
-function compareMessagesChronologically(a: NormalizedMessage, b: NormalizedMessage): number {
-  const timeA = readMessageTime(a) ?? 0;
-  const timeB = readMessageTime(b) ?? 0;
-  if (timeA !== timeB) {
-    return timeA - timeB;
-  }
-  return 0;
-}
-
 /**
  * The time a row sorts by, which is its own except for one case.
  *
@@ -184,6 +175,38 @@ function readSortTime(message: NormalizedMessage, replacementFloor: number): num
 }
 
 /**
+ * Sort time for each live row in the merged view.
+ *
+ * Live rows arrive in transcript order, but their clocks do not share a
+ * domain: the optimistic prompt is stamped by the browser, while Codex
+ * commentary is stamped by the server. Each live row sorts at or after the
+ * live row before it so a later item never jumps ahead of its prompt just
+ * because the server clock is behind the browser.
+ */
+function buildLiveSortTimes(
+  liveMessages: NormalizedMessage[],
+  replacementFloor: number,
+): Map<NormalizedMessage, number> {
+  const sortTimeByLiveRow = new Map<NormalizedMessage, number>();
+  let previousLiveSortTime = 0;
+  for (const message of liveMessages) {
+    previousLiveSortTime = Math.max(
+      previousLiveSortTime,
+      readSortTime(message, replacementFloor),
+    );
+    sortTimeByLiveRow.set(message, previousLiveSortTime);
+  }
+  return sortTimeByLiveRow;
+}
+
+function newestServerTime(serverMessages: NormalizedMessage[]): number {
+  return serverMessages.reduce(
+    (newest, message) => Math.max(newest, readMessageTime(message) ?? 0),
+    0,
+  );
+}
+
+/**
  * Count how many user turns precede `message` in a chronologically merged view
  * of server + realtime rows. Used to match a realtime row to the correct turn
  * on disk when several turns share identical assistant text.
@@ -193,20 +216,25 @@ function getUserTurnOrdinalBefore(
   serverMessages: NormalizedMessage[],
   realtimeMessages: NormalizedMessage[],
 ): number {
-  const messageTime = readMessageTime(message);
+  const replacementFloor = newestServerTime(serverMessages);
+  const sortTimeByLiveRow = buildLiveSortTimes(
+    realtimeMessages,
+    replacementFloor,
+  );
+  const sortTime = (candidate: NormalizedMessage) => (
+    sortTimeByLiveRow.get(candidate) ?? readSortTime(candidate, replacementFloor)
+  );
+  const messageSortTime = sortTime(message);
   let userCount = 0;
 
-  for (const candidate of [...serverMessages, ...realtimeMessages].sort(compareMessagesChronologically)) {
+  for (const candidate of [...serverMessages, ...realtimeMessages].sort(
+    (a, b) => sortTime(a) - sortTime(b),
+  )) {
     if (candidate.id === message.id) {
       break;
     }
 
-    const candidateTime = readMessageTime(candidate);
-    if (
-      messageTime !== null
-      && candidateTime !== null
-      && candidateTime > messageTime
-    ) {
+    if (sortTime(candidate) > messageSortTime) {
       break;
     }
 
@@ -351,7 +379,11 @@ function pruneRealtimeSupersededByServer(
     }
 
     if (message.kind === 'stream_delta' || message.id === `__streaming_${message.sessionId}`) {
-      if (isAssistantTextEchoedInSameTurnOnServer(message, serverMessages, realtimeMessages)) {
+      if (isAssistantTextEchoedInSameTurnOnServer(
+        message,
+        serverMessages,
+        reconciledRealtimeMessages,
+      )) {
         return false;
       }
       return true;
@@ -363,7 +395,7 @@ function pruneRealtimeSupersededByServer(
       if (isAssistantTextEchoedInSameTurnOnServer(
         message,
         serverMessages,
-        realtimeMessages,
+        reconciledRealtimeMessages,
         message.id.startsWith(PROVISIONAL_TEXT_ROW_ID_PREFIX),
       )) {
         return false;
@@ -494,13 +526,14 @@ function computeMerged(
   // piling up at the bottom after every refresh. Sorting is stable and the
   // live rows come second, so a replacement that ties with the newest server
   // row still lands after it.
-  const newestServerTime = server.reduce(
-    (newest, message) => Math.max(newest, readMessageTime(message) ?? 0),
-    0,
-  );
+  const replacementFloor = newestServerTime(server);
+  const sortTimeByLiveRow = buildLiveSortTimes(extra, replacementFloor);
   return dedupeAdjacentAssistantEchoes(
     [...server, ...extra].sort(
-      (a, b) => readSortTime(a, newestServerTime) - readSortTime(b, newestServerTime),
+      (a, b) => (
+        (sortTimeByLiveRow.get(a) ?? readSortTime(a, replacementFloor))
+        - (sortTimeByLiveRow.get(b) ?? readSortTime(b, replacementFloor))
+      ),
     ),
   );
 }

@@ -217,6 +217,212 @@ test('a successful retry drops the earlier creation error and keeps prompt befor
   );
 });
 
+test('an existing thread keeps a later turn before its live reply across clock domains', async () => {
+  const priorUser: NormalizedMessage = {
+    id: 'prior-user',
+    sessionId: SESSION.id,
+    provider: 'codex',
+    kind: 'text',
+    role: 'user',
+    content: 'Earlier prompt',
+    timestamp: '2026-12-04T02:00:00.000Z',
+    transcriptAnchorId: 'turn-prior',
+  };
+  const priorReply: NormalizedMessage = {
+    id: 'prior-reply',
+    sessionId: SESSION.id,
+    provider: 'codex',
+    kind: 'text',
+    role: 'assistant',
+    content: 'Earlier reply',
+    timestamp: '2026-12-04T02:00:05.000Z',
+  };
+  sessionMessages.mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      data: { messages: [priorUser, priorReply], total: 2, hasMore: false },
+    }),
+  });
+
+  const { result } = renderChat();
+  await act(async () => { await result.current.store.refreshLatestFromServer(SESSION.id); });
+
+  act(() => result.current.chat.addMessage({
+    ...prompt('later-send'),
+    timestamp: new Date('2026-12-04T02:18:22.000Z'),
+  }));
+  // The native echo has its own row id and a server-clock timestamp, but it
+  // still names the composer's send id, so it must stay the same prompt row.
+  act(() => result.current.store.appendRealtime(SESSION.id, {
+    ...echo('provider-user-row'),
+    clientMessageId: 'later-send',
+    timestamp: '2026-12-04T02:18:20.900Z',
+  }));
+  // Live Codex items have no native timestamp; the server stamps them on
+  // receipt. A server clock behind the browser must not move the reply ahead
+  // of the prompt that was appended before the turn started.
+  act(() => result.current.store.appendRealtime(SESSION.id, {
+    id: 'live-commentary',
+    sessionId: SESSION.id,
+    provider: 'codex',
+    kind: 'text',
+    role: 'assistant',
+    content: 'Starting on the later turn.',
+    timestamp: '2026-12-04T02:18:21.900Z',
+  }));
+
+  assert.deepEqual(
+    result.current.store.getMessages(SESSION.id).map((message) => message.content),
+    [priorUser.content, priorReply.content, prompt('later-send').content, 'Starting on the later turn.'],
+  );
+  assert.deepEqual(
+    result.current.store.getMessages(SESSION.id).map((message) => message.id),
+    [priorUser.id, priorReply.id, 'later-send', 'live-commentary'],
+  );
+
+  const persistedUser: NormalizedMessage = {
+    ...echo('history-user-row'),
+    clientMessageId: 'later-send',
+    timestamp: '2026-12-04T02:18:21.333Z',
+    transcriptAnchorId: 'turn-later',
+  };
+  const persistedReply: NormalizedMessage = {
+    id: 'history-commentary',
+    sessionId: SESSION.id,
+    provider: 'codex',
+    kind: 'text',
+    role: 'assistant',
+    content: 'Starting on the later turn.',
+    timestamp: '2026-12-04T02:18:22.500Z',
+  };
+  sessionMessages.mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      data: {
+        messages: [priorUser, priorReply, persistedUser, persistedReply],
+        total: 4,
+        hasMore: false,
+      },
+    }),
+  });
+  await act(async () => { await result.current.store.refreshLatestFromServer(SESSION.id); });
+
+  assert.deepEqual(
+    result.current.store.getMessages(SESSION.id).map((message) => message.content),
+    [priorUser.content, priorReply.content, prompt('later-send').content, 'Starting on the later turn.'],
+  );
+  assert.deepEqual(
+    result.current.store.getMessages(SESSION.id).map((message) => message.id),
+    [priorUser.id, priorReply.id, persistedUser.id, persistedReply.id],
+  );
+});
+
+test('a stale tail refresh does not prune a live reply that repeats the prior turn', async () => {
+  const repeatedReply = 'Working on it.';
+  const priorUser: NormalizedMessage = {
+    id: 'prior-user',
+    sessionId: SESSION.id,
+    provider: 'codex',
+    kind: 'text',
+    role: 'user',
+    content: 'Earlier prompt',
+    timestamp: '2026-12-04T02:00:00.000Z',
+    transcriptAnchorId: 'turn-prior',
+  };
+  const priorReply: NormalizedMessage = {
+    id: 'prior-reply',
+    sessionId: SESSION.id,
+    provider: 'codex',
+    kind: 'text',
+    role: 'assistant',
+    content: repeatedReply,
+    timestamp: '2026-12-04T02:00:05.000Z',
+  };
+  sessionMessages.mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      data: { messages: [priorUser, priorReply], total: 2, hasMore: false },
+    }),
+  });
+
+  const { result } = renderChat();
+  await act(async () => { await result.current.store.refreshLatestFromServer(SESSION.id); });
+
+  act(() => result.current.chat.addMessage({
+    ...prompt('later-send'),
+    timestamp: new Date('2026-12-04T02:18:22.000Z'),
+  }));
+  act(() => result.current.store.appendRealtime(SESSION.id, {
+    ...echo('provider-user-row'),
+    clientMessageId: 'later-send',
+    timestamp: '2026-12-04T02:18:20.900Z',
+  }));
+  const liveReply: NormalizedMessage = {
+    id: 'live-commentary',
+    sessionId: SESSION.id,
+    provider: 'codex',
+    kind: 'text',
+    role: 'assistant',
+    content: repeatedReply,
+    timestamp: '2026-12-04T02:18:21.900Z',
+  };
+  act(() => result.current.store.appendRealtime(SESSION.id, liveReply));
+
+  // Indexing lags: the refresh returns only the prior turn even though the new
+  // turn is already streaming. Its reply repeats the previous reply verbatim,
+  // so turn attribution decides whether the live row survives.
+  await act(async () => { await result.current.store.refreshLatestFromServer(SESSION.id); });
+  assert.deepEqual(
+    result.current.store.getMessages(SESSION.id).map((message) => message.id),
+    [priorUser.id, priorReply.id, 'later-send', liveReply.id],
+  );
+
+  // The new prompt is persisted before its reply. The optimistic row hands its
+  // identity over, but the still-unindexed reply must keep its place after it.
+  const persistedUser: NormalizedMessage = {
+    ...echo('history-user-row'),
+    clientMessageId: 'later-send',
+    timestamp: '2026-12-04T02:18:21.333Z',
+    transcriptAnchorId: 'turn-later',
+  };
+  sessionMessages.mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      data: {
+        messages: [priorUser, priorReply, persistedUser],
+        total: 3,
+        hasMore: false,
+      },
+    }),
+  });
+  await act(async () => { await result.current.store.refreshLatestFromServer(SESSION.id); });
+  assert.deepEqual(
+    result.current.store.getMessages(SESSION.id).map((message) => message.id),
+    [priorUser.id, priorReply.id, persistedUser.id, liveReply.id],
+  );
+
+  const persistedReply: NormalizedMessage = {
+    ...liveReply,
+    id: 'history-commentary',
+    timestamp: '2026-12-04T02:18:22.500Z',
+  };
+  sessionMessages.mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      data: {
+        messages: [priorUser, priorReply, persistedUser, persistedReply],
+        total: 4,
+        hasMore: false,
+      },
+    }),
+  });
+  await act(async () => { await result.current.store.refreshLatestFromServer(SESSION.id); });
+  assert.deepEqual(
+    result.current.store.getMessages(SESSION.id).map((message) => message.id),
+    [priorUser.id, priorReply.id, persistedUser.id, persistedReply.id],
+  );
+});
+
 test('a draft failure and its late callback never enter another selected session', async () => {
   const project = {
     projectId: 'project-1',
