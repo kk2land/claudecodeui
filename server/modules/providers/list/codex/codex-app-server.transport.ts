@@ -72,16 +72,18 @@ function isEmptyRolloutMetadataError(error: unknown): boolean {
 }
 
 /**
- * Reads the credentials the primary keeps in `$CODEX_HOME/auth.json`. Failure
- * is a hard follower-auth failure; it never falls back to managed login. No
- * token value is included in an error message.
+ * Reads the credentials the primary keeps in `$CODEX_HOME/auth.json`. A
+ * missing file is the only absence signal and returns null; every other read,
+ * parse or shape failure stays a hard follower-auth failure. No token value is
+ * included in an error message.
  */
-async function readFollowerCredentials(): Promise<FollowerCredentials> {
+async function readFollowerCredentialsIfPresent(): Promise<FollowerCredentials | null> {
   const home = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
   let record: Record<string, unknown> | null;
   try {
     record = readObjectRecord(JSON.parse(await readFile(path.join(home, 'auth.json'), 'utf8')));
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw new AppError('Codex follower auth is unavailable.', {
       code: 'CODEX_FOLLOWER_AUTH_UNAVAILABLE',
       statusCode: 503,
@@ -99,6 +101,21 @@ async function readFollowerCredentials(): Promise<FollowerCredentials> {
   const rawLastRefresh = record?.last_refresh;
   const lastRefresh = typeof rawLastRefresh === 'string' && rawLastRefresh.length > 0 ? rawLastRefresh : null;
   return { accessToken, accountId, lastRefresh };
+}
+
+/**
+ * Strict variant for refresh and 401 recovery callers: a missing file is a
+ * hard follower-auth failure there, never a reason to continue without auth.
+ */
+async function readFollowerCredentials(): Promise<FollowerCredentials> {
+  const credentials = await readFollowerCredentialsIfPresent();
+  if (!credentials) {
+    throw new AppError('Codex follower auth is unavailable.', {
+      code: 'CODEX_FOLLOWER_AUTH_UNAVAILABLE',
+      statusCode: 503,
+    });
+  }
+  return credentials;
 }
 
 /**
@@ -544,8 +561,12 @@ export class CodexAppServerTransport implements CodexRpcClient {
    * managed auth.
    */
   private async authorizeFollower(child: ChildProcessWithoutNullStreams): Promise<void> {
-    const credentials = await readFollowerCredentials();
+    const credentials = await readFollowerCredentialsIfPresent();
     if (this.child !== child) throw new Error('Codex app-server connection changed during follower auth.');
+    // A missing auth file means there is no primary token to inject. Keep the
+    // follower child in ephemeral mode and serve RPCs instead of failing or
+    // falling back to managed login; malformed files still fail above.
+    if (!credentials) return;
     let response: { type?: unknown } | undefined;
     try {
       response = await this.call('account/login/start', {

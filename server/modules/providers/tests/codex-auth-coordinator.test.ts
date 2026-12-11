@@ -167,6 +167,24 @@ test('one elected manager holds leadership and only one managed writer may reser
   secondLease.release();
 });
 
+test('the first managed reservation wins even when near-expiry renewal is due', async (t) => {
+  const { dir, authPath } = await tempAuth(chatGptAuth(Math.floor(Date.now() / 1000) + 60));
+  const coordinator = new CodexAuthCoordinator({
+    authPath,
+    lockRoot: path.join(dir, 'locks'),
+    cadenceMs: 10,
+  });
+  let renewals = 0;
+  coordinator.setRenewalRunner(async () => { renewals++; });
+  t.after(async () => { await coordinator.close(); await rm(dir, { recursive: true, force: true }); });
+  const lease = await coordinator.reserveManagedWriter();
+  assert.ok(lease, 'the first caller must own the initial requested managed slot');
+  await sleep(30);
+  assert.equal(renewals, 0, 'idle renewal cannot take the only slot from the first caller');
+  lease.release();
+  await waitFor(() => renewals > 0, 'idle renewal after the first caller releases');
+});
+
 test('owner renews an idle near-expiry ChatGPT token with no chat process', async (t) => {
   const { dir, authPath } = await tempAuth(chatGptAuth(Math.floor(Date.now() / 1000) + 60));
   const lockRoot = path.join(dir, 'locks');

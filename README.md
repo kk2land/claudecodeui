@@ -330,8 +330,10 @@ Every other process is a **standby follower**. Its private app-server starts
 with `cli_auth_credentials_store="ephemeral"`, reads the manager-written
 `access_token` and `account_id`, and injects them with
 `account/login/start` before the first chat request; it never forwards the
-refresh token, writes credentials, or falls back to managed login. A missing or
-unusable auth file is an explicit error. Followers answer Codex's live
+refresh token, writes credentials, or falls back to managed login. A missing
+auth file starts the follower without that login call and it still serves
+requests; malformed, unreadable, or incomplete credentials are an explicit
+error. Followers answer Codex's live
 `account/chatgptAuthTokens/refresh` request only with a newer same-account
 token, and after an abnormal auth exit restart one idle child only once
 `auth.json` has a nonempty `last_refresh` different from that child's snapshot.

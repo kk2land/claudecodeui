@@ -21,7 +21,6 @@ import {
     sessionRetentionService,
     setCodexWorkerBridge,
     setStageLogBridge,
-    startCodexAuthCoordination,
 } from '@/modules/providers/index.js';
 import { broadcastCodexRateLimits, broadcastToConnectedClients, chatRunRegistry, createWebSocketServer, onChatRunCompleted } from '@/modules/websocket/index.js';
 
@@ -435,10 +434,6 @@ async function startServer() {
         console.log(`${terminalTextStyles.info('[INFO]')} To run in development mode with hot-module replacement, go to http://${DISPLAY_HOST}:${VITE_PORT}`);
    
         server.listen(SERVER_PORT, HOST, async () => {
-            // One small hook ahead of the first await: shared Codex auth election
-            // starts with the real listen, while a lazy chat request can start or
-            // join the same coordination if it arrives earlier.
-            startCodexAuthCoordination();
             const appInstallPath = APP_ROOT;
             await writeLocalServerMarker().catch((error) => {
                 console.warn('[WARN] Could not write local server marker:', error.message);

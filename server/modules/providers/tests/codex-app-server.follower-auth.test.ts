@@ -9,6 +9,7 @@ import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 
+import { CodexAuthCoordinator } from '@/modules/providers/list/codex/codex-auth-coordinator.js';
 import { CodexAppServerTransport } from '@/modules/providers/list/codex/codex-app-server.transport.js';
 import type { CodexRpcFrame } from '@/shared/index.js';
 
@@ -410,9 +411,75 @@ test('follower auth uses the fixture and never forwards the refresh token', asyn
   }
 });
 
-test('follower auth failure is explicit, sanitized and never falls back to managed login', async (t) => {
+test('shared-auth election starts lazily on first app-server demand, before spawn', async (t) => {
+  const home = await makeAuthHome(auth('access-managed'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const restoreHome = withEnv('CODEX_HOME', home);
+  const coordinator = new CodexAuthCoordinator({
+    authPath: path.join(home, 'auth.json'),
+    lockRoot: path.join(home, 'locks'),
+  });
+  const queue = spawnQueue();
+  let electedAtSpawn = false;
+  const transport = new CodexAppServerTransport({
+    spawn: () => {
+      electedAtSpawn = coordinator.describe().transactionHeld;
+      return queue.spawn();
+    },
+    authCoordinator: coordinator,
+    timeoutMs: 100,
+  });
+  try {
+    assert.equal(coordinator.describe().lockFile, null, 'constructing the transport opens no lock file');
+    assert.equal(coordinator.describe().transactionHeld, false, 'constructing the transport elects nothing');
+    await transport.request('ping');
+    assert.equal(electedAtSpawn, true, 'the election completes before the child spawns');
+    assert.equal(coordinator.describe().transactionHeld, true, 'the first request becomes the manager');
+  } finally {
+    await transport.close();
+    await coordinator.close();
+    restoreHome();
+  }
+});
+
+test('a missing auth file still elects before spawn, skips login and serves the request', async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'codex-follower-missing-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const restoreHome = withEnv('CODEX_HOME', home);
+  const queue = spawnQueue();
+  let elections = 0;
+  let electionsAtSpawn = 0;
+  const coordinator = {
+    async reserveManagedWriter() {
+      elections++;
+      return null;
+    },
+    registerManagedChat() {},
+  };
+  const transport = new CodexAppServerTransport({
+    spawn: () => {
+      electionsAtSpawn = elections;
+      return queue.spawn();
+    },
+    authCoordinator: coordinator,
+    timeoutMs: 100,
+  });
+  try {
+    await transport.request('ping');
+    assert.equal(electionsAtSpawn, 1, 'the election still runs before spawn without auth.json');
+    const frames = queue.children[0]!.frames;
+    assert.equal(frames.some((frame) => frame.method === 'account/login/start'), false);
+    assert.equal(frames.some((frame) => frame.method === 'ping'), true, 'the follower serves a real request');
+  } finally {
+    await transport.close();
+    restoreHome();
+  }
+});
+
+test('malformed follower credentials stay explicit, sanitized and never fall back to managed login', async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'codex-follower-empty-'));
   t.after(() => rm(home, { recursive: true, force: true }));
+  await writeFile(path.join(home, 'auth.json'), '{not-json');
   const restoreHome = withEnv('CODEX_HOME', home);
   const queue = spawnQueue();
   const transport = new CodexAppServerTransport({
@@ -890,8 +957,9 @@ test('native unauthorized refresh consumes a newer same-account token and fails 
 });
 
 test('a startup auth failure owns the draining child until exit, then retries once', async (t) => {
-  const home = await mkdtemp(path.join(os.tmpdir(), 'codex-follower-missing-'));
+  const home = await mkdtemp(path.join(os.tmpdir(), 'codex-follower-invalid-'));
   t.after(() => rm(home, { recursive: true, force: true }));
+  await writeFile(path.join(home, 'auth.json'), '{not-json');
   const restoreHome = withEnv('CODEX_HOME', home);
   let releaseExit!: () => void;
   const killGate = new Promise<void>((resolve) => { releaseExit = resolve; });

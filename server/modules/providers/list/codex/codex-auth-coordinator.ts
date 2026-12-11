@@ -200,7 +200,7 @@ export class CodexAuthCoordinator implements CodexAuthCoordinatorLike {
     return this.canonicalPath;
   }
 
-  /** Starts the single unref'd cadence; safe to call from listen and lazy request paths. */
+  /** Starts the single unref'd cadence; the first lazy managed-writer request calls this. */
   async start(): Promise<void> {
     if (this.closed) return;
     if (!this.startPromise) this.startPromise = this.begin();
@@ -217,7 +217,7 @@ export class CodexAuthCoordinator implements CodexAuthCoordinatorLike {
     }
     // Resolve start after the first election/initialization attempt. A renewal
     // may outlive that attempt, so it continues through the cadence without
-    // blocking server listen or a lazy request's start.
+    // blocking the lazy request's start.
     await this.elect();
     void this.tick();
   }
@@ -463,8 +463,8 @@ export class CodexAuthCoordinator implements CodexAuthCoordinatorLike {
 }
 
 /**
- * One coordinator per CloudCLI process. The server listen hook starts it; the
- * first lazy chat request may start it earlier. Imports only define the object.
+ * One coordinator per CloudCLI process. The first lazy managed-writer request
+ * starts it. Imports only define the object.
  */
 export const codexAuthCoordinator = new CodexAuthCoordinator();
 

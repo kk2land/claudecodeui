@@ -41,14 +41,6 @@ export { resolveCodexCommandLine } from './list/codex/codex-cli.js';
 export { initializeSessionsWatcher } from './services/sessions-watcher.service.js';
 export { closeSessionsWatcher } from './services/sessions-watcher.service.js';
 
-// startCodexAuthCoordination: server bootstrap calls this from the real listen
-// callback ahead of its first await so shared-auth election starts immediately.
-export function startCodexAuthCoordination(): void {
-  void codexAuthCoordinator.start().catch((error) => {
-    console.warn('[Codex auth] Startup coordination failed.', error instanceof Error ? error.message : String(error));
-  });
-}
-
 // closeCodexAuthCoordination: shutdown calls this after provider runtimes have
 // closed, so managed writers have exited before the SQLite lock is released.
 export async function closeCodexAuthCoordination(): Promise<void> {
