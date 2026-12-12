@@ -24,8 +24,10 @@ function ProjectMainRegion({
     newSessionTrigger,
     registerOptimisticSession,
     handleProjectSelect,
+    handleNewSession,
     refreshProjectsSilently,
     renameSession,
+    routeSessionId,
   } = useProjectMainState();
 
   // The workspace owns the browser tab title here, so the sidebar no longer
@@ -58,6 +60,7 @@ function ProjectMainRegion({
     <WorkspaceMain
       selectedProject={selectedProject}
       selectedSession={selectedSession}
+      routeSessionId={routeSessionId}
       activeTab={activeTab}
       setActiveTab={setActiveTab}
       ws={ws}
@@ -66,6 +69,7 @@ function ProjectMainRegion({
       onMenuClick={handleOpenSidebar}
       isLoading={isLoadingProjects}
       onNavigateToSession={handleNavigateToSession}
+      onNewSession={handleNewSession}
       onSessionEstablished={handleSessionEstablished}
       onShowSettings={openSettings}
       externalMessageUpdate={externalMessageUpdate}

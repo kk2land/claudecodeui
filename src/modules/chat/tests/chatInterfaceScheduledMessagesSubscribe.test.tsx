@@ -108,7 +108,10 @@ vi.mock('@/modules/chat/hooks/useChatRealtimeHandlers', () => ({ useChatRealtime
 vi.mock('@/modules/chat/hooks/useChatComposerState', () => ({
   useChatComposerState: (args: { currentProviderEffort?: string; currentProviderModel?: string }) => {
     harness.composerStateArgs = args;
-    return { input: harness.composerInput, setInput: () => {}, textareaRef: { current: null } };
+    return {
+      input: harness.composerInput, setInput: () => {}, textareaRef: { current: null },
+      submitDraftAction: (action: (text: string) => Promise<boolean>) => action(harness.composerInput),
+    };
   },
 }));
 vi.mock('@/shared/hooks/useProviderCapabilities', () => ({ useProviderCapabilities: () => ({}) }));
@@ -337,4 +340,18 @@ test.each([
 
   assert.equal(harness.selectCodexModel.mock.calls.length, 0);
   assert.deepEqual(harness.selectProviderModel.mock.calls, [[targetProvider, 'builtin-model']]);
+});
+
+test('scheduling during a route switch cannot use the previous chat', async () => {
+  harness.composerInput = 'for the routed chat';
+  const { rerender } = render(<ChatInterface isActive selectedProject={project}
+    selectedSession={session} routeSessionId="session-b" ws={null} sendMessage={() => {}} />);
+  assert.equal(harness.useScheduledMessages.mock.calls.at(-1)?.[0], null);
+  await act(async () => { await harness.composer.mock.calls.at(-1)![0].onScheduleMessage(new Date('2030-01-01')); });
+  assert.equal(harness.schedule.mock.calls.length, 0);
+  rerender(<ChatInterface isActive selectedProject={project}
+    selectedSession={{ ...session, id: 'session-b' }} routeSessionId="session-b" ws={null} sendMessage={() => {}} />);
+  await act(async () => { await harness.composer.mock.calls.at(-1)![0].onScheduleMessage(new Date('2030-01-01')); });
+  assert.equal(harness.schedule.mock.calls.length, 1);
+  assert.equal(harness.useScheduledMessages.mock.calls.at(-1)?.[0], 'session-b');
 });

@@ -56,6 +56,7 @@ vi.mock('@/modules/task-master', () => ({ NextTaskBanner: () => null }));
 
 const ACTIONS: ProviderModelActions = {
   create: async () => {}, update: async () => {}, remove: async () => {}, setCustomModelsOnly: async () => {},
+  refresh: async () => {},
 };
 const CATALOGS = Object.fromEntries(PROVIDERS.map((provider) => [provider, catalog(provider)]));
 const MODELS = Object.fromEntries(PROVIDERS.map((provider) => [provider, `${provider}-builtin`])) as Record<LLMProvider, string>;

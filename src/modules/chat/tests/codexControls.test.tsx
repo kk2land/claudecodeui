@@ -109,10 +109,10 @@ test('the Codex settings button shows Worker activity without changing its click
   expect(button.getAttribute('aria-expanded')).toBe('false');
 });
 
-function composer(codex: CodexControls, isLoading = true, processingSessions?: SessionActivityMap) {
+function composer(codex: CodexControls, isLoading = true, processingSessions?: SessionActivityMap, routeSessionId?: string) {
   const send = vi.fn(); const add = vi.fn();
   const view = renderHook(() => useChatComposerState({ selectedProject: project, selectedSession: { id: 'codex-session' } as ProjectSession,
-    currentSessionId: 'codex-session', provider: 'codex', codexControls: codex, permissionMode: 'default', cyclePermissionMode: () => {},
+    currentSessionId: 'codex-session', routeSessionId, provider: 'codex', codexControls: codex, permissionMode: 'default', cyclePermissionMode: () => {},
     resolvePermissionModeForProvider: () => 'default', currentProviderModel: 'test-model', currentProviderEffort: 'high',
     isLoading, processingSessions, canAbortSession: true, tokenBudget: null, sendMessage: send, scrollToBottom: () => {}, addMessage: add,
     setIsUserScrolledUp: () => {}, setPendingPermissionRequests: () => {} }));
@@ -129,6 +129,17 @@ test('/goal pause bypasses the busy queue and does not send model text', async (
   expect(codex.control).toHaveBeenCalledWith({ action: 'goal', operation: 'pause' });
   expect(h.result.current.queuedDraft).toBeNull();
   expect(h.send).not.toHaveBeenCalled();
+});
+
+test.each(['/goal pause', '/plan', '/compact', '/plan draft changes'])('a route switch blocks %s on the previous Codex session', async (command) => {
+  const codex = controls();
+  const h = composer(codex, true, undefined, 'next-session');
+  await h.submit(command);
+  expect(codex.control).not.toHaveBeenCalled();
+  expect(h.send).not.toHaveBeenCalled();
+  expect(readQueuedMessage('codex-session')).toBeNull();
+  expect(h.result.current.input).toBe(command);
+  expect(h.add).toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }));
 });
 
 test('the Goal panel stays hidden by default and appears only with server opt-in', () => {
@@ -158,6 +169,7 @@ test('/plan alone is a control; /plan task becomes a durable Plan queue entry wh
   expect(h.result.current.queuedDraft?.content).toBe('design the API');
   expect(h.result.current.queuedDraft?.id).toBeTruthy();
   expect(h.result.current.queuedDraft?.options?.collaborationMode).toBe('plan');
+  expect(h.result.current.input).toBe('');
   expect(h.send).not.toHaveBeenCalled();
 });
 

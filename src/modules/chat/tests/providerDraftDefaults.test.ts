@@ -382,6 +382,8 @@ test('an incompatible echoed effort becomes Default and cannot revive on a later
     selectedProject: project('b'),
   }));
   await waitFor(() => {
+    // The remembered pair can already match before the session is ready to accept another pick.
+    assert.ok(reloaded.result.current.isSessionSettingsLoaded('claude', 'b'));
     assert.equal(reloaded.result.current.currentProviderModel, 'max-only');
     assert.equal(reloaded.result.current.currentProviderEffort, 'default');
   });

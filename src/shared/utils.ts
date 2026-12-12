@@ -1,7 +1,9 @@
 import { clsx, type ClassValue } from 'clsx';
+import type { i18n as I18n } from 'i18next';
 import { twMerge } from 'tailwind-merge';
 
-import type { Project, ProjectSession, QuickSettingsTab, SlashCommand, WorkerRunStatus } from '@/shared/types';
+import { PLUGIN_TRANSLATION_KEYS } from '@/shared/constants';
+import type { Plugin, Project, ProjectSession, QuickSettingsTab, SlashCommand, WorkerRunStatus } from '@/shared/types';
 
 //----------------- DEPLOYMENT MODE ------------
 
@@ -288,4 +290,27 @@ const ACTIVE_WORKER_RUN_STATUSES = new Set<WorkerRunStatus>(['starting', 'runnin
  */
 export function isWorkerRunActive(status: unknown): boolean {
   return typeof status === 'string' && ACTIVE_WORKER_RUN_STATUSES.has(status as WorkerRunStatus);
+}
+
+// ---------------------------
+
+//----------------- PLUGIN LOCALIZATION ------------
+
+/** Resolves the settings card text and workspace tab label from the same plugin translation. */
+export function getLocalizedPluginText(
+  plugin: Pick<Plugin, 'name' | 'displayName' | 'description'>,
+  i18n: Pick<I18n, 'resolvedLanguage' | 'language' | 'getFixedT'>,
+) {
+  const { displayName, description } = plugin;
+  const locale = i18n.resolvedLanguage ?? i18n.language;
+  if (locale === 'en' || !Object.prototype.hasOwnProperty.call(PLUGIN_TRANSLATION_KEYS, plugin.name)) {
+    return { name: displayName, description };
+  }
+
+  const translationKey = PLUGIN_TRANSLATION_KEYS[plugin.name as keyof typeof PLUGIN_TRANSLATION_KEYS];
+  const t = i18n.getFixedT(locale, 'settings', `pluginSettings.${translationKey}`);
+  return {
+    name: t('name', { defaultValue: displayName, fallbackLng: false }),
+    description: t('description', { defaultValue: description, fallbackLng: false }),
+  };
 }
