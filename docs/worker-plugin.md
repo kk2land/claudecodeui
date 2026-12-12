@@ -239,6 +239,61 @@ MCP 工具清单同时出现 `worker_task_submit`、`worker_task_update`、`work
 [Worker skill](../plugins/worker/skills/cloudcli-workers/SKILL.md) 和
 [协作案例与模板](../plugins/worker/skills/cloudcli-workers/references/workflows.md)。
 
+### 批任务协作与阻塞恢复
+
+父会话用 `worker_send({ planId, to: ["api", "ui"], text: "统一使用 v2" })` 给指定任务留言。
+同一项目、父会话和计划中已派发的任务可以收信。父会话和同计划 Worker 共用以下投递规则。
+
+| 接收引擎 | 当前轮次如何接收 |
+| --- | --- |
+| Codex Magpie | 取得活动轮次 ID 后，通过 `turn/steer` 指定线程和轮次 |
+| AGY ACP | 初始化报告 Antigravity 1.5 及以上版本时，向同一活动会话追加 `session/prompt`，每轮最多原生追加一条，后续留言排队查收 |
+| Codex exec、Pi CLI、尚未就绪或不支持追加的引擎 | 留言入队，在任务检查点领取 |
+
+回执的 `queued: true` 表示插件已记录消息。`delivery: steering` 表示正在追加，`queued` 表示等待领取。
+有未领取或等待原生回执的消息时，新消息按发送顺序排队。追加回执返回前，检查点不会提前取走后面的消息。
+任务详情的历史尝试和 `worker_task_result({ taskId, full: true })` 显示消息来源与后续状态。
+`delivered` 表示引擎确认了对应请求，`read: true` 表示查收命令取到了消息。两者都需要核实验收结果。
+明确拒绝的追加退回信箱。投递结果不明时标记 `unknown`，不自动重发。
+
+成功结束时，仍未领取的排队消息合并为一次续接，原尝试标记 `pending_resume`。
+续接排队时取消或执行器未能启动，尚未投递的留言、答复和返工说明会保留到下一次手动继续。插件保留任务编号、工作区
+和原生会话，递增版本，只通知最后一轮验收。失败、取消和等待答复不会触发自动续接。
+
+插件在每个批任务提示词中提供本轮专用的 `node '…/mail.mjs'` 命令。子任务在切换阶段和交付前运行
+`check`，读取未领取消息和同计划的活动任务列表。用 `send '任务ID' '内容'` 给其他活动任务留言，不能发给自己。
+用 `progress '进度'` 更新任务详情并同时查收。进度最多 500 字符，留言最多 2000 字符。
+命令需要 Node 和本机插件端口。消息不会打断正在执行的工具，普通进度不会唤醒父会话。
+
+遇到必须由父会话决定的问题，子任务以 `WORKER_ASK 是否保留旧字段？` 作为整轮最终回复。
+本轮结束并释放并发名额。任务保持 `review`，附带 `attention=waiting_input`，无法直接验收。
+父会话收到通知后用 `worker_task_update`，带上当前 `taskId`、`version`、`runId` 和对应的 `eventId`，
+指定 `action: "answer"`，将答复写入 `notes`。下一版本在原会话和工作区继续，并一并处理提问前尚未领取的排队消息。
+AGY ACP 批任务优先识别明确的提问。没有提问时，单行报告和旧版分行报告按出现顺序取最后一份，历史尝试保留完整原文。
+Magpie 会等本轮追加请求的回执再决定是否续接。等待回执期间取消任务也会停止自动续接。
+AGY 报告中引用的行内代码示例不会触发提问。追加指令后若收到额度警告或 429，任务会标记为失败，
+原报告只保留作历史记录，不能据此验收。原生追加成功后只解析追加后的回复。
+代码块和行内代码里的示例不参与验收。以 `WORKER_ASK` 开头的提问即使在同一行或后续行引用了报告，也会等待答复。
+追加后除提问外，报告须包含结论、验证和证据三项，缺项时任务以 `STEER_REPORT_MISSING` 失败，需复核。
+
+对有自己运行记录的写任务和独立 worktree，`rework` 默认使用 `mode: "continue"`。
+共享目录的只读任务默认使用 `mode: "fresh"`。手动 `continue` 会带上上次尚未领取的留言和本次返工要求。
+`fresh` 不会带入旧留言，新建 worktree 也不会复制旧目录的未提交修改。
+定向留言、答复和返工要求只发给接收任务。下游只继承已验收报告和明确交接的说明。
+只有初次派发可以自动复用其他任务的验证结果，来源也必须是未收到过留言的首轮任务。答复、续接和返工都会实际执行。
+续接需要可用的原会话与工作区。续接受阻且决定重新实现时，用 `action: "retry", mode: "fresh"`。
+
+未启动任务出现 `attention=blocked` 时，通知和任务详情会给出原因。相同阻塞持续期间只通知一次。
+`retry` 等待本次调度检查完成再返回。若仍有 `attention=blocked`，请查看 `reason`。
+此时 `status=ready` 只表示前置任务已验收，尚未启动。
+缺少产物时给已验收的上游补交 `handoff`。来自两个独立分支的改动需要先由获授权的集成者准备包含两份提交的基线。
+然后对下游调用以下操作。插件会再次核对每项产物，不自行合并分支。
+独立 worktree 在派发时记录基线的提交号。即使分支后来移动，重启恢复时仍使用该提交。
+
+```json
+{ "taskId": "integration-test", "version": 1, "runId": null, "action": "retry", "baseRef": "integration" }
+```
+
 ## Worker 配置：引擎、启用、角色、并发、硬超时、模型与 Codex 服务
 
 可执行引擎为 `pi`、`codex`、`agy` 三种；`dsh` 仅作为历史存储类型保留，旧的 DSH 行不会显示，也不能再创建
@@ -494,7 +549,7 @@ Antigravity（`agy`，新任务与续接均走 ACP；历史 `stream-json` 日志
     有效 `acp_initialized`、匹配预期 `sessionId`/`cwd` 的 `acp_session`、全部 `acp_config` 校验通过及
     `acp_prompt_result` 的 `stopReason: "end_turn"`。`agy 1.5.16` 触发个人额度上限时会把完整警告
     `⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ...`
-    作为普通助手文本输出并以 `end_turn` 结束；解析器按整条消息精确匹配（不会误伤正文中仅提及 quota 的普通回答），
+    作为普通助手文本输出并以 `end_turn` 结束。解析器对追加响应末行的完整警告做精确匹配，
     将该轮判为失败并归类 `AGY_QUOTA_REACHED`（保留已核实 `sessionId` 以便后续续接），同时结合原始 JSON-RPC 429
     `RESOURCE_EXHAUSTED` 错误一并提取重置时长写入全局 AGY 冷却期。
   - **本轮用量：** 直接读取本次 `session/prompt` 返回的 `result.usage`（`inputTokens`、`outputTokens`、

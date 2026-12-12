@@ -72,6 +72,7 @@ function runStatus(status: WorkerStatus): Status {
 }
 
 function taskStatus(task: WorkerTaskGraphItem, actualStatus: WorkerStatus | null): Status {
+  if (task.attention) return { label: ledgerTaskStatus(task).label, tone: "warn", icon: "clock" };
   switch (task.status) {
     case "waiting": return { label: "等待依赖", tone: "warn", icon: "clock" };
     case "ready": return { label: "待执行", tone: "muted", icon: "clock" };

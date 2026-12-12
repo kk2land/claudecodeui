@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { mailInstructions, type TaskMail } from "./task-mail.js";
 import { WorkerStore } from "./store.js";
 import { WorkspaceManager } from "./worktree.js";
 import {
@@ -146,6 +147,8 @@ import {
   REPORT_FIELDS,
   TaskDispatcher,
   clipReport,
+  finalAgyTaskOutput,
+  parseTaskReport,
   nextReportStart,
   scopeOf as taskScopeOf,
 } from "./task-dispatch.js";
@@ -258,7 +261,12 @@ type NativeSelection = {
   effort: string | null;
 };
 
+type ImmediateTaskUpdate = WorkerTaskUpdateInput & {
+  action: Exclude<WorkerTaskUpdateInput["action"], "retry">;
+};
+
 type RunHandle = {
+  steer?: AcpSessionHandle["steer"];
   runId: string;
   workerId: string;
   ownerId: string;
@@ -296,6 +304,8 @@ export class WorkerService {
   /** Task graph runtime shared by the MCP task tools and the UI panel. */
   private readonly taskLedger: TaskLedger;
   private readonly tasks: TaskDispatcher;
+  mailPort?: number;
+  private readonly mailTokens = new Map<string, string>();
   private readonly environment: NodeJS.ProcessEnv;
   private readonly now: () => number;
   private readonly owners = new Map<string, RegisteredOwner>();
@@ -389,6 +399,19 @@ export class WorkerService {
         return writes;
       },
       start: (owner, spec) => this.startTaskRun(owner, spec),
+      blocked: (owner, task) => {
+        const event: WorkerNotification = {
+          id: randomUUID(), ownerId: owner.id, workerId: task.workerId ?? "", runId: task.runId ?? "",
+          projectId: task.projectId, parentSessionId: task.parentSessionId, taskName: task.taskName,
+          taskId: task.taskId, version: task.version, status: "blocked",
+          reason: task.runtimeReason!, delivery: "pending", batchId: null,
+          createdAt: new Date(this.now()).toISOString(),
+          summary: task.runId ? "已排队，检查依赖产物，修正后补交 handoff"
+            : "未启动。检查产物，必要时准备包含全部提交的集成基线后 worker_task_update retry，runId=null，可指定 baseRef",
+        };
+        this.store.saveNotification(event);
+        this.emitNotification(event);
+      },
       cancel: (runId, reason) => this.cancelTaskRun(runId, reason),
       dispatch: () => void this.dispatch(),
     });
@@ -1342,6 +1365,7 @@ export class WorkerService {
         runId,
         workerId,
         inputVersion: binding.inputVersion,
+        baseCommit: binding.baseCommit,
       });
     } catch (error) {
       throw workerTaskFailure(error);
@@ -1365,6 +1389,12 @@ export class WorkerService {
     const requestId = ambiguous
       ? `task-v2:${JSON.stringify([launch.planId, launch.taskId, launch.version])}`
       : `task:${launch.planId}:${launch.taskId}:v${launch.version}`;
+    if (launch.resumeRunId) {
+      const prior = this.store.run(launch.resumeRunId);
+      if (!prior || this.store.latestRun(prior.workerId)?.id !== prior.id)
+        throw new WorkerFailure("TASK_RESUME_MISSING", "原会话已变更，请使用 retry + fresh");
+      return this.resume(owner.id, { workerId: prior.workerId, requestId, prompt, taskName: launch.taskName }, binding);
+    }
     return this.startInternal(
       owner.id,
       {
@@ -1410,6 +1440,7 @@ export class WorkerService {
   async resume(
     ownerId: string,
     input: WorkerResumeInput,
+    binding?: TaskStartBinding,
   ): Promise<{ worker: WorkerRecord; run: WorkerRun }> {
     const owner = this.requireOwner(ownerId);
     if (owner.paused)
@@ -1522,6 +1553,7 @@ export class WorkerService {
       // An explicit resume rebinds only this stopped worker to the current generation.
       this.store.saveWorker(rebound);
       this.store.insertRun(run);
+      if (binding) this.associateTaskRun(binding, run.id, worker.id);
       this.store.addRequest(
         requestKey,
         requestId,
@@ -2151,6 +2183,14 @@ export class WorkerService {
           : body;
     }
     if (!prompt) throw new WorkerFailure("PROMPT_MISSING", "运行 prompt 已丢失");
+    if (this.mailPort) {
+      const binding = this.taskLedger.attemptForRun(taskScopeOf(worker), run.id);
+      if (binding) {
+        const token = randomUUID();
+        this.mailTokens.set(run.id, token);
+        prompt += mailInstructions(runDirectory, this.mailPort, token);
+      }
+    }
     fs.writeFileSync(path.join(runDirectory, "prompt.md"), prompt, { mode: 0o600 });
     // Admission snapshots the native identity so queued resumes survive history expiration.
     const previous = run.nativeSessionId ? run : null;
@@ -2786,7 +2826,9 @@ export class WorkerService {
               // The adapter confirms the outcome before its bounded unsubscribe wait; disarming
               // the hard timeout here keeps a slow thread close from turning a completed turn
               // into a TIMEOUT. Errors forwarded by run() are still applied below.
+              onSteerReady: steer => { handle.steer = steer; },
               onTurnSettled: () => {
+                delete handle.steer;
                 settled = true;
                 clearTimeout(hardTimer);
               },
@@ -3062,6 +3104,7 @@ export class WorkerService {
           sessionClosed = true;
           return;
         }
+        handle.steer = session.steer;
         promptStarted = true;
         const outcome = await Promise.race([
           session.prompt(prompt).then(() => "prompt" as const),
@@ -3539,6 +3582,11 @@ export class WorkerService {
           "原生执行器退出码 " + String(evidence.exitCode),
       );
     }
+    // A turn may have ended while its steer receipts were still outstanding when Stop arrived.
+    if (status === "completed" && run.status === "stopping" && this.tasks.bindingForRun(worker, run.id)) {
+      status = "cancelled";
+      error = new WorkerFailure("CANCELLED", "任务已取消，不再续接");
+    }
     const newAgySessionId = worker.type === "agy" && !run.nativeSessionId
       ? parsed?.nativeSessionId ?? null
       : null;
@@ -3546,6 +3594,20 @@ export class WorkerService {
       run.nativeSessionId = parsed.nativeSessionId ?? run.nativeSessionId;
       run.nativeSessionFile = parsed.nativeSessionFile ?? run.nativeSessionFile;
       run.finalText = parsed.finalText;
+      if (parsed.steerOffset !== undefined) {
+        const binding = this.tasks.bindingForRun(worker, run.id);
+        const delivered = binding?.attempt.messages?.some(m => m.delivery === "delivered");
+        if (delivered || parsed.errorCode === AGY_QUOTA_REACHED) run.steerOffset = parsed.steerOffset;
+        if (delivered && status === "completed") {
+          const reply = finalAgyTaskOutput((run.finalText ?? "").slice(parsed.steerOffset));
+          const report = parseTaskReport(reply, { streamed: true });
+          if (!/^WORKER_ASK\s+\S/.test(reply.trim()) &&
+              (!report.structured || !report.conclusion || !report.verification || !report.evidence.length)) {
+            status = "failed";
+            error = new WorkerFailure("STEER_REPORT_MISSING", "追加指令后缺少有效报告，请复核");
+          }
+        }
+      }
       run.usage = parsed.usage;
     }
     run.exitCode = evidence?.exitCode ?? run.exitCode;
@@ -3574,8 +3636,10 @@ export class WorkerService {
     }
     // Record the original report/verification/evidence before notifying; a stale task version is
     // re-checked and dropped instead of advancing the task.
-    this.tasks.finish(worker, run, status, parsed?.finalText ?? null);
-    if (status !== "unknown")
+    this.mailTokens.delete(runId);
+    const promptStarted = evidence?.promptStarted ?? (status === "completed" || !!run.progress.lastEventAt);
+    const next = this.tasks.finish(worker, run, status, parsed?.finalText ?? null, promptStarted);
+    if (status !== "unknown" && next !== "continuing")
       this.notify(worker, run, status, hold);
     this.emitChanged(worker.id);
     if (status !== "unknown") void this.dispatch();
@@ -3586,7 +3650,7 @@ export class WorkerService {
     run: WorkerRun,
     expectedSessionId: string | null,
     expectedAction: "new" | "resume" | null = null,
-  ): ReturnType<typeof parseDsh> | null {
+  ): (ReturnType<typeof parseDsh> & { steerOffset?: number }) | null {
     const events = path.join(this.runDirectory(worker.id, run.id), "events.log");
     if (!fs.existsSync(events)) return null;
     try {
@@ -3603,6 +3667,7 @@ export class WorkerService {
             nativeSessionId: parsed.validatedSessionId,
             nativeSessionFile: null,
             finalText: parsed.finalText,
+            steerOffset: parsed.steerOffset,
             usage: parsed.usage,
             error: parsed.error,
             errorCode: parsed.errorCode,
@@ -3668,7 +3733,7 @@ export class WorkerService {
     const notifications = this.store.notifications().filter((item) => item.runId === run.id);
     const reminder = status === "running";
     // Timed reviews may repeat; each run still has only one terminal result.
-    if (!reminder && notifications.some((item) => item.status !== "running")) return;
+    if (!reminder && notifications.some((item) => item.status !== "running" && item.status !== "blocked")) return;
     // A result supersedes a reminder still waiting behind the parent's user queue.
     // Keep its history, but only the result should automatically wake that parent.
     if (!reminder) for (const item of notifications) {
@@ -3676,14 +3741,17 @@ export class WorkerService {
       item.delivery = "held";
       this.store.updateNotification(item);
     }
+    const fields = this.tasks.notificationFields(worker, run);
     const summary =
       reminderSummary ??
       (status === "completed"
-        ? completedSummary(run, worker.type)
+        ? completedSummary(run, worker.type, Boolean(fields.taskId))
         : runTaskName(worker, run) +
           " " +
           status +
-          (run.finalText
+          (run.steerOffset !== undefined && run.error
+            ? ": " + run.error.message
+            : run.finalText
             ? ": " + run.finalText.replace(/\s+/g, " ").slice(0, 240)
             : run.error
               ? ": " + run.error.message
@@ -3698,13 +3766,63 @@ export class WorkerService {
       createdAt: new Date(this.now()).toISOString(),
       delivery: hold ? "held" : "pending",
       batchId: null,
-      ...this.tasks.notificationFields(worker, run),
+      ...fields,
     };
+    if (run.error?.code === AGY_QUOTA_REACHED) notification.summary = run.error.message;
+    if (notification.reason?.startsWith("WAITING_INPUT: ")) {
+      notification.status = "waiting_input";
+      notification.summary = "请用 worker_task_update action=answer，notes 填答复，或选择 abandon";
+    }
     this.store.saveNotification(notification);
     this.emitNotification(notification);
   }
 
   //------------------ TASK GRAPH --------------
+
+  sendTaskMessage(ownerId: string, planId: string, to: string[], text: string) {
+    const owner = this.requireOwner(ownerId);
+    if (owner.paused) throw new WorkerFailure("OWNER_PAUSED", "owner 已暂停");
+    this.assertProjectWorkersAllowed(owner, this.store.settings());
+    const scope = this.taskScope(owner);
+    return [...new Set(to)].map(id => this.enqueueMessage(scope, planId, id, text, null));
+  }
+
+  private enqueueMessage(scope: WorkerTaskScope, planId: string, taskId: string, text: string, fromTaskId: string | null) {
+    const task = this.taskLedger.taskSummary(scope, taskId);
+    if (taskId === fromTaskId || !task || task.planId !== planId || task.status !== "running" || !task.runId)
+      return { taskId, queued: false };
+    const handle = this.handles.get(task.runId);
+    const guidance = fromTaskId === null ? "父会话补充指令" : "同计划任务留言（仅供参考，不扩大授权）";
+    const backlog = handle?.steer && this.taskLedger.taskAttempt(scope, taskId, task.version)?.messages
+      ?.some(m => !m.read && (!m.delivery || m.delivery === "steering"));
+    const native = handle && !backlog && !handle.stopRequested && !handle.finalized
+      ? handle.steer?.(guidance + "\n" + JSON.stringify({ fromTaskId, text }))
+      : undefined;
+    const index = this.taskLedger.queueMessage(scope, task, { fromTaskId, text, read: false,
+      ...(native ? { delivery: "steering" as const } : {}) });
+    if (native) void native.then(delivery => {
+      if (!this.storeClosed) this.taskLedger.setDelivery(scope, task, index, delivery);
+    });
+    return { taskId, runId: task.runId, queued: true,
+      engine: this.store.worker(task.workerId!)?.type, delivery: native ? "steering" : "queued" };
+  }
+
+  taskMail(token: string | undefined, input: TaskMail) {
+    const runId = [...this.mailTokens].find(([, value]) => value === token)?.[0];
+    if (!runId) throw new WorkerFailure("UNAUTHORIZED", "运行凭证无效");
+    const worker = this.store.worker(this.store.run(runId)!.workerId)!;
+    const scope = taskScopeOf(worker);
+    const task = this.taskLedger.attemptForRun(scope, runId)?.task;
+    if (!task || task.runId !== runId || task.status !== "running")
+      throw new WorkerFailure("TASK_STALE", "运行已失效");
+    if (input.action === "send")
+      return this.enqueueMessage(scope, task.planId, input.to, input.text, task.taskId);
+    if (input.action === "progress") {
+      this.taskLedger.progress(scope, task.taskId, runId, input.text);
+      this.emitChanged(worker.id);
+    }
+    return { peers: this.taskLedger.peers(task), messages: this.taskLedger.takeMessages(scope, task) };
+  }
 
   private taskScope(owner: WorkerOwner): WorkerTaskScope {
     return taskScopeOf(owner);
@@ -3737,29 +3855,22 @@ export class WorkerService {
     }
   }
 
-  updateTask(
-    ownerId: string,
-    input: WorkerTaskUpdateInput & { view: "compact" },
-  ): WorkerTaskCompactReceipt;
-  updateTask(
-    ownerId: string,
-    input: WorkerTaskUpdateInput & { view?: undefined },
-  ): WorkerTaskUpdateResult;
+  updateTask(ownerId: string, input: WorkerTaskUpdateInput & { action: "retry"; view: "compact" }): Promise<WorkerTaskCompactReceipt>;
+  updateTask(ownerId: string, input: WorkerTaskUpdateInput & { action: "retry"; view?: undefined }): Promise<WorkerTaskUpdateResult>;
+  updateTask(ownerId: string, input: ImmediateTaskUpdate & { view: "compact" }): WorkerTaskCompactReceipt;
+  updateTask(ownerId: string, input: ImmediateTaskUpdate & { view?: undefined }): WorkerTaskUpdateResult;
+  updateTask(ownerId: string, input: WorkerTaskUpdateInput): WorkerTaskUpdateResponse | Promise<WorkerTaskUpdateResponse>;
   updateTask(
     ownerId: string,
     input: WorkerTaskUpdateInput,
-  ): WorkerTaskUpdateResponse;
-  updateTask(
-    ownerId: string,
-    input: WorkerTaskUpdateInput,
-  ): WorkerTaskUpdateResponse {
+  ): WorkerTaskUpdateResponse | Promise<WorkerTaskUpdateResponse> {
     const owner = this.requireOwner(ownerId);
     const scope = this.taskScope(owner);
     const before = this.taskLedger.taskSummary(scope, input.taskId);
     // Rework creates a new run immediately. A previous run that still occupies its paths without
     // a confirmed stop (unknown after restart, or stopping with no live handle) must not be
     // bypassed by a second Worker: refuse until recover()/stop confirmation releases it.
-    if (input.action === "rework" && before?.runId) {
+    if ((input.action === "rework" || input.action === "answer") && before?.runId) {
       const previous = this.store.run(before.runId);
       if (
         previous &&
@@ -3796,12 +3907,16 @@ export class WorkerService {
       this.cancelTaskRun(previousRunId, "TASK_SUPERSEDED");
     // Any decision may unblock dependents: accept/handoff supply reviewed artifacts and rework
     // publishes the next version. The pump only launches tasks the ledger marks ready.
-    void this.tasks.pump(scope);
+    const pass = this.tasks.pump(scope);
     void this.dispatch();
-    // Only after the CAS decision succeeded may the optional terminal event be acknowledged.
+    if (input.action === "retry") {
+      return pass.then(() => this.taskReceipt(ownerId, input, this.taskLedger.retryResult(scope, input.taskId)));
+    }
+    return this.taskReceipt(ownerId, input, result);
+  }
+
+  private taskReceipt(ownerId: string, input: WorkerTaskUpdateInput, result: WorkerTaskUpdateResult) {
     const ack = this.ackTaskEvent(ownerId, input);
-    // The compact receipt comes from this exact decision, never a later ledger read: a rework has
-    // already advanced to the new version, so re-reading would describe the wrong attempt.
     if (input.view === "compact")
       return {
         taskId: result.task.taskId,
@@ -3810,6 +3925,8 @@ export class WorkerService {
         runId: result.task.runId,
         workerId: result.task.workerId,
         affected: result.affected,
+        ...(input.action === "retry" && result.task.reason
+          ? { attention: result.task.attention, reason: result.task.reason } : {}),
         ...(ack ? { ack } : {}),
       };
     return { ...result, ...(ack ? { ack } : {}) };
@@ -3890,7 +4007,9 @@ export class WorkerService {
     const ids = new Set(workers.map((worker) => worker.id));
     const notifications =
       query.projectId || query.parentSessionId
-        ? this.store.notifications().filter((item) => ids.has(item.workerId))
+        ? this.store.notifications().filter((item) => ids.has(item.workerId) ||
+            (item.status === "blocked" && (!query.projectId || query.projectId === item.projectId)
+              && (!query.parentSessionId || query.parentSessionId === item.parentSessionId)))
         : this.store.notifications();
     return {
       workers,
@@ -4182,6 +4301,8 @@ export class WorkerService {
   notificationsForScope(ownerId: string): WorkerNotification[] {
     const owner = this.requireOwner(ownerId);
     return this.store.notifications().filter((item) => {
+      if (item.status === "blocked")
+        return item.projectId === owner.projectId && item.parentSessionId === owner.parentSessionId;
       const worker = this.store.worker(item.workerId);
       return (
         worker !== null &&
@@ -4739,7 +4860,7 @@ export class WorkerService {
       item.status === "running" ||
       item.taskId !== input.taskId ||
       item.version !== input.version ||
-      item.runId !== input.runId
+      (item.runId || null) !== input.runId
     )
       return { eventId: input.eventId, acknowledged: false };
     item.delivery = "delivered";
@@ -4752,6 +4873,7 @@ export class WorkerService {
     const worker = this.store.worker(item.workerId);
     return (
       item.ownerId === ownerId ||
+      (item.status === "blocked" && owner !== null && item.projectId === owner.projectId && item.parentSessionId === owner.parentSessionId) ||
       (owner !== null && worker !== null && this.inScope(worker, ownerId, owner))
     );
   }
@@ -5244,9 +5366,9 @@ function runTaskName(worker: WorkerRecord, run: WorkerRun): string {
   return run.taskName ?? worker.taskName;
 }
 
-function completedSummary(run: WorkerRun, type: WorkerType): string {
-  // Only the first non-blank line is the report; a later format example or decoy must not replace it.
-  const text = (run.finalText ?? "").trimStart();
+function completedSummary(run: WorkerRun, type: WorkerType, task: boolean): string {
+  const raw = (run.finalText ?? "").slice(run.steerOffset ?? 0).trimStart();
+  const text = task && type === "agy" && run.nativeProtocol === "acp" ? finalAgyTaskOutput(raw) : raw;
   // AGY ACP has no final-message boundary: streamed chunks persist as concatenated text, so the
   // report can start anywhere in a line and a later example can follow it on that same line. Take
   // the first complete report and end its evidence at the next one. Historical AGY CLI output and
@@ -5266,6 +5388,12 @@ function completedSummary(run: WorkerRun, type: WorkerType): string {
       start = next;
     }
     if (matched) break;
+  }
+  if (!matched && task && type === "agy" && run.nativeProtocol === "acp") {
+    const report = parseTaskReport(text, { streamed: true });
+    if (report.conclusion && report.verification && report.evidence.length)
+      return clipReport("结论 " + report.conclusion + " | 验证 " + report.verification +
+        " | 证据 " + report.evidence.join("; "), 240);
   }
   if (!matched) {
     const line = lines[0] ?? "";

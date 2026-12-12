@@ -2160,3 +2160,40 @@ test("a changed input during c1/V2 clears reuse credentials atomically but keeps
     dispose();
   }
 });
+
+test("a first attempt that read guidance cannot supply shared verification", t => {
+  const { ledger, dispose } = openLedger();
+  t.after(dispose);
+  ledger.submit(scope, {
+    planId: "plan",
+    tasks: ["A", "B"].map(taskId => task({ taskId, verificationKey: "suite" })),
+  });
+  const a = { taskId: "A", version: 1, runId: "run-a" };
+  ledger.associateRun(scope, { ...a, workerId: "worker-a", inputVersion: "iv" });
+  const current = ledger.taskSummary(scope, "A")!;
+  ledger.queueMessage(scope, current, { fromTaskId: null, text: "UI only", read: false });
+  ledger.takeMessages(scope, current);
+  ledger.finishRun(scope, { ...a, outcome: "succeeded", conclusion: "UI passed" });
+  ledger.update(scope, { ...a, action: "accept" });
+  const b = { taskId: "B", version: 1, inputVersion: "iv" };
+  const decision = ledger.launchDecision(scope, b);
+  assert.ok(decision.approved);
+  assert.equal(decision.action, "launch");
+  assert.equal(codeOf(() => ledger.markReused(scope, { ...b, reuseTaskId: "A" })), "TASK_REUSE_UNAVAILABLE");
+});
+
+test("checkpoint waits for a steer receipt and reads rejected guidance in send order", t => {
+  const { ledger, dispose } = openLedger();
+  t.after(dispose);
+  ledger.submit(scope, { planId: "p", tasks: [task({ taskId: "A" })] });
+  ledger.associateRun(scope, { taskId: "A", version: 1, runId: "r", workerId: "w", inputVersion: null });
+  const current = ledger.taskSummary(scope, "A")!;
+  const first = ledger.queueMessage(scope, current, {
+    fromTaskId: null, text: "v1", read: false, delivery: "steering",
+  });
+  ledger.queueMessage(scope, current, { fromTaskId: null, text: "v2", read: false });
+  assert.deepEqual(ledger.takeMessages(scope, current), []);
+  ledger.setDelivery(scope, current, first, "queued");
+  assert.deepEqual(ledger.takeMessages(scope, current).map(m => m.text), ["v1", "v2"]);
+  assert.deepEqual(ledger.takeMessages(scope, current), []);
+});

@@ -121,6 +121,7 @@ function compactNotifications(notifications: WorkerNotification[]) {
       status: item.status,
       delivery: item.delivery,
       summary: item.summary,
+      ...(item.taskId ? { taskId: item.taskId, version: item.version, reason: item.reason } : {}),
     }));
 }
 

@@ -50,6 +50,7 @@ export class WorkerFailure extends Error {
 /** Evidence written by a per-run guardian just before it exits. */
 export type GuardianEvidence = {
   kind?: "guardian";
+  promptStarted?: boolean;
   reason: "exit" | "timeout" | "cancelled" | "disconnect" | "error";
   exitCode: number | null;
   signal: string | null;

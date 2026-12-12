@@ -658,7 +658,9 @@ export function WorkerHistory({
               return (
                 <div className="worker-notification" key={item.id}>
                   <div className="worker-notification-head">
-                    <StatusPill status={item.status as WorkerStatus} />
+                    {item.status === "blocked" || item.status === "waiting_input"
+                      ? <span className="worker-badge worker-warn">{item.status === "blocked" ? "已阻塞" : "等待答复"}</span>
+                      : <StatusPill status={item.status} />}
                     {item.workerId ? (
                       <button
                         className="worker-link worker-notification-task"
@@ -697,7 +699,11 @@ export function WorkerHistory({
                       </button>
                     ) : null}
                   </div>
-                  <p className="worker-notification-summary">{item.summary}</p>
+                  <p className="worker-notification-summary">
+                    {(item.status === "blocked" || item.status === "waiting_input") && item.reason
+                      ? item.reason.replace(/^WAITING_INPUT: /, "") + " · " : ""}
+                    {item.summary}
+                  </p>
                   {item.taskId ? (
                     <small>任务 {item.taskId}{item.version !== undefined ? " · 版本 " + item.version : ""}{scope}</small>
                   ) : multiScopes && scopeText ? (

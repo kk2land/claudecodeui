@@ -297,6 +297,8 @@ test("task MCP tools are discoverable with the agreed input shapes", async () =>
       "handoff",
       "abandon",
       "reuse",
+      "answer",
+      "retry",
     ]);
   } finally {
     await host.close();

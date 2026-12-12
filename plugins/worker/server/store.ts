@@ -579,11 +579,11 @@ export class WorkerStore {
     ];
     const values: Array<string | number> = [];
     if (query.projectId) {
-      clauses.push("w.project_id=?");
+      clauses.push("COALESCE(w.project_id,json_extract(n.body,'$.projectId'))=?");
       values.push(query.projectId);
     }
     if (query.parentSessionId) {
-      clauses.push("w.parent_session_id=?");
+      clauses.push("COALESCE(w.parent_session_id,json_extract(n.body,'$.parentSessionId'))=?");
       values.push(query.parentSessionId);
     }
     const sort =
@@ -599,10 +599,11 @@ export class WorkerStore {
           COALESCE(
             json_extract(r.body,'$.taskName'),
             json_extract(w.body,'$.taskName'),
+            json_extract(n.body,'$.taskName'),
             ''
           ) AS task_name,
-          w.project_id AS project_id,
-          w.parent_session_id AS parent_session_id
+          COALESCE(w.project_id,json_extract(n.body,'$.projectId')) AS project_id,
+          COALESCE(w.parent_session_id,json_extract(n.body,'$.parentSessionId')) AS parent_session_id
         FROM notifications n
         LEFT JOIN workers w ON w.id = n.worker_id
         LEFT JOIN runs r ON r.id = n.run_id

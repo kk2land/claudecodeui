@@ -66,6 +66,8 @@ const taskUpdateSchema = z.object({
   version: z.number().int().positive("version 必须为正整数"),
   runId: z.string().nullable(),
   action: z.enum(WORKER_TASK_ACTIONS),
+  mode: z.enum(["continue", "fresh"]).optional().describe("Rework: continue in the last native session or start fresh. Defaults to continue for writing or worktree tasks with their own previous run."),
+  baseRef: optionalNonBlank("baseRef 不能为空").describe("retry: use an integrated commit for a blocked worktree"),
   notes: z.string().optional(),
   artifacts: z
     .array(
@@ -201,6 +203,19 @@ export function registerWorkerTaskTools(
   ownerId: string,
 ): void {
   server.registerTool(
+    "worker_send",
+    {
+      description: "Send guidance to active tasks in one plan. steering means native submission in progress (supported AGY ACP or Magpie), queued means checkpoint pickup or automatic continuation on success. Inspect full task result for receipts. Unknown delivery must be reviewed before resending.",
+      inputSchema: {
+        planId: nonBlank("planId 不能为空"),
+        to: z.array(nonBlank("任务编号不能为空")).min(1),
+        text: z.string().trim().min(1).max(2000),
+      },
+    },
+    async ({ planId, to, text }) => result(service.sendTaskMessage(ownerId, planId, to, text)),
+  );
+
+  server.registerTool(
     "worker_task_submit",
     {
       description:
@@ -220,7 +235,7 @@ export function registerWorkerTaskTools(
     "worker_task_update",
     {
       description:
-        "Record an acceptance decision by taskId and version: accept/rework/handoff/abandon/reuse. runId identifies the attempt (null if none); artifacts list evidence paths and commits. Pass view:compact for a compact receipt; pass eventId to ack the matching task/version/run terminal notification in the same call (ack only after a successful CAS). A successful update applies the decision even if ack.acknowledged is false; do not retry the decision. Use standalone worker_ack only for a verified event actually handled that still needs a receipt (for example an old/invalidated terminal record or a reminder with no matching CAS). Codes: TASK_STALE/TASK_NOT_READY/TASK_ALREADY_CLOSED/TASK_INVALID_INPUT",
+        "Record an acceptance decision by taskId and version: accept/rework/handoff/abandon/reuse. For waiting_input use answer with notes to continue. For blocked tasks use retry after resolving the cause, optionally with an integrated baseRef. Retry returns the post-dispatch state; attention=blocked means inspect reason even if status=ready. runId identifies the attempt (null if none); artifacts list evidence paths and commits. Pass view:compact for a compact receipt; pass eventId to ack the matching task/version/run terminal notification in the same call (ack only after a successful CAS). A successful update applies the decision even if ack.acknowledged is false; do not retry the decision. Use standalone worker_ack only for a verified event actually handled that still needs a receipt (for example an old/invalidated terminal record or a reminder with no matching CAS). Codes: TASK_STALE/TASK_NOT_READY/TASK_ALREADY_CLOSED/TASK_INVALID_INPUT",
       inputSchema: taskUpdateSchema.shape,
     },
     async (input) => {

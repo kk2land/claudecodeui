@@ -76,6 +76,8 @@ export const WORKER_TASK_ACTIONS = [
   "handoff",
   "abandon",
   "reuse",
+  "answer",
+  "retry",
 ] as const;
 
 /** One decision applied to the task version identified by the CAS triple. */
@@ -86,6 +88,7 @@ export const WORKER_TASK_ATTEMPT_STATUSES = [
   "pending",
   "running",
   "succeeded",
+  "waiting_input",
   "failed",
   "reused",
   "abandoned",
@@ -149,6 +152,8 @@ export type WorkerTaskUpdateInput = {
   version: number;
   runId: string | null;
   action: WorkerTaskAction;
+  mode?: "continue" | "fresh";
+  baseRef?: string;
   notes?: string;
   artifacts?: WorkerTaskArtifact[];
   /** Return the compact receipt instead of the default attempt snapshot. */
@@ -208,6 +213,14 @@ export type WorkerTaskPlan = {
 
 /** One version's dependency snapshot and its Worker run association. */
 export type WorkerTaskAttempt = {
+  /** Pinned before workspace creation, including a retry on a movable branch. */
+  baseCommit?: string;
+  messages?: {
+    fromTaskId: string | null;
+    text: string;
+    read: boolean;
+    delivery?: "steering" | "delivered" | "unknown" | "pending_resume";
+  }[];
   taskId: string;
   version: number;
   runId: string | null;
@@ -223,6 +236,9 @@ export type WorkerTaskAttempt = {
   artifacts: WorkerTaskArtifact[];
   /** Reviewer/rework notes attached to this attempt. */
   notes?: string | null;
+  handoffNotes?: string | null;
+  promptStarted?: boolean;
+  steerOffset?: number;
   /** Verbatim final text from the run, including any unparsable output or markers. */
   finalText?: string | null;
   /** Actual workspace used by the run, retained even after the Worker record/log is deleted. */
@@ -239,6 +255,10 @@ export type WorkerTaskAttempt = {
 
 /** Full persisted task, including original text and the current attempt association. */
 export type WorkerTask = {
+  pendingMessages?: { fromTaskId: string | null; text: string }[];
+  resumeRunId?: string;
+  retryBaseRef?: string;
+  progressNote?: string;
   parentSessionId: string;
   projectId: string;
   planId: string;
@@ -285,6 +305,8 @@ export type WorkerTask = {
  * and evidence; callers that need them request `full`.
  */
 export type WorkerTaskSummary = {
+  attention?: "blocked" | "waiting_input";
+  progressNote?: string;
   planId: string;
   taskId: string;
   taskName: string;
@@ -396,10 +418,11 @@ export type WorkerTaskCompactResult = {
 
 /**
  * Compact `worker_task_update` receipt: the exact post-CAS task locator plus affected ids and the
- * optional acknowledgement. Built from the decision result only, so it never re-reads the ledger
- * or carries a prior attempt's review fields.
+ * optional acknowledgement. Retry reports the outcome of the dispatch pass.
  */
 export type WorkerTaskCompactReceipt = {
+  attention?: WorkerTaskSummary["attention"];
+  reason?: string | null;
   taskId: string;
   version: number;
   status: WorkerTaskStatus;
@@ -460,6 +483,7 @@ export type WorkerTaskLaunchBlockReason =
 
 /** Everything the runtime needs to create the Worker run for a `launch` decision. */
 export type WorkerTaskLaunchInput = {
+  resumeRunId?: string;
   planId: string;
   taskId: string;
   version: number;
@@ -472,6 +496,7 @@ export type WorkerTaskLaunchInput = {
   taskRole: WorkerTaskRole | null;
   configId: string | null;
   verificationKey: string | null;
+  pendingMessages?: WorkerTask["pendingMessages"];
   /** Rework notes that must be delivered to this attempt. */
   notes?: string | null;
 };

@@ -271,6 +271,16 @@ function handle(message) {
       }
       return;
     }
+    case "turn/steer": {
+      const turnId = "turn-" + params.threadId;
+      if (process.env.TEST_REJECT_STEER_AFTER_CLOSE) {
+        setTimeout(() => send({ id: message.id, error: { code: -32602, message: "turn closed" } }), 550);
+        return;
+      }
+      if (params.expectedTurnId === turnId) reply({ turnId });
+      else send({ id: message.id, error: { code: -32602, message: "wrong turn" } });
+      return;
+    }
     case "turn/interrupt": {
       reply({});
       if (scenario === "cancel" || scenario === "cancel-slow-ack") {

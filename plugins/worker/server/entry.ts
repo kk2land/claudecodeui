@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import express from "express";
+import { parseTaskMail } from "./task-mail.js";
 import type { Request, Response } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { WorkerService } from "./service.js";
@@ -259,6 +260,8 @@ app.post(
   route((req) => service.retryNotifications(req.body?.eventIds)),
 );
 
+app.post("/task-mail", route(req => service.taskMail(bearer(req), parseTaskMail(req.body))));
+
 app.post("/api/worker-mcp", async (req, res) => {
   const owner = service.ownerForToken(bearer(req));
   if (!owner) {
@@ -325,10 +328,12 @@ app.use(
 
 const server = app.listen(0, "127.0.0.1", () => {
   const address = server.address();
-  if (address && typeof address !== "string")
+  if (address && typeof address !== "string") {
+    service.mailPort = address.port;
     process.stdout.write(
       JSON.stringify({ ready: true, port: address.port }) + "\n",
     );
+  }
 });
 
 const actions = new Set<WorkerIpcAction>([

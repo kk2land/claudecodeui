@@ -8287,3 +8287,24 @@ test("DOM: an agy config keeps one model per pool and copies both", async () => 
     mounted.unmount();
   }
 });
+
+test("task graph distinguishes a blocked task and a question and shows progress and mail", async () => {
+  const blocked = graphTask({ taskName: "联测", status: "ready", attention: "blocked", workerId: null, runId: null });
+  const asking = graphTask({ taskId: "B", taskName: "接口", status: "review", attention: "waiting_input",
+    reason: "WAITING_INPUT: 保留旧字段吗？", progressNote: "已查接口", workerId: null, runId: null });
+  const mounted = await mountPlugin({
+    state: () => snapshot({ workers: [], liveTasks: [blocked, asking] }),
+    task: () => ledgerDetail(asking, { attempts: [
+      ledgerAttempt({ status: "waiting_input", messages: [{ fromTaskId: "A", text: "请检查接口", read: true }] }),
+    ] }),
+  });
+  try {
+    await waitFor(() => Boolean(byLabel(mounted.container, "运行中的任务")), "任务图");
+    assert.match(textOf(graphNode(mounted.container, "联测")), /已阻塞/);
+    assert.match(textOf(graphNode(mounted.container, "接口")), /等待答复/);
+    graphNode(mounted.container, "接口").click();
+    await waitFor(() => textOf(mounted.container).includes("保留旧字段吗"), "待答复问题");
+    assert.match(textOf(mounted.container), /已查接口/);
+    assert.match(textOf(mounted.container), /已取走.*请检查接口/);
+  } finally { mounted.unmount(); }
+});

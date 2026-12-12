@@ -149,6 +149,35 @@ async function handlePrompt(id, params, prompt) {
     return;
   }
   const scenario = parseScenario(prompt) || scenarioDefault;
+  if (scenario === "reject-steer" && prompt.startsWith("父会话补充指令")) {
+    sendError(id, -32603, "waiting for a permission or question answer");
+    return;
+  }
+  if (scenario === "reject-steer" && !state.resumed) {
+    fs.writeFileSync(testEnv("TEST_FIRST_PROMPT"), sessionId);
+    await wait(350);
+  }
+  if (!state.resumed && scenario.startsWith("steer")) {
+    if (!state.firstPrompt) {
+      state.firstPrompt = id;
+      if (scenario !== "steer") {
+        writeRaw({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "结论 旧结果 | 验证 通过 | 证据 v1\n" },
+        } } });
+      }
+      fs.writeFileSync(testEnv("TEST_FIRST_PROMPT"), sessionId);
+      return;
+    }
+    sendResult(state.firstPrompt, { stopReason: "end_turn" });
+    await wait(80);
+    if (testEnv("TEST_STEER_429"))
+      sendError(id, 429, "RESOURCE_EXHAUSTED: agy quota exceeded");
+    else if (scenario === "steer-quota") promptResponse(id, state, "quota-message");
+    else if (scenario === "steer-failure") promptResponse(id, state, scenario, testEnv("TEST_STEER_REPLY") || "The revised tests failed.");
+    else promptResponse(id, state, scenario, "结论 steered | 验证 ok | 证据 v2\n" + prompt);
+    return;
+  }
   if (scenario === "quota-hold") {
     const directory = testEnv("TEST_AGY_RELEASE_DIR");
     if (directory) {
@@ -230,7 +259,7 @@ async function handleMessage(message) {
     if (initializeDelay > 0) await wait(initializeDelay);
     sendResult(id, {
       protocolVersion: 1,
-      agentInfo: { name: "fake-agy-acp", version: "1.5.16" },
+      agentInfo: { name: "Antigravity ACP Server", version: testEnv("TEST_AGY_VERSION") || "1.5.30" },
       agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } },
     });
     return;
@@ -253,6 +282,7 @@ async function handleMessage(message) {
     const cwd = typeof params?.cwd === "string" ? params.cwd : process.cwd();
     const state = sessions.get(requested) ?? newState(requested, cwd);
     state.cwd = cwd;
+    state.resumed = true;
     sessions.set(requested, state);
     sendResult(id, { sessionId: requested, configOptions: optionsFor(state) });
     return;

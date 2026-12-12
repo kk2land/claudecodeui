@@ -21,6 +21,7 @@ export const TASK_STATUS: Record<WorkerTaskStatus, { label: string; tone: string
 const ATTEMPT_STATUS: Record<WorkerTaskAttemptStatus, { label: string; tone: string }> = {
   pending: { label: "待执行", tone: "queued" },
   running: { label: "已派发", tone: "active" },
+  waiting_input: { label: "已提问", tone: "warn" },
   succeeded: { label: "执行成功", tone: "ok" },
   failed: { label: "执行失败", tone: "bad" },
   reused: { label: "复用结果", tone: "ok" },
@@ -39,6 +40,13 @@ const REASONS: Record<string, string> = {
   REUSED: "已复用结果",
 };
 
+const MAIL_LABELS = {
+  steering: "追加中",
+  delivered: "引擎已确认",
+  unknown: "投递未确认",
+  pending_resume: "转入续接",
+};
+
 const INVALIDATED_REASONS = new Set([
   "DEPENDENCY_REWORKED",
   "DEPENDENCY_HANDOFF",
@@ -46,6 +54,7 @@ const INVALIDATED_REASONS = new Set([
 ]);
 
 export function taskStatus(task: WorkerTaskSummary) {
+  if (task.attention) return { label: task.attention === "blocked" ? "已阻塞" : "等待答复", tone: "warn" };
   if (task.status === "review" && task.reason && INVALIDATED_REASONS.has(task.reason))
     return { label: "上游已变更，待复核", tone: "warn" };
   return TASK_STATUS[task.status];
@@ -53,7 +62,7 @@ export function taskStatus(task: WorkerTaskSummary) {
 
 /** The shared reason wording for ledger rows, attempts and notifications. */
 export function taskReasonLabel(reason: string): string {
-  return REASONS[reason] ?? reason;
+  return REASONS[reason] ?? reason.replace(/^WAITING_INPUT: /, "");
 }
 
 export function taskReason(task: WorkerTaskSummary): string {
@@ -81,6 +90,7 @@ export function TaskAcceptance({ detail }: { detail: WorkerTaskDetail }) {
             : ""}
         </p>
       ) : null}
+      {summary.progressNote && <p>最新进度 · {summary.progressNote}</p>}
       <details className="worker-task-acceptance">
         <summary>
           <span className="worker-task-acceptance-label">验收要求：</span>
@@ -139,6 +149,9 @@ export function TaskDetailBody({
                   <small>运行 {attempt.runId ?? "尚无运行"}</small>
                   {attempt.workerId === worker?.id && attempt.runId && worker.latestRun?.id === attempt.runId ? <small>运行状态：{STATUS_LABELS[worker.latestRun.status]}</small> : null}
                   {attempt.dependsOn.length ? <small>本次依赖：{attempt.dependsOn.join("、")}</small> : null}
+                  {attempt.messages?.map((message, index) => (
+                    <small key={index}>{message.fromTaskId ?? "父会话"} · {message.delivery ? MAIL_LABELS[message.delivery] : message.read ? "已取走" : "未取走"} · {message.text}</small>
+                  ))}
                   {attempt.reason ? <small title={attempt.reason}>原因：{REASONS[attempt.reason] ?? attempt.reason}</small> : null}
                   {attempt.notes ? <p>备注：{attempt.notes}</p> : null}
                   {attempt.conclusion ? <small>结论：{attempt.conclusion}</small> : null}

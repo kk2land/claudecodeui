@@ -167,14 +167,14 @@ export const AGY_QUOTA_REACHED = "AGY_QUOTA_REACHED";
 
 /**
  * AGY 1.5.16 streams this complete warning as normal assistant text and ends the turn with
- * `end_turn` instead of returning a 429. Keep the match anchored to the whole message so an
- * ordinary answer that merely mentions quota is never reclassified.
+ * `end_turn` instead of returning a 429. Match a complete final warning, not a mention in prose.
  */
 const AGY_QUOTA_TEXT =
   /^\s*⚠\s+Individual quota reached\.\s+Please upgrade your subscription to increase your limits\.\s+Resets in [^\n]+\.\s*$/;
 
 export type AgyAcpParsedRun = AcpParsedStream & {
   /** Concatenated `agent_message_chunk` text for the validated session; null when none. */
+  steerOffset?: number;
   finalText: string | null;
   /** Run-scoped usage from the last prompt result; null when the stream reports none. */
   usage: WorkerUsage | null;
@@ -261,13 +261,19 @@ export function parseAgyAcpRun(
   const sessionId = parsed.validatedSessionId ?? parsed.sessionId;
 
   const chunks: string[] = [];
+  let responseStart: number | undefined;
+  let quotaError: string | null = null;
   let rawUsage: unknown = null;
   for (const { value } of entries) {
     const event = asRecord(value);
     if (!event || event.protocol !== "acp" || typeof event.type !== "string") {
       continue;
     }
-    if (
+    if (event.type === "acp_error" && event.stage === "session/steer" && Number(event.code) === 429) {
+      quotaError = String(event.message);
+    } else if (event.type === "acp_steer" && event.sessionId === sessionId) {
+      responseStart = chunks.length;
+    } else if (
       event.type === "acp_update" &&
       sessionId !== null &&
       event.sessionId === sessionId
@@ -286,19 +292,24 @@ export function parseAgyAcpRun(
   const partial =
     options.partial ?? (!parsed.success || parsed.stopReason !== "end_turn");
   const finalText = chunks.length > 0 ? chunks.join("") : null;
-  const quota = parsed.success && finalText !== null && AGY_QUOTA_TEXT.test(finalText);
+  const response = responseStart ? chunks.slice(responseStart).join("") : finalText;
+  // Older event logs have no steer marker. Their last line can follow an earlier report.
+  const lastLine = response?.trimEnd().split("\n").at(-1);
+  if (parsed.success && lastLine && AGY_QUOTA_TEXT.test(lastLine))
+    quotaError = lastLine.trim();
 
   return {
     ...parsed,
     // The validated session remains intact so a quota-failed run can still be resumed later.
-    ...(quota
+    ...(quotaError
       ? {
           success: false,
           errorCode: AGY_QUOTA_REACHED,
-          error: finalText.trim(),
+          error: quotaError,
         }
       : {}),
     finalText,
+    ...(responseStart === undefined ? {} : { steerOffset: (finalText?.length ?? 0) - (response?.length ?? 0) }),
     usage: mapAgyAcpUsage(rawUsage, partial),
   };
 }

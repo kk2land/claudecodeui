@@ -1689,3 +1689,551 @@ describe("worker task execution regressions", () => {
     assert.equal(service.store.run(completed.runId!)?.status, "completed");
   });
 });
+
+test("a question releases capacity and the answer continues in the dirty worktree", async t => {
+  const { service, project, data, env } = createService(t, root("worker-answer-"), {
+    TEST_FINAL_TEXT: "WORKER_ASK 要保留旧字段吗？",
+    TEST_SCENARIO: "sleep",
+  });
+  initRepo(project);
+  await service.submitTasks("owner-1", {
+    planId: "ask",
+    tasks: [taskItem(service, "parent-1", "A", { workspace: { mode: "worktree" }, writePaths: ["draft"] })],
+  });
+  const [sent] = service.sendTaskMessage("owner-1", "ask", ["A"], "禁止新增数据表");
+  assert.equal(sent?.delivery, "queued");
+  const first = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  assert.equal(first.attention, "waiting_input");
+  const event = service.notifications("owner-1")[0]!;
+  assert.equal(event.status, "waiting_input");
+  assert.match(event.reason!, /保留旧字段/);
+  assert.equal(service.hasActiveWorkers("owner-1"), false);
+  const target = { taskId: "A", version: first.version, runId: first.runId };
+  assert.throws(() => service.updateTask("owner-1", { ...target, action: "accept" }));
+  const old = service.get(first.workerId!).worker;
+  fs.writeFileSync(path.join(old.cwd, "draft"), "unfinished");
+  delete env.TEST_FINAL_TEXT;
+  delete env.TEST_SCENARIO;
+  service.updateTask("owner-1", { ...target, action: "answer", notes: "保留", eventId: event.id });
+  assert.throws(() => service.updateTask("owner-1", { ...target, action: "answer", notes: "删除" }));
+  const second = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  assert.equal(second.workerId, first.workerId, JSON.stringify(second));
+  assert.equal(second.version, 2);
+  assert.equal(second.reason, null);
+  assert.equal(service.get(second.workerId!).worker.latestRun?.nativeSessionId, old.latestRun?.nativeSessionId);
+  const answer = promptText(service, data, second.workerId!, second.runId!);
+  assert.match(answer, /答复 保留/);
+  assert.equal(answer.match(/禁止新增数据表/g)?.length, 1);
+  assert.equal(detail(service, "parent-1", "A").attempts.find(a => a.version === 1)?.messages?.[0]?.delivery, "pending_resume");
+  service.updateTask("owner-1", { taskId: "A", version: 2, runId: second.runId, action: "rework" });
+  const third = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  assert.equal(third.workerId, first.workerId);
+  assert.equal(fs.readFileSync(path.join(service.get(third.workerId!).worker.cwd, "draft"), "utf8"), "unfinished");
+  service.updateTask("owner-1", { taskId: "A", version: 3, runId: third.runId, action: "rework", mode: "fresh" });
+  const fresh = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  assert.notEqual(fresh.workerId, first.workerId);
+  assert.equal(fs.existsSync(path.join(service.get(fresh.workerId!).worker.cwd, "draft")), false);
+});
+
+test("divergent upstreams wake the parent once and retry on an integrated ref", async t => {
+  const { service, project } = createService(t, root("worker-integration-base-"), { TEST_SESSION_ID: "" });
+  initRepo(project);
+  const ids = ["A", "B"];
+  await service.submitTasks("owner-1", {
+    planId: "merge",
+    tasks: [...ids, "C"].map(id => taskItem(service, "parent-1", id, {
+      workspace: { mode: "worktree" }, dependsOn: id === "C" ? ids : [], writePaths: id === "C" ? [] : [id],
+    })),
+  });
+  for (const id of ids) {
+    const task = await waitTaskStatus(service, "parent-1", id, ["review"]);
+    const cwd = service.get(task.workerId!).worker.cwd;
+    fs.writeFileSync(path.join(cwd, id), id);
+    git(cwd, "add", id);
+    git(cwd, "commit", "-qm", id);
+    const commit = git(cwd, "rev-parse", "HEAD");
+    service.updateTask("owner-1", {
+      taskId: id, version: task.version, runId: task.runId, action: "accept",
+      artifacts: [{ path: id, commit }], eventId: service.notifications("owner-1").find(n => n.taskId === id)!.id,
+    });
+    git(project, "merge", "--no-edit", commit);
+  }
+  const blocked = await waitFor(() => detail(service, "parent-1", "C").summary, s => s.attention === "blocked", "blocked");
+  assert.match(blocked.reason!, /TASK_HANDOFF_UNVERIFIED/);
+  const retry = { taskId: "C", version: 1, runId: null, action: "retry" as const };
+  const notice = service.notificationsForScope("owner-1").find(n => n.status === "blocked")!;
+  const stillBlocked = await service.updateTask("owner-1", { ...retry, view: "compact", eventId: notice.id });
+  assert.equal(stillBlocked.attention, "blocked");
+  assert.match(stillBlocked.reason!, /TASK_HANDOFF_UNVERIFIED/);
+  assert.equal(stillBlocked.ack?.acknowledged, true);
+  assert.equal(service.notifications("owner-1").filter(n => n.status === "blocked").length, 1);
+  const result = await service.updateTask("owner-1", { ...retry, baseRef: "HEAD" });
+  assert.equal(result.task.attention, undefined);
+  assert.ok(result.task.runId);
+  const complete = await waitTaskStatus(service, "parent-1", "C", ["review"]);
+  assert.equal(complete.reason, null);
+  const cwd = service.get(complete.workerId!).worker.cwd;
+  for (const id of ids) assert.equal(fs.readFileSync(path.join(cwd, id), "utf8"), id);
+});
+
+for (const engine of ["agy", "codex-magpie", "codex"] as const) {
+  test(`task guidance chooses the native delivery path for ${engine}`, async t => {
+    const dir = temporaryRoot("task-guidance-");
+    const marker = path.join(dir, "active");
+    const log = path.join(dir, "rpc.log");
+    const { service, data } = createService(t, dir, {
+      TEST_SCENARIO: engine === "agy" ? "steer" : engine === "codex-magpie" ? "hold-turn" : "sleep",
+      TEST_FIRST_PROMPT: marker, TEST_LOG: log, TEST_CAPTURE_FILE: marker,
+      TEST_DELAY_MS: "450", TEST_TURN_DELAY_MS: "900",
+    });
+    const configs = service.settings().configs;
+    const config = configs.find(c => c.type === engine) ?? {
+      id: engine + "-default", type: engine, name: engine, enabled: true, concurrency: 1,
+      hardTimeoutSeconds: 8, roles: [], model: null, effort: null,
+    };
+    if (!configs.includes(config)) configs.push(config);
+    service.updateSettings({ configs, defaultConfigId: config.id });
+    await service.submitTasks("owner-1", {
+      planId: "guide", tasks: [taskItem(service, "parent-1", "A", { configId: config.id })],
+    });
+    const read = () => detail(service, "parent-1", "A");
+    await waitFor(() => read().summary, s => {
+      if (!s.runId) return false;
+      if (engine !== "codex-magpie") return fs.existsSync(marker);
+      const events = path.join(data, "logs", s.workerId!, s.runId, "events.log");
+      return fs.existsSync(events) && fs.readFileSync(events, "utf8").includes("turn.started");
+    }, "native turn started", 4500);
+    const [receipt] = service.sendTaskMessage("owner-1", "guide", ["A"], "only v2");
+    assert.equal(receipt?.delivery, engine === "codex" ? "queued" : "steering");
+    const result = await waitFor(read, d => d.summary.status === "review" || !!d.summary.attention, "review", 6500);
+    assert.equal(result.summary.reason, null);
+    const first = result.attempts.find(a => a.version === 1)!;
+    assert.equal(first.messages?.[0]?.delivery, engine === "codex" ? "pending_resume" : "delivered");
+    assert.equal(service.notifications("owner-1").length, 1);
+    if (engine === "codex") {
+      assert.equal(result.summary.version, 2);
+      assert.equal(result.summary.workerId, first.workerId);
+      const captured = JSON.parse(fs.readFileSync(marker, "utf8"));
+      assert.ok(captured.argv.includes("resume"));
+      assert.match(captured.prompt, /only v2/);
+    } else {
+      assert.equal(result.summary.version, 1);
+      if (engine === "agy") assert.match(first.finalText!, /steered.*[\s\S]*only v2/);
+      else assert.match(fs.readFileSync(log, "utf8"), /turn\/steer.*only v2/);
+    }
+  });
+}
+
+for (const version of ["1.4.0", "1.5.30"]) {
+  test(`AGY ${version} unavailable or rejected steering continues once after completion`, async t => {
+    const dir = temporaryRoot("task-agy-fallback-");
+    const marker = path.join(dir, "active");
+    const { service, data } = createService(t, dir, {
+      TEST_SCENARIO: "reject-steer", TEST_FIRST_PROMPT: marker, TEST_AGY_VERSION: version,
+    });
+    const config = { ...service.settings().configs[0]!, id: "agy-test", name: "agy", type: "agy" as const };
+    service.updateSettings({ configs: [config], defaultConfigId: config.id });
+    await service.submitTasks("owner-1", { planId: "guide", tasks: [taskItem(service, "parent-1", "A")] });
+    await waitFor(() => fs.existsSync(marker), Boolean, "AGY first prompt", 4000);
+    const [receipt] = service.sendTaskMessage("owner-1", "guide", ["A"], "only v2");
+    assert.equal(receipt?.delivery, version === "1.4.0" ? "queued" : "steering");
+    const done = await waitTaskStatus(service, "parent-1", "A", ["review"], 5000);
+    assert.equal(done.version, 2);
+    assert.equal(service.notifications("owner-1").length, 1);
+    assert.match(promptText(service, data, done.workerId!, done.runId!), /only v2/);
+    assert.equal(service.store.run(done.runId!)?.nativeSessionId, fs.readFileSync(marker, "utf8"));
+  });
+}
+
+test("AGY tasks use the final streamed question or report in both review and notification", async t => {
+  const { service, env } = createService(t, temporaryRoot("agy-final-"), { TEST_SCENARIO: "report-lines" });
+  const config = { ...service.settings().configs[0]!, id: "agy-test", name: "agy", type: "agy" as const };
+  service.updateSettings({ configs: [config], defaultConfigId: config.id });
+  const run = async (taskId: string, chunks: string[]) => {
+    env.TEST_AGY_REPORT_CHUNKS = JSON.stringify(chunks);
+    await service.submitTasks("owner-1", { planId: "stream", tasks: [taskItem(service, "parent-1", taskId)] });
+    await waitTaskStatus(service, "parent-1", taskId, ["review"]);
+    return detail(service, "parent-1", taskId);
+  };
+  const ask = await run("ask", ["正在检查字段。\n", "WORKER_", "ASK 保留旧字段吗？"]);
+  assert.equal(ask.summary.attention, "waiting_input");
+  assert.equal(service.notifications("owner-1")[0]!.status, "waiting_input");
+  assert.throws(() => service.updateTask("owner-1", {
+    taskId: "ask", version: 1, runId: ask.summary.runId, action: "accept",
+  }));
+  const glued = await run("glued", ["检查完成。", "WORKER_ASK 更新吗？"]);
+  assert.equal(glued.summary.attention, "waiting_input");
+  const old = "结论 旧结果 | 验证 通过 | 证据 v1";
+  const latest = "结论 新结果 | 验证 失败 | 证据 v2";
+  const report = await run("report", [old + "\n", latest]);
+  assert.equal(report.task.conclusion, "新结果");
+  assert.equal(report.task.verification, "失败");
+  assert.deepEqual(report.task.evidence, ["v2"]);
+  assert.equal(report.attempts[0]!.finalText, old + "\n" + latest);
+  assert.equal(service.notifications("owner-1").find(n => n.taskId === "report")!.summary, latest);
+  const joined = await run("joined", [old, latest, "\n```\n", old, "\n```"]);
+  assert.deepEqual(joined.task.evidence, ["v2"]);
+  const legacy = "结论：后续失败\n验证：失败\n证据：`结论.md`";
+  const mixed = await run("mixed", [old + "\n", legacy]);
+  assert.equal(mixed.task.conclusion, "后续失败");
+  assert.equal(service.notifications("owner-1").find(n => n.taskId === "mixed")!.summary,
+    "结论 后续失败 | 验证 失败 | 证据 `结论.md`");
+  const reverse = await run("reverse", [legacy + "\n", latest]);
+  assert.equal(reverse.task.conclusion, "新结果");
+  assert.deepEqual(reverse.task.evidence, ["v2"]);
+  const quota = await run("quota", [
+    old + "\n", "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h39m16s.",
+  ]);
+  assert.equal(quota.summary.reason, "AGY_QUOTA_REACHED");
+  assert.equal(quota.attempts[0]?.status, "failed");
+  assert.deepEqual(quota.task.evidence, []);
+});
+
+for (const cancel of [false, true]) {
+  test(cancel ? "Magpie cancellation during late steer prevents continuation" :
+    "Magpie waits for a late steer rejection and resumes with the missed message once", async t => {
+    const dir = temporaryRoot("magpie-late-");
+    const log = path.join(dir, "rpc.log");
+    const { service, data } = createService(t, dir, {
+      TEST_LOG: log,
+      TEST_SCENARIO: "hold-turn", TEST_TURN_DELAY_MS: "350", TEST_REJECT_STEER_AFTER_CLOSE: "1",
+    });
+    const config = { ...service.settings().configs[0]!, id: "magpie-test", name: "magpie", type: "codex-magpie" as const };
+    service.updateSettings({ configs: [config], defaultConfigId: config.id });
+    await service.submitTasks("owner-1", { planId: "guide", tasks: [taskItem(service, "parent-1", "M")] });
+    const first = await waitFor(() => detail(service, "parent-1", "M").summary, s => {
+      if (!s.runId) return false;
+      const file = path.join(data, "logs", s.workerId!, s.runId, "events.log");
+      return fs.existsSync(file) && fs.readFileSync(file, "utf8").includes("turn.started");
+    }, "first Magpie turn");
+    const [sent] = service.sendTaskMessage("owner-1", "guide", ["M"], "use v2");
+    assert.equal(sent?.delivery, "steering");
+    if (cancel) {
+      await waitFor(() => fs.readFileSync(log, "utf8"), text => text.includes("thread/unsubscribe"), "terminal");
+      await service.cancel({ workerIds: [first.workerId!], pause: false });
+      const task = detail(service, "parent-1", "M");
+      assert.equal(task.summary.version, 1);
+      assert.equal(task.summary.status, "review");
+      assert.equal(task.attempts[0]?.messages?.[0]?.delivery, undefined);
+      assert.equal(service.store.runs(first.workerId!).length, 1);
+      return;
+    }
+    const done = await waitTaskStatus(service, "parent-1", "M", ["review"]);
+    assert.equal(done.version, 2);
+    assert.equal(done.workerId, first.workerId);
+    assert.equal(promptText(service, data, done.workerId!, done.runId!).match(/use v2/g)?.length, 1);
+    assert.deepEqual(service.notifications("owner-1").map(n => n.version), [2]);
+  });
+}
+
+for (const quota of ["warning", "429", "unstructured"]) {
+  test(`AGY steering failure (${quota}) cannot validate the original report`, async t => {
+    const dir = temporaryRoot("agy-steer-quota-");
+    const marker = path.join(dir, "active");
+    const { service } = createService(t, dir, {
+      TEST_SCENARIO: quota === "unstructured" ? "steer-failure" : "steer-quota", TEST_FIRST_PROMPT: marker, TEST_STEER_429: quota === "429" ? "1" : "",
+    });
+    const config = { ...service.settings().configs[0]!, id: "agy-test", name: "agy", type: "agy" as const };
+    service.updateSettings({ configs: [config], defaultConfigId: config.id });
+    await service.submitTasks("owner-1", { planId: "p", tasks: [taskItem(service, "parent-1", "A")] });
+    await waitFor(() => fs.existsSync(marker), Boolean, "AGY initial report");
+    assert.equal(service.sendTaskMessage("owner-1", "p", ["A"], "verify v2")[0]?.delivery, "steering");
+    assert.equal(service.sendTaskMessage("owner-1", "p", ["A"], "second")[0]?.delivery, "queued");
+    const done = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+    const attempt = detail(service, "parent-1", "A").attempts[0]!;
+    const missing = quota === "unstructured";
+    assert.equal(done.reason, missing ? "STEER_REPORT_MISSING" : "AGY_QUOTA_REACHED");
+    assert.equal(attempt.status, "failed");
+    assert.equal(attempt.messages?.[0]?.delivery, missing ? "delivered" : undefined);
+    assert.equal(attempt.messages?.[1]?.delivery, undefined);
+    assert.match(attempt.finalText!, /旧结果/);
+    const summary = service.notifications("owner-1")[0]!.summary;
+    assert.doesNotMatch(summary, /旧结果/);
+    assert.match(summary, missing ? /缺少有效报告/ : /quota/i);
+    if (missing) assert.match(attempt.conclusion!, /revised tests failed/);
+    if (quota === "warning") assert.match(attempt.finalText!, /Individual quota reached/);
+    assert.notEqual(attempt.conclusion, "旧结果");
+    assert.deepEqual(attempt.evidence, []);
+    assert.throws(() => service.updateTask("owner-1", { taskId: "A", version: 1, runId: done.runId, action: "accept" }));
+  });
+}
+
+test("AGY inline examples never open a decision request", async t => {
+  const chunks = ["结论 修复完成 | 验证 通过 | 证据 src/test.ts\n", "示例命令是 `WORKER_ASK 是否继续？`。"];
+  const { service } = createService(t, temporaryRoot("agy-inline-"), {
+    TEST_SCENARIO: "report-lines", TEST_AGY_REPORT_CHUNKS: JSON.stringify(chunks),
+  });
+  const config = { ...service.settings().configs[0]!, id: "agy-test", name: "agy", type: "agy" as const };
+  service.updateSettings({ configs: [config], defaultConfigId: config.id });
+  await service.submitTasks("owner-1", { planId: "p", tasks: [taskItem(service, "parent-1", "A")] });
+  const done = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  assert.equal(done.attention, undefined);
+  assert.equal(detail(service, "parent-1", "A").task.conclusion, "修复完成");
+});
+
+test("pending guidance cannot borrow a cached verification when the checkout becomes clean", async t => {
+  const { service, project, data, env } = createService(t, temporaryRoot("worker-recheck-"), { TEST_SESSION_ID: "" });
+  initRepo(project);
+  const submit = (id: string) => service.submitTasks("owner-1", {
+    planId: "p", tasks: [taskItem(service, "parent-1", id, { verificationKey: "shared" })],
+  });
+  await submit("A");
+  const a = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  service.updateTask("owner-1", { taskId: "A", version: 1, runId: a.runId, action: "accept" });
+  const draft = path.join(project, "draft");
+  fs.writeFileSync(draft, "uncommitted");
+  env.TEST_SCENARIO = "hold";
+  env.TEST_RELEASE_FILE = path.join(data, "release");
+  await submit("B");
+  await waitFor(() => detail(service, "parent-1", "B").summary,
+    b => !!b.runId && service.store.run(b.runId)?.status === "running", "dirty verification");
+  service.sendTaskMessage("owner-1", "p", ["B"], "verify additional case");
+  fs.unlinkSync(draft);
+  fs.writeFileSync(env.TEST_RELEASE_FILE, "");
+  const b = await waitTaskStatus(service, "parent-1", "B", ["review", "accepted"]);
+  assert.equal(b.version, 2);
+  assert.equal(b.status, "review");
+  assert.notEqual(b.runId, a.runId);
+  assert.match(promptText(service, data, b.workerId!, b.runId!), /verify additional case/);
+  assert.ok(service.notifications("owner-1").some(n => n.taskId === "B" && n.version === 2));
+});
+
+for (const mode of ["continue", "fresh"] as const) {
+  test(`cancelled task rework handles unread messages in ${mode} mode`, async t => {
+    const { service, env, data } = createService(t, temporaryRoot("cancel-mail-"), { TEST_SCENARIO: "hang" });
+    await service.submitTasks("owner-1", { planId: "p", tasks: [taskItem(service, "parent-1", "A")] });
+    const first = await waitFor(() => detail(service, "parent-1", "A").summary,
+      a => !!a.runId && !!service.store.run(a.runId)?.nativeSessionId, "Pi session");
+    service.sendTaskMessage("owner-1", "p", ["A"], "ONLY_V2");
+    await service.cancel({ workerIds: [first.workerId!], pause: false });
+    delete env.TEST_SCENARIO;
+    service.updateTask("owner-1", { taskId: "A", version: 1, runId: first.runId, action: "rework", mode, notes: "fix and finish" });
+    const after = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+    const text = promptText(service, data, after.workerId!, after.runId!);
+    assert.match(text, /fix and finish/);
+    assert.equal(text.match(/ONLY_V2/g)?.length ?? 0, mode === "continue" ? 1 : 0);
+    assert.equal(after.workerId === first.workerId, mode === "continue");
+  });
+}
+
+test("restart after retry admission preserves the resolved integration commit", async t => {
+  const { service, project, data, env } = createService(t, temporaryRoot("retry-snapshot-"));
+  const base = initRepo(project);
+  git(project, "branch", "integration");
+  await service.submitTasks("owner-1", { planId: "p", tasks: [
+    taskItem(service, "parent-1", "A", { workspace: { mode: "worktree", baseRef: "missing" } }),
+  ] });
+  const copy = path.join(data, "recovered");
+  fs.mkdirSync(copy);
+  service.workspace.resolve = async () => {
+    await service.store.taskDatabase().backup(path.join(copy, "worker.db"));
+    throw new Error("simulated stop after database snapshot");
+  };
+  await service.updateTask("owner-1", { taskId: "A", version: 1, runId: null, action: "retry", baseRef: "integration" });
+  git(project, "commit", "--allow-empty", "-qm", "advance");
+  git(project, "branch", "-f", "integration", "HEAD");
+  const restored = reopenService(copy, env);
+  try {
+    restored.recoverFromDisk();
+    restored.registerOwner(owner(project), "owner-token-2");
+    await restored.setOwnerPaused("owner-1", false);
+    const after = await waitTaskStatus(restored, "parent-1", "A", ["review"]);
+    assert.equal(after.reason, null);
+    assert.equal(restored.get(after.workerId!).worker.workspace.baseCommit, base);
+  } finally {
+    await restored.close();
+  }
+});
+
+test("AGY delivers one native instruction and resumes only the second", async t => {
+  const dir = temporaryRoot("agy-inbox-");
+  const marker = path.join(dir, "active");
+  const { service, data } = createService(t, dir, { TEST_SCENARIO: "steer", TEST_FIRST_PROMPT: marker });
+  const config = { ...service.settings().configs[0]!, id: "agy-test", name: "agy", type: "agy" as const };
+  service.updateSettings({ configs: [config], defaultConfigId: config.id });
+  await service.submitTasks("owner-1", { planId: "p", tasks: [taskItem(service, "parent-1", "A")] });
+  await waitFor(() => fs.existsSync(marker), Boolean, "AGY active");
+  assert.equal(service.sendTaskMessage("owner-1", "p", ["A"], "NATIVE_ONLY")[0]?.delivery, "steering");
+  assert.equal(service.sendTaskMessage("owner-1", "p", ["A"], "NEXT_ONLY")[0]?.delivery, "queued");
+  const done = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  assert.equal(done.version, 2);
+  const text = promptText(service, data, done.workerId!, done.runId!);
+  assert.match(text, /NEXT_ONLY/);
+  assert.doesNotMatch(text, /NATIVE_ONLY/);
+});
+
+test("private guidance cannot become a verification source or a downstream instruction", async t => {
+  const { service, project, data, env } = createService(t, temporaryRoot("guided-source-"), {
+    TEST_SCENARIO: "hold", TEST_SESSION_ID: "",
+  });
+  initRepo(project);
+  env.TEST_RELEASE_FILE = path.join(data, "release");
+  const check = (id: string) => taskItem(service, "parent-1", id, { verificationKey: "suite" });
+  await service.submitTasks("owner-1", { planId: "p", tasks: [
+    check("A"), taskItem(service, "parent-1", "B", { dependsOn: ["A"] }),
+  ] });
+  service.sendTaskMessage("owner-1", "p", ["A"], "A_ONLY");
+  fs.writeFileSync(env.TEST_RELEASE_FILE, "");
+  const a = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  assert.equal(a.version, 2);
+  service.updateTask("owner-1", { taskId: "A", version: 2, runId: a.runId, action: "accept", notes: "PUBLIC" });
+  const b = await waitTaskStatus(service, "parent-1", "B", ["review"]);
+  const text = promptText(service, data, b.workerId!, b.runId!);
+  assert.match(text, /PUBLIC/);
+  assert.doesNotMatch(text, /A_ONLY/);
+  await service.submitTasks("owner-1", { planId: "p", tasks: [check("C")] });
+  const c = await waitTaskStatus(service, "parent-1", "C", ["review", "accepted"]);
+  assert.equal(c.status, "review");
+  assert.notEqual(c.runId, a.runId);
+});
+
+test("fresh retry drops pending mail from a blocked continuation", async t => {
+  const { service, data, env } = createService(t, temporaryRoot("fresh-retry-"), { TEST_SCENARIO: "hold" });
+  env.TEST_RELEASE_FILE = path.join(data, "release");
+  await service.submitTasks("owner-1", { planId: "p", tasks: [taskItem(service, "parent-1", "A")] });
+  const first = await waitFor(() => detail(service, "parent-1", "A").summary,
+    a => !!a.runId && !!service.store.run(a.runId)?.nativeSessionId, "Pi session");
+  service.sendTaskMessage("owner-1", "p", ["A"], "OLD_MESSAGE");
+  const { configs, defaultConfigId } = service.settings();
+  const current = service.get(first.workerId!).worker.configId;
+  service.updateSettings({ configs: configs.map(c => ({ ...c, enabled: c.id !== current })),
+    defaultConfigId: configs.find(c => c.id !== current)!.id });
+  fs.writeFileSync(env.TEST_RELEASE_FILE, "");
+  const blocked = await waitFor(() => detail(service, "parent-1", "A").summary,
+    a => a.attention === "blocked", "blocked continuation");
+  service.updateSettings({ configs, defaultConfigId });
+  service.updateTask("owner-1", { taskId: "A", version: blocked.version, runId: blocked.runId, action: "retry", mode: "fresh" });
+  const done = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  assert.doesNotMatch(promptText(service, data, done.workerId!, done.runId!), /OLD_MESSAGE/);
+});
+
+test("cancelling a queued continuation keeps its answer and undelivered mail for continue", async t => {
+  const { service, data, env } = createService(t, temporaryRoot("queued-mail-"), {
+    TEST_SCENARIO: "hold", TEST_SESSION_ID: "",
+  });
+  setConcurrency(service, 1);
+  const release = path.join(data, "first");
+  env.TEST_RELEASE_FILE = release;
+  env.TEST_FINAL_TEXT = "WORKER_ASK which database?";
+  const submit = (id: string) => service.submitTasks("owner-1", { planId: "p", tasks: [taskItem(service, "parent-1", id)] });
+  await submit("A");
+  const read = () => detail(service, "parent-1", "A").summary;
+  const first = await waitFor(read, a => !!a.runId && !!service.store.run(a.runId)?.nativeSessionId, "Pi session");
+  delete env.TEST_FINAL_TEXT;
+  env.TEST_RELEASE_FILE = path.join(data, "second");
+  await submit("B");
+  service.sendTaskMessage("owner-1", "p", ["A"], "KEEP_ME");
+  fs.writeFileSync(release, "");
+  const ask = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  service.updateTask("owner-1", { taskId: "A", version: 1, runId: ask.runId, action: "answer", notes: "USE_SQLITE" });
+  const queued = await waitFor(read, a => a.version === 2 && !!a.runId &&
+    service.store.run(a.runId)?.status === "queued", "queued continuation");
+  await service.cancel({ workerIds: [first.workerId!], pause: false });
+  await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  assert.equal(service.store.run(queued.runId!)?.startedAt, null);
+  service.updateTask("owner-1", { taskId: "A", version: 2, runId: queued.runId, action: "rework", mode: "continue", notes: "RESUME_NOW" });
+  fs.writeFileSync(env.TEST_RELEASE_FILE, "");
+  const done = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  assert.equal(done.version, 3);
+  const text = promptText(service, data, done.workerId!, done.runId!);
+  assert.equal(text.match(/KEEP_ME/g)?.length, 1);
+  assert.match(text, /which database\?[\s\S]*USE_SQLITE[\s\S]*RESUME_NOW/);
+  assert.equal(detail(service, "parent-1", "A").task.pendingMessages, undefined);
+});
+
+test("a queued instruction stays ahead of newer guidance when AGY becomes ready", async t => {
+  const dir = temporaryRoot("agy-order-");
+  const marker = path.join(dir, "active");
+  const { service, data } = createService(t, dir, { TEST_SCENARIO: "reject-steer", TEST_FIRST_PROMPT: marker });
+  const config = { ...service.settings().configs[0]!, id: "agy-test", name: "agy", type: "agy" as const };
+  service.updateSettings({ configs: [config], defaultConfigId: config.id });
+  await service.submitTasks("owner-1", { planId: "p", tasks: [taskItem(service, "parent-1", "A")] });
+  const send = (text: string) => service.sendTaskMessage("owner-1", "p", ["A"], text)[0]?.delivery;
+  assert.equal(send("USE_V1"), "queued");
+  await waitFor(() => fs.existsSync(marker), Boolean, "AGY active");
+  assert.equal(send("USE_V2"), "queued");
+  const done = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  assert.equal(done.version, 2);
+  assert.match(promptText(service, data, done.workerId!, done.runId!), /USE_V1.*USE_V2/);
+});
+
+for (const [name, reply] of [
+  ["question", "WORKER_ASK 是否接受这份报告：结论 示例 | 验证 通过 | 证据 v1.log"],
+  ["multiline question", "WORKER_ASK 是否接受这份报告：\n结论 示例 | 验证 通过 | 证据 v1.log"],
+  ["inline example", "格式示例：`结论 示例 | 验证 通过 | 证据 v1.log`。\n实际检查失败，未完成。"],
+  ["mixed formats", "结论 旧工作完成 | 验证 通过 | 证据 old.log\n结论：新工作失败\n验证：失败\n证据：new.log"],
+  ["fenced example", "```text\n结论 示例 | 验证 通过 | 证据 v1.log\n```\nThe actual tests failed."],
+  ["verification only", "验证：失败"],
+  ["evidence only", "证据：无"],
+  ["complete legacy report", "结论：修复完成\n验证：通过\n证据：v2.log"],
+] as const) {
+  test("AGY native follow-up handles " + name, async t => {
+    const dir = temporaryRoot("agy-validate-");
+    const marker = path.join(dir, "active");
+    const { service } = createService(t, dir, {
+      TEST_SCENARIO: "steer-failure", TEST_FIRST_PROMPT: marker, TEST_STEER_REPLY: reply,
+    });
+    const config = { ...service.settings().configs[0]!, id: "agy-test", name: "agy", type: "agy" as const };
+    service.updateSettings({ configs: [config], defaultConfigId: config.id });
+    await service.submitTasks("owner-1", { planId: "p", tasks: [taskItem(service, "parent-1", "A")] });
+    await waitFor(() => fs.existsSync(marker), Boolean, "AGY initial report");
+    assert.equal(service.sendTaskMessage("owner-1", "p", ["A"], "verify v2")[0]?.delivery, "steering");
+    const done = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+    const attempt = detail(service, "parent-1", "A").attempts[0]!;
+    assert.ok(attempt.finalText?.endsWith(reply));
+    const accept = () => service.updateTask("owner-1", { taskId: "A", version: 1, runId: done.runId, action: "accept" });
+    if (name === "mixed formats") {
+      assert.equal(attempt.conclusion, "新工作失败");
+      assert.equal(attempt.verification, "失败");
+      assert.deepEqual(attempt.evidence, ["new.log"]);
+      assert.equal(service.notifications("owner-1")[0]!.summary, "结论 新工作失败 | 验证 失败 | 证据 new.log");
+      return;
+    }
+    if (name === "complete legacy report") {
+      assert.equal(attempt.conclusion, "修复完成");
+      assert.deepEqual(attempt.evidence, ["v2.log"]);
+      assert.equal(service.notifications("owner-1")[0]!.summary, "结论 修复完成 | 验证 通过 | 证据 v2.log");
+      assert.equal(accept().task.status, "accepted");
+      return;
+    }
+    const notice = service.notifications("owner-1")[0]!;
+    assert.doesNotMatch(notice.summary, /旧结果|示例/);
+    assert.notEqual(attempt.conclusion, "示例");
+    assert.equal(attempt.parsed, false);
+    assert.throws(accept);
+    if (name === "question" || name === "multiline question") {
+      assert.equal(notice.status, "waiting_input");
+      assert.equal(done.attention, "waiting_input");
+      assert.match(done.reason!, /是否接受这份报告/);
+    } else {
+      assert.equal(done.reason, "STEER_REPORT_MISSING");
+      assert.equal(attempt.status, "failed");
+    }
+  });
+}
+
+test("failed native spawn keeps the pending message for the next continuation", async t => {
+  const dir = temporaryRoot("launch-mail-");
+  const executable = path.join(dir, "pi.mjs");
+  fs.symlinkSync(piFixture, executable);
+  const release = path.join(dir, "release");
+  const { service, data } = createService(t, dir, { TEST_SCENARIO: "hold", TEST_RELEASE_FILE: release },
+    { executablePaths: { pi: executable, codex: codexFixture, agy: agyFixture,
+      "agy-acp": agyAcpFixture, "codex-magpie": codexMagpieFixture } });
+  await service.submitTasks("owner-1", { planId: "p", tasks: [taskItem(service, "parent-1", "A")] });
+  await waitFor(() => detail(service, "parent-1", "A").summary,
+    a => !!a.runId && !!service.store.run(a.runId)?.nativeSessionId, "Pi session");
+  service.sendTaskMessage("owner-1", "p", ["A"], "MUST_KEEP");
+  fs.unlinkSync(executable);
+  fs.writeFileSync(release, "");
+  const failed = await waitTaskStatus(service, "parent-1", "A", ["review"], 6000);
+  assert.equal(failed.version, 2);
+  assert.ok(service.store.run(failed.runId!)?.startedAt);
+  assert.equal(service.store.run(failed.runId!)?.status, "failed");
+  fs.symlinkSync(piFixture, executable);
+  service.updateTask("owner-1", { taskId: "A", version: 2, runId: failed.runId, action: "rework", mode: "continue" });
+  const done = await waitTaskStatus(service, "parent-1", "A", ["review"]);
+  assert.equal(done.version, 3);
+  assert.equal(promptText(service, data, done.workerId!, done.runId!).match(/MUST_KEEP/g)?.length, 1);
+  assert.equal(detail(service, "parent-1", "A").task.pendingMessages, undefined);
+});

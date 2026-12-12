@@ -74,6 +74,11 @@ export type AcpEvent =
     }
   | {
       protocol: "acp";
+      type: "acp_steer";
+      sessionId: string;
+    }
+  | {
+      protocol: "acp";
       type: "acp_prompt_result";
       sessionId: string;
       stopReason: string | null;
@@ -140,6 +145,7 @@ export type AcpSessionHandle = {
   readonly cwd: string;
   readonly configOptions: readonly AcpConfigOptionSnapshot[];
   readonly closed: boolean;
+  steer?: (text: string) => Promise<"delivered" | "queued" | "unknown"> | undefined;
   setConfigOption(
     option: AcpConfigOptionRequest,
     timeoutMs?: number,
@@ -1191,7 +1197,29 @@ export class AcpConnection {
   }
 
   private createHandle(state: InternalSessionState): AcpSessionHandle {
+    const agent = this.initialized.agentInfo;
+    const version = String(agent?.version).match(/^(\d+)\.(\d+)\./);
+    const canSteer = /antigravity/i.test(String(agent?.name)) && version &&
+      (Number(version[1]) > 1 || (Number(version[1]) === 1 && Number(version[2]) >= 5));
+    let steer: Promise<ReturnType<typeof parsePromptResponse> | null> | undefined;
     return {
+      steer: canSteer ? (text) => {
+        // AGY stream chunks have no prompt ID. Further messages use the checkpoint inbox.
+        if (!state.activePrompt || state.closed || steer) return;
+        state.onEvent?.({ protocol: "acp", type: "acp_steer", sessionId: state.sessionId });
+        const response = this.client.request("session/prompt", {
+          sessionId: state.sessionId, prompt: [{ type: "text", text }],
+        }).then(parsePromptResponse);
+        steer = response.catch(error => {
+          if (error instanceof AcpRpcError && Number(error.rpcCode) === 429)
+            this.emitSessionError(state.onEvent, "session/steer", error, state);
+          return null;
+        });
+        return response.then(
+          result => result.stopReason === "end_turn" ? "delivered" as const : "unknown" as const,
+          error => error instanceof AcpRpcError ? "queued" as const : "unknown" as const,
+        );
+      } : undefined,
       get action() {
         return state.action;
       },
@@ -1269,7 +1297,12 @@ export class AcpConnection {
               { sessionId: state.sessionId, prompt: blocks },
               options?.timeoutMs,
             );
-            const parsed = parsePromptResponse(raw);
+            let parsed = parsePromptResponse(raw);
+            // AGY can settle the original RPC while the steered turn is still streaming.
+            if (steer) {
+              const next = await steer;
+              if (next && parsed.stopReason === "end_turn") parsed = next;
+            }
             state.onEvent?.({
               protocol: "acp",
               type: "acp_prompt_result",
@@ -1288,6 +1321,7 @@ export class AcpConnection {
             this.emitSessionError(state.onEvent, "session/prompt", error, state);
             throw error;
           } finally {
+            steer = undefined;
             state.activePrompt = null;
             state.activeUpdateHook = null;
           }

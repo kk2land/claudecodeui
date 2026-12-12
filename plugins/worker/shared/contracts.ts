@@ -78,7 +78,7 @@ export type WorkerOccupyingStatus = Extract<
 >;
 
 /** `running` marks a soft-budget reminder; the other values describe a terminal result. */
-export type WorkerNotificationStatus = Extract<
+export type WorkerNotificationStatus = "blocked" | "waiting_input" | Extract<
   WorkerStatus,
   "running" | "completed" | "failed" | "cancelled" | "interrupted" | "unknown"
 >;
@@ -442,6 +442,8 @@ export type WorkerRun = {
    */
   legacyCodexProvider?: true;
   exitCode: number | null;
+  /** Start of the AGY follow-up response in UTF-16 code units. */
+  steerOffset?: number;
   /** Final assistant text, or null when the runner produced none. */
   finalText: string | null;
   error: WorkerError | null;
@@ -489,6 +491,9 @@ export type WorkerRecord = {
  * plugin outbox and never consume the user's three-message queue.
  */
 export type WorkerNotification = {
+  projectId?: string;
+  parentSessionId?: string;
+  taskName?: string;
   id: string;
   ownerId: string;
   workerId: string;

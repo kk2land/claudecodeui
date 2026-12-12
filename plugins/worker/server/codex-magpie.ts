@@ -34,6 +34,8 @@ const MAX_BUFFERED_NOTIFICATIONS = 500;
 
 type JsonRecord = Record<string, unknown>;
 
+class MagpieRpcError extends Error {}
+
 /** Per-turn execution input handed over by the worker service. */
 export type CodexMagpieRunInput = {
   cwd: string;
@@ -51,6 +53,7 @@ export type CodexMagpieRunInput = {
    * ignore stop requests for the already-ended turn. The run result still arrives after cleanup.
    */
   onTurnSettled?: () => void;
+  onSteerReady?: (steer: (text: string) => Promise<"delivered" | "queued" | "unknown">) => void;
 };
 
 /**
@@ -91,6 +94,7 @@ type ActiveRun = {
   turnId: string | null;
   input: CodexMagpieRunInput;
   buffer: BufferedNotification[];
+  steers: Promise<unknown>[];
   abortRequested: boolean;
   interruptSent: boolean;
   settled: boolean;
@@ -396,6 +400,7 @@ export class CodexMagpieProcess {
       turnId: null,
       input,
       buffer: [],
+      steers: [],
       abortRequested: false,
       interruptSent: false,
       settled: false,
@@ -557,6 +562,20 @@ export class CodexMagpieProcess {
   private adoptTurn(run: ActiveRun, turnId: string): void {
     if (run.settled || run.turnId !== null) return;
     run.turnId = turnId;
+    run.input.onSteerReady?.(async text => {
+      if (run.terminal || run.settled || run.abortRequested) return "queued";
+      try {
+        const request = this.request("turn/steer", {
+          threadId: run.threadId, expectedTurnId: turnId,
+          input: [{ type: "text", text, text_elements: [] }],
+        }, this.releaseTimeoutMs);
+        run.steers.push(request);
+        const response = asRecord(await request);
+        return response?.turnId === turnId ? "delivered" : "unknown";
+      } catch (error) {
+        return error instanceof MagpieRpcError ? "queued" : "unknown";
+      }
+    });
     this.emit(run, { type: "turn.started" });
     this.flushBuffer(run);
     this.requestInterrupt(run);
@@ -619,7 +638,7 @@ export class CodexMagpieProcess {
     if (error) {
       const detail =
         typeof error.message === "string" && error.message ? error.message : "app-server 请求失败";
-      pending.reject(new Error(detail));
+      pending.reject(new MagpieRpcError(detail));
       return;
     }
     pending.resolve(envelope.result);
@@ -747,7 +766,8 @@ export class CodexMagpieProcess {
   private async finishTerminal(run: ActiveRun): Promise<void> {
     const terminal = run.terminal;
     if (!terminal) return;
-    await this.releaseThread(run.threadId);
+    // A steer rejection can arrive after turn/completed. Finish mailbox delivery before review.
+    await Promise.all([this.releaseThread(run.threadId), Promise.allSettled(run.steers)]);
     if (run.settled) return;
     this.emitTerminal(run, terminal);
     run.settled = true;

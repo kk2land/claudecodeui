@@ -16,7 +16,7 @@
  * A decision approves a launch, approves reuse (`markReused` instead of a run), or reports a
  * blocking reason. `attemptForRun` correlates a Worker result back to its real version.
  *
- * Reuse requires the same plan, the same non-empty `verificationKey`, and the same trusted
+ * Automatic reuse is limited to initial dispatch with the same plan, non-empty `verificationKey` and trusted
  * `inputVersion`, never a dirty/unresolved tree. Only one owner runs at a time: a later task with
  * the same target waits (`OWNER_PENDING`) while the owner is running/review, then reuses after
  * acceptance. A different verification target is independent.
@@ -292,7 +292,8 @@ function canonicalTask(
 
 const EXCERPT_LIMIT = 400;
 
-function excerptOf(text: string | null): string | null {
+function excerptOf(attempt: WorkerTaskAttempt | null | undefined): string | null {
+  const text = attempt?.finalText?.slice(attempt.steerOffset ?? 0);
   if (!text) return null;
   const trimmed = text.trim();
   if (!trimmed) return null;
@@ -352,6 +353,7 @@ type LiveGraphRow = {
   run_id: string | null;
   reason: string | null;
   runtime_reason: string | null;
+  progress_note: string | null;
   verification_key: string | null;
   worker_type: WorkerType | null;
   run_status: WorkerStatus | null;
@@ -361,10 +363,12 @@ type LiveGraphRow = {
 
 //----------------- LEDGER ------------
 
-/**
- * The ledger only needs the WorkerStore's SQLite handle and transaction wrapper; all task tables
- * are created by the store beside the existing records.
- */
+function attention(reason: string | null, runtime?: string | null) {
+  if (reason?.startsWith("WAITING_INPUT: ")) return "waiting_input" as const;
+  if (runtime && !runtime.startsWith("OWNER_PENDING:")) return "blocked" as const;
+  return undefined;
+}
+
 export class TaskLedger {
   private readonly now: () => number;
 
@@ -649,11 +653,43 @@ export class TaskLedger {
           `task ${task.taskId} is already abandoned`,
         );
 
+      if (input.baseRef && input.action !== "retry") invalid("baseRef requires retry");
+      if (input.mode && input.action !== "rework" && input.action !== "retry") invalid("mode requires rework or retry");
       switch (input.action) {
+        case "retry":
+          if (task.status !== "ready" || !task.runtimeReason)
+            throw new TaskLedgerError("TASK_NOT_READY", "Only blocked, unstarted tasks can retry");
+          if (input.mode === "continue") invalid("retry only accepts fresh");
+          if (input.mode === "fresh") {
+            delete task.resumeRunId;
+            delete task.pendingMessages;
+          }
+          if (input.baseRef) {
+            if (task.workspace.mode !== "worktree" || task.resumeRunId)
+              invalid("baseRef requires a new worktree");
+            task.retryBaseRef = input.baseRef;
+          }
+          task.updatedAt = at;
+          this.saveTask(task);
+          return this.updateResult(scope, task, []);
+        case "answer": {
+          const attempt = this.attempt(scope, taskId, task.version);
+          if (attempt?.status !== "waiting_input" || !notes?.trim())
+            invalid("answer requires a pending question and nonempty notes");
+          task.resumeRunId = task.runId ?? undefined;
+          const answer = "问题 " + task.reason!.slice("WAITING_INPUT: ".length) + "\n答复 " + notes;
+          return this.rework(scope, task, answer, at);
+        }
         case "accept":
           return this.accept(scope, task, notes, artifacts, at);
-        case "rework":
+        case "rework": {
+          const editing = task.workspace.mode === "worktree" || task.writePaths.length > 0;
+          const mode = input.mode ?? (editing && task.runId && !task.reusedFromTaskId ? "continue" : "fresh");
+          if (mode === "continue" && (!task.runId || task.reusedFromTaskId))
+            invalid("continue requires a run owned by this task");
+          task.resumeRunId = mode === "continue" ? task.runId! : undefined;
           return this.rework(scope, task, notes, at);
+        }
         case "handoff":
           return this.handoff(scope, task, notes, artifacts, at);
         case "abandon":
@@ -686,6 +722,7 @@ export class TaskLedger {
         `task ${task.taskId} attempt ${task.version} has no successful result`,
       );
     attempt.notes = mergeNotes(attempt.notes ?? null, notes);
+    attempt.handoffNotes = mergeNotes(attempt.handoffNotes ?? null, notes);
     attempt.artifacts = mergeArtifacts(attempt.artifacts, artifacts);
     attempt.updatedAt = at;
     this.saveAttempt(scope, attempt);
@@ -721,6 +758,21 @@ export class TaskLedger {
         "TASK_NOT_READY",
         `task ${task.taskId} is ${task.status}; only a finished result can be reworked`,
       );
+    if (task.resumeRunId) {
+      const previous = this.attempt(scope, task.taskId, task.version)!;
+      if (previous.promptStarted === false)
+        notes = mergeNotes(task.notes ?? null, notes) ?? undefined;
+      const unread = previous.messages?.filter(m => !m.read && !m.delivery);
+      if (unread?.length) {
+        for (const message of unread) {
+          (task.pendingMessages ??= []).push({ fromTaskId: message.fromTaskId, text: message.text });
+          message.delivery = "pending_resume";
+        }
+        this.saveAttempt(scope, previous);
+      }
+    } else {
+      delete task.pendingMessages;
+    }
     const invalidatedVersion = task.version;
     this.staleAttempts(scope, task.taskId, task.version, at);
     task.version += 1;
@@ -737,6 +789,7 @@ export class TaskLedger {
     task.reusedFromVersion = null;
     task.reuseRequestTaskId = null;
     task.runtimeReason = null;
+    delete task.progressNote;
     task.reason = notes?.trim() || "REWORK";
     task.notes = notes?.trim() || null;
     task.updatedAt = at;
@@ -776,6 +829,7 @@ export class TaskLedger {
         `task ${task.taskId} attempt ${task.version} has no record`,
       );
     attempt.notes = mergeNotes(attempt.notes ?? null, notes);
+    attempt.handoffNotes = mergeNotes(attempt.handoffNotes ?? null, notes);
     attempt.artifacts = mergeArtifacts(attempt.artifacts, artifacts);
     attempt.updatedAt = at;
     this.saveAttempt(scope, attempt);
@@ -861,6 +915,7 @@ export class TaskLedger {
       sourceVersion,
       dependsOn: [...task.dependsOn],
       notes: mergeNotes(null, notes),
+      handoffNotes: mergeNotes(null, notes),
       artifacts: mergeArtifacts(prior.artifacts, artifacts),
       parsed: prior.parsed ?? this.attemptParsed(prior),
       createdAt: at,
@@ -954,7 +1009,8 @@ export class TaskLedger {
       typeof query.inputVersion === "string" && query.inputVersion.trim()
         ? query.inputVersion.trim()
         : null;
-    if (inputVersion && task.verificationKey) {
+    // Later versions carry a decision or new instructions that a previous check never saw.
+    if (inputVersion && task.verificationKey && task.version === 1) {
       const owner = this.ownerCandidate(scope, task, inputVersion);
       if (owner?.status === "accepted" && owner.runId)
         return {
@@ -996,7 +1052,9 @@ export class TaskLedger {
       prompt: task.prompt,
       acceptance: task.acceptance,
       dependsOn: [...task.dependsOn],
-      workspace: task.workspace,
+      workspace: task.retryBaseRef ? { ...task.workspace, baseRef: task.retryBaseRef } : task.workspace,
+      resumeRunId: task.resumeRunId,
+      pendingMessages: task.pendingMessages,
       writePaths: [...task.writePaths],
       taskRole: task.taskRole,
       configId: task.configId,
@@ -1016,6 +1074,7 @@ export class TaskLedger {
       version: number;
       runId: string;
       workerId: string;
+      baseCommit?: string;
       inputVersion?: string | null;
     },
   ): WorkerTaskUpdateResult {
@@ -1054,6 +1113,7 @@ export class TaskLedger {
       attempt.status = "running";
       attempt.runId = runId;
       attempt.workerId = workerId;
+      if (input.baseCommit) attempt.baseCommit = input.baseCommit;
       attempt.inputVersion = task.inputVersion;
       attempt.notes = task.notes ?? null;
       attempt.updatedAt = at;
@@ -1073,7 +1133,10 @@ export class TaskLedger {
       taskId: string;
       version: number;
       runId: string;
-      outcome: "succeeded" | "failed";
+      outcome: "succeeded" | "waiting_input" | "failed";
+      rejectedSteer?: boolean;
+      promptStarted?: boolean;
+      steerOffset?: number;
       finalText?: string;
       conclusion?: string;
       verification?: string;
@@ -1092,11 +1155,11 @@ export class TaskLedger {
        */
       verifiedInputUnchanged?: boolean;
     },
-  ): WorkerTaskUpdateResult {
+  ): WorkerTaskUpdateResult & { continuing?: true } {
     const taskId = nonEmpty(input.taskId, "taskId");
     const runId = nonEmpty(input.runId, "runId");
-    if (input.outcome !== "succeeded" && input.outcome !== "failed")
-      invalid("outcome must be succeeded or failed");
+    if (input.outcome !== "succeeded" && input.outcome !== "waiting_input" && input.outcome !== "failed")
+      invalid("outcome must be succeeded, waiting_input or failed");
     const finalText = optionalString(input.finalText, "finalText") ?? null;
     const conclusion = optionalString(input.conclusion, "conclusion") ?? null;
     const verification =
@@ -1158,6 +1221,7 @@ export class TaskLedger {
             `task ${taskId} is ${task.status}, not running`,
           );
         task.status = "review";
+        if (input.promptStarted) delete task.pendingMessages;
         task.conclusion = conclusion;
         task.verification = verification;
         task.evidence = evidence;
@@ -1189,7 +1253,21 @@ export class TaskLedger {
         attempt.updatedAt = at;
         if (input.verifiedInputUnchanged === false)
           this.clearReuseCredential(task, attempt, at);
+        attempt.promptStarted = input.promptStarted;
+        attempt.steerOffset = input.steerOffset;
+        if (input.rejectedSteer) {
+          const steered = attempt.messages?.find(m => m.delivery === "delivered");
+          if (steered) delete steered.delivery;
+        }
+        for (const item of attempt.messages ?? []) {
+          if (item.delivery === "steering") item.delivery = "unknown";
+        }
         this.saveAttempt(scope, attempt);
+        if (input.outcome === "succeeded" && attempt.messages?.some(m => !m.read && !m.delivery)) {
+          task.resumeRunId = runId;
+          const next = this.rework(scope, task, undefined, at);
+          return { ...next, continuing: true };
+        }
         return this.updateResult(scope, task, [], attempt);
       }
 
@@ -1262,15 +1340,18 @@ export class TaskLedger {
           `task ${taskId} is ${task.status}, not ready to reuse`,
         );
       this.requireDependenciesAccepted(scope, task);
-      if (!task.verificationKey)
+      if (task.version !== 1 || !task.verificationKey)
         throw new TaskLedgerError(
           "TASK_REUSE_UNAVAILABLE",
-          `task ${taskId} has no verification key`,
+          `task ${taskId} requires an initial version with a verification key`,
         );
       const target = this.task(scope, reuseTaskId);
+      const targetAttempt = this.attempt(scope, reuseTaskId, 1);
       if (
         !target ||
         target.status !== "accepted" ||
+        target.version !== 1 ||
+        !targetAttempt || targetAttempt.messages?.length ||
         target.planId !== task.planId ||
         target.verificationKey !== task.verificationKey ||
         target.inputVersion !== inputVersion ||
@@ -1281,7 +1362,6 @@ export class TaskLedger {
           `task ${taskId} cannot reuse ${reuseTaskId} for this plan/input`,
         );
       const at = this.timestamp();
-      const targetAttempt = this.attempt(scope, target.taskId, target.version);
       const inherited =
         target.reusedFromTaskId !== null &&
         target.reusedFromTaskId !== target.taskId;
@@ -1436,6 +1516,7 @@ export class TaskLedger {
                 task.run_id,
                 json_extract(task.body,'$.reason') AS reason,
                 json_extract(task.body,'$.runtimeReason') AS runtime_reason,
+                json_extract(task.body,'$.progressNote') AS progress_note,
                 json_extract(task.body,'$.verificationKey') AS verification_key,
                 json_extract(worker.body,'$.type') AS worker_type,
                 run.status AS run_status,
@@ -1470,6 +1551,8 @@ export class TaskLedger {
         runId: row.run_id,
         reason: row.runtime_reason ?? row.reason,
         runtimeReason: row.runtime_reason ?? null,
+        attention: attention(row.reason, row.runtime_reason),
+        progressNote: row.progress_note ?? undefined,
         verificationKey: row.verification_key ?? null,
         parentSessionId: row.parent_session_id,
         projectId: row.project_id,
@@ -1480,6 +1563,55 @@ export class TaskLedger {
         finishedAt: row.finished_at ?? null,
       };
     });
+  }
+
+  peers(task: WorkerTaskSummary) {
+    return this.db.prepare(
+      `SELECT task_id AS taskId, json_extract(body, '$.taskName') AS taskName
+         FROM task_ledger_tasks
+        WHERE parent_session_id=? AND project_id=? AND plan_id=? AND status='running' AND task_id<>?`,
+    ).all(task.parentSessionId, task.projectId, task.planId, task.taskId);
+  }
+
+  queueMessage(scope: WorkerTaskScope, task: WorkerTaskSummary, message: NonNullable<WorkerTaskAttempt["messages"]>[number]) {
+    const attempt = this.attempt(scope, task.taskId, task.version)!;
+    const messages = attempt.messages ??= [];
+    const index = messages.push(message) - 1;
+    this.saveMail(scope, attempt);
+    return index;
+  }
+
+  setDelivery(scope: WorkerTaskScope, task: WorkerTaskSummary, index: number, delivery: "delivered" | "queued" | "unknown") {
+    const attempt = this.attempt(scope, task.taskId, task.version)!;
+    const message = attempt.messages![index]!;
+    if (delivery === "queued") delete message.delivery;
+    else message.delivery = delivery;
+    this.saveMail(scope, attempt);
+  }
+
+  takeMessages(scope: WorkerTaskScope, task: WorkerTaskSummary) {
+    const attempt = this.attempt(scope, task.taskId, task.version)!;
+    // A rejected steer returns to this inbox ahead of subsequent messages.
+    if (attempt.messages?.some(item => item.delivery === "steering")) return [];
+    const unread = attempt.messages?.filter(item => !item.read && !item.delivery) ?? [];
+    for (const item of unread) item.read = true;
+    if (unread.length) this.saveMail(scope, attempt);
+    return unread;
+  }
+
+  private saveMail(scope: WorkerTaskScope, attempt: WorkerTaskAttempt) {
+    this.saveAttempt(scope, attempt);
+    const current = this.requireTask(scope, attempt.taskId);
+    current.updatedAt = this.timestamp();
+    this.saveTask(current);
+  }
+
+  progress(scope: WorkerTaskScope, taskId: string, runId: string, note: string): void {
+    const task = this.requireTask(scope, taskId);
+    this.requireCas(task, task.version, runId);
+    task.progressNote = note;
+    task.updatedAt = this.timestamp();
+    this.saveTask(task);
   }
 
   /**
@@ -1581,7 +1713,7 @@ export class TaskLedger {
         verification,
         evidence,
         parsed,
-        excerpt: excerptOf(rawAttempt?.finalText ?? null),
+        excerpt: excerptOf(rawAttempt),
       };
       if (view === "report")
         compact.finalText = rawAttempt?.finalText ?? null;
@@ -1599,7 +1731,7 @@ export class TaskLedger {
       verification,
       evidence,
       parsed,
-      excerpt: excerptOf(rawAttempt?.finalText ?? null),
+      excerpt: excerptOf(rawAttempt),
       report,
     };
     if (!query.full) return base;
@@ -1780,9 +1912,15 @@ export class TaskLedger {
   } | null {
     const row = this.db
       .prepare(
-        `SELECT body FROM task_ledger_tasks
+        `SELECT t.body FROM task_ledger_tasks t
           WHERE parent_session_id=? AND project_id=? AND plan_id=?
-            AND verification_key=? AND input_version=?
+            AND verification_key=? AND input_version=? AND version=1
+            AND NOT EXISTS (
+              SELECT 1 FROM task_ledger_attempts a
+              WHERE a.parent_session_id=t.parent_session_id AND a.project_id=t.project_id
+                AND a.task_id=t.task_id AND a.version=t.version
+                AND json_array_length(a.body,'$.messages')>0
+            )
             AND status IN ('accepted','running','review') AND run_id IS NOT NULL
             AND task_id<>?
           ORDER BY CASE status WHEN 'accepted' THEN 0 ELSE 1 END,
@@ -1952,6 +2090,7 @@ export class TaskLedger {
       if (attempt.version > version) continue;
       if (
         attempt.status === "stale" ||
+        attempt.status === "waiting_input" ||
         attempt.status === "failed" ||
         attempt.status === "abandoned"
       )
@@ -2078,6 +2217,10 @@ export class TaskLedger {
     return { approved: false, reason, message, task };
   }
 
+  retryResult(scope: WorkerTaskScope, taskId: string): WorkerTaskUpdateResult {
+    return this.updateResult(scope, this.requireTask(scope, taskId), []);
+  }
+
   private updateResult(
     scope: WorkerTaskScope,
     task: WorkerTask,
@@ -2088,7 +2231,7 @@ export class TaskLedger {
       task: this.summaryOf(task),
       attempt: attempt ? this.attemptView(attempt) : null,
       parsed: attempt ? this.attemptParsed(attempt) : false,
-      excerpt: excerptOf(attempt?.finalText ?? null),
+      excerpt: excerptOf(attempt),
       affected,
     };
   }
@@ -2165,6 +2308,8 @@ export class TaskLedger {
       runId: task.runId,
       reason: task.runtimeReason ?? task.reason,
       runtimeReason: task.runtimeReason ?? null,
+      attention: attention(task.reason, task.runtimeReason),
+      progressNote: task.progressNote,
       verificationKey: task.verificationKey,
       inputVersion: attempt?.inputVersion ?? null,
       sourceTaskId: attempt?.sourceTaskId ?? null,

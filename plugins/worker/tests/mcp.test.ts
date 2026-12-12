@@ -70,7 +70,7 @@ async function mcpServer(
   };
 }
 
-test("real MCP handshake exposes 16 tools and executes worker tools", async (t) => {
+test("real MCP handshake exposes 17 tools and executes worker tools", async (t) => {
   const { service, project } = createService(t, temporaryRoot("worker-mcp-"));
   const owner = service.registerOwner(
     {
@@ -105,6 +105,7 @@ test("real MCP handshake exposes 16 tools and executes worker tools", async (t) 
       "worker_plan_save",
       "worker_recover",
       "worker_resume",
+      "worker_send",
       "worker_start",
       "worker_task_result",
       "worker_task_snapshot",

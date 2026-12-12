@@ -76,6 +76,7 @@ function evidence(reason: GuardianEvidence["reason"], groupExited: boolean): Gua
     startedAt,
     finishedAt: new Date().toISOString(),
     groupExited,
+    promptStarted: !!child?.pid,
     error: stopError,
   };
 }

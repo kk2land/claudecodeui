@@ -7,7 +7,10 @@ import type { Request, Response } from "express";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { createService, temporaryRoot } from "./helpers.js";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { parseTaskMail } from "../server/task-mail.js";
+import { createService, owner, temporaryRoot } from "./helpers.js";
 import { createWorkerMcpServer, uiError } from "../server/mcp.js";
 import { parseTaskDetailQuery, parseTaskPanelQuery } from "../server/tasks.js";
 import { WorkerService } from "../server/service.js";
@@ -76,6 +79,10 @@ async function mcpHost(
 ): Promise<{ url: URL; close: () => Promise<void> }> {
   const app = express();
   app.use(express.json());
+  app.post("/task-mail", (req, res) => {
+    const token = req.header("authorization")?.slice(7);
+    res.json(service.taskMail(token, parseTaskMail(req.body)));
+  });
   app.post("/api/worker-mcp", async (req, res) => {
     const header = req.header("authorization");
     const supplied = header?.startsWith("Bearer ") ? header.slice(7) : undefined;
@@ -99,6 +106,7 @@ async function mcpHost(
   await new Promise<void>((resolve) => http.once("listening", resolve));
   const address = http.address();
   if (!address || typeof address === "string") throw new Error("no port");
+  service.mailPort = address.port;
   return {
     url: new URL(`http://127.0.0.1:${address.port}/api/worker-mcp`),
     close: () =>
@@ -396,3 +404,50 @@ test(
     assert.equal(detailAfter.body.attempts[0].conclusion, "集成任务完成");
   },
 );
+
+test("live mail: parent fan-out, scoped peer send, progress and per-attempt receipts", async t => {
+  const dir = temporaryRoot("worker-mail-");
+  const release = path.join(dir, "release");
+  const { service, data, project } = createService(t, dir, {
+    TEST_SCENARIO: "hold", TEST_RELEASE_FILE: release, TEST_SESSION_ID: "",
+  });
+  const mcp = await connected(service, owner(project), "owner-token");
+  t.after(mcp.close);
+  const task = (taskId: string) => ({
+    taskId, taskName: taskId, prompt: taskId, acceptance: "ok",
+    workspace: { mode: "existing" }, writePaths: [],
+  });
+  await mcp.call("worker_task_submit", { planId: "p", tasks: [task("A"), task("B")] });
+  await mcp.call("worker_task_submit", { planId: "other", tasks: [task("C")] });
+  const scope = { parentSessionId: "parent-1", projectId: "project-1" };
+  const detail = (id: string) => service.taskPanelResult(scope, id);
+  const script = (id: string) => {
+    const { workerId, runId } = detail(id).summary;
+    return path.join(data, "logs", workerId!, runId!, "mail.mjs");
+  };
+  await waitFor(async () => ["A", "B", "C"].every(id => fs.existsSync(script(id))), Boolean, "mail scripts");
+  const mail = async (id: string, ...args: string[]) => {
+    const result = await promisify(execFile)(process.execPath, [script(id), ...args]);
+    return JSON.parse(result.stdout);
+  };
+  const sent = await mcp.call("worker_send", { planId: "p", to: ["A", "B", "C"], text: "use v2" });
+  assert.deepEqual(sent.value.map((r: { queued: boolean }) => r.queued), [true, true, false]);
+  assert.equal((await mail("A", "send", "A", "self")).queued, false);
+  assert.equal((await mail("A", "send", "C", "no")).queued, false);
+  assert.equal((await mail("A", "send", "B", "ready")).queued, true);
+  assert.deepEqual((await mail("B", "progress", "checking")).messages, [
+    { fromTaskId: null, text: "use v2", read: true },
+    { fromTaskId: "A", text: "ready", read: true },
+  ]);
+  assert.equal(detail("B").summary.progressNote, "checking");
+  const checked = await mail("B", "check");
+  assert.deepEqual(checked.messages, []);
+  assert.deepEqual(checked.peers, [{ taskId: "A", taskName: "A" }]);
+  assert.deepEqual((await mail("C", "check")).messages, []);
+  assert.equal(service.notifications("owner-1").length, 0);
+  assert.throws(() => service.taskMail("owner-token", { action: "check" }));
+  fs.writeFileSync(release, "");
+  await waitFor(async () => detail("B").summary.status, status => status === "review", "review");
+  assert.equal(detail("B").attempts[0]!.messages?.length, 2);
+  assert.equal(detail("A").attempts[0]!.messages?.[0]?.read, false);
+});
