@@ -5861,22 +5861,23 @@ test("DOM: a bottom position clamped by a growing viewport is not an upward scro
   const requests: string[] = [];
   try {
     await openDetail(mounted);
-    await waitFor(() => textOf(mounted.container).includes("尾页"), "尾页");
+    await waitFor(() => requests.length >= 2 && textOf(byLabel(mounted.container, "对话内容")).includes("尾页"), "尾页");
     const box = byLabel(mounted.container, "对话内容")!;
     const metrics = stubScrollMetrics(box);
     const view = mounted.dom.window as unknown as { Event: new (type: string) => Event };
     // The overview card and the detail surface each read the tail once.
     const baseline = requests.length;
-    // 440px of text in a 400px viewport: the bottom is 40px.
-    metrics.scrollHeight = 440;
-    metrics.clientHeight = 400;
-    metrics.scrollTop = 40;
+    // Keep a full viewport above the bottom at both sizes so opening prefill cannot
+    // mask the scroll gesture. Both offsets remain within the 80px paging threshold.
+    metrics.scrollHeight = 120;
+    metrics.clientHeight = 40;
+    metrics.scrollTop = 80;
     box.dispatchEvent(new view.Event("scroll"));
     await delay(60);
     assert.deepEqual(requests.length, baseline, JSON.stringify(requests));
-    // A viewport grown to 420px leaves a 20px maximum, so the browser clamps the offset.
-    metrics.clientHeight = 420;
-    metrics.scrollTop = 20;
+    // A viewport grown to 60px leaves a 60px maximum, so the browser clamps the offset.
+    metrics.clientHeight = 60;
+    metrics.scrollTop = 60;
     box.dispatchEvent(new view.Event("scroll"));
     await delay(80);
     assert.deepEqual(
