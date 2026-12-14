@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { mailInstructions, type TaskMail } from "./task-mail.js";
 import { WorkerStore } from "./store.js";
 import { WorkspaceManager } from "./worktree.js";
+import { resolveTaskProject } from "./task-projects.js";
 import {
   codexBaseline,
   codexEnvironment,
@@ -123,10 +124,12 @@ import type {
   WorkerSettings,
   WorkerSettingsInput,
   WorkerStartInput,
+  WorkerStartWorkspace,
   WorkerStateQuery,
   WorkerStateSnapshot,
   WorkerStatus,
   WorkerType,
+  WorkerWorkspace,
   WorkerSharedProcessEngine,
   WorkerSharedProcessSnapshot,
   WorkerSharedProcessStopInput,
@@ -154,6 +157,7 @@ import {
 } from "./task-dispatch.js";
 import type {
   TaskActiveWrite,
+  TaskDispatcherOptions,
   TaskStartBinding,
   TaskStartSpec,
 } from "./task-dispatch.js";
@@ -169,6 +173,7 @@ import type {
   WorkerTaskScope,
   WorkerTaskSnapshot,
   WorkerTaskSnapshotQuery,
+  WorkerTaskSubmitItem,
   WorkerTaskSubmitInput,
   WorkerTaskSubmitResult,
   WorkerTaskSummary,
@@ -264,6 +269,34 @@ type NativeSelection = {
 type ImmediateTaskUpdate = WorkerTaskUpdateInput & {
   action: Exclude<WorkerTaskUpdateInput["action"], "retry">;
 };
+
+type TaskMessageDelivery = {
+  taskId: string;
+  runId?: string;
+  queued: boolean;
+  engine?: WorkerType;
+  delivery?: string;
+};
+
+type TaskSelectorSkip = {
+  taskId: string;
+  queued: false;
+  skipped: true;
+  reason: string;
+};
+
+type TaskMessageReceipt = TaskMessageDelivery | TaskSelectorSkip;
+
+type TaskFollowUpOutcome =
+  | {
+      taskId: string;
+      sourceTaskId: string;
+      version: number;
+      status: string;
+      created: boolean;
+      followUpId: string;
+    }
+  | { taskId: string; sourceTaskId: string; skipped: true; reason: string };
 
 type RunHandle = {
   steer?: AcpSessionHandle["steer"];
@@ -377,11 +410,14 @@ export class WorkerService {
     // The ledger lives in the same SQLite database as workers/runs; the dispatcher only turns
     // ledger decisions into Worker admissions and never writes task state itself.
     this.taskLedger = new TaskLedger(this.store, { now: this.now });
-    this.tasks = new TaskDispatcher({
+    const dispatcherOptions: TaskDispatcherOptions = {
       ledger: this.taskLedger,
       now: this.now,
       ownerFor: (scope) => this.taskOwner(scope),
       workerFor: (workerId) => this.store.worker(workerId),
+      // The owner scope stays on the source project; this callback only resolves the checkout
+      // the run executes in, so a target project can never borrow the owner's identity.
+      projectPath: (owner, workspace) => this.resolveProjectPath(owner, workspace),
       // Occupying runs are the existing record of who is writing where; a verification run
       // consults it at admission so it never stamps an input a live writer is changing.
       activeWrites: () => {
@@ -400,21 +436,35 @@ export class WorkerService {
       },
       start: (owner, spec) => this.startTaskRun(owner, spec),
       blocked: (owner, task) => {
+        const gate =
+          task.gate && !task.gate.resolution ? task.gate : null;
+        const gatePending =
+          Boolean(gate) ||
+          Boolean(task.runtimeReason?.startsWith("TASK_GATE_PENDING"));
         const event: WorkerNotification = {
           id: randomUUID(), ownerId: owner.id, workerId: task.workerId ?? "", runId: task.runId ?? "",
           projectId: task.projectId, parentSessionId: task.parentSessionId, taskName: task.taskName,
           taskId: task.taskId, version: task.version, status: "blocked",
           reason: task.runtimeReason!, delivery: "pending", batchId: null,
           createdAt: new Date(this.now()).toISOString(),
-          summary: task.runId ? "已排队，检查依赖产物，修正后补交 handoff"
+          summary: gatePending
+            ? "决策关卡未解决，先用 worker_task_update action=resolve 回答后才会启动"
+            : task.runId ? "已排队，检查依赖产物，修正后补交 handoff"
             : "未启动。检查产物，必要时准备包含全部提交的集成基线后 worker_task_update retry，runId=null，可指定 baseRef",
+          ...(task.next ? { next: task.next } : {}),
+          ...(gate
+            ? { question: gate }
+            : task.question
+              ? { question: task.question }
+              : {}),
         };
         this.store.saveNotification(event);
         this.emitNotification(event);
       },
       cancel: (runId, reason) => this.cancelTaskRun(runId, reason),
       dispatch: () => void this.dispatch(),
-    });
+    };
+    this.tasks = new TaskDispatcher(dispatcherOptions);
     // Pi and AGY own lazy ACP processes; Codex Magpie owns a lazy app-server. None spawn here.
     this.reminderTimer = setInterval(() => this.checkReminders(), 1000);
     this.reminderTimer.unref?.();
@@ -1227,7 +1277,13 @@ export class WorkerService {
       this.assertReplay(existing, "start", fingerprint);
       // The original admission already bound (or never bound) this run; only repair a binding
       // that is missing because the request predates the task ledger.
-      if (binding) this.associateTaskRun(binding, existing.runId, existing.workerId);
+      if (binding)
+        this.associateTaskRun(
+          binding,
+          existing.runId,
+          existing.workerId,
+          this.store.worker(existing.workerId)?.configId,
+        );
       return this.resultOf(existing.workerId, existing.runId);
     }
     // Resolve mutable settings only after replay lookup: an omitted config must not reinterpret a
@@ -1235,6 +1291,9 @@ export class WorkerService {
     // resolves config so an accepted request keeps its retry receipt after a later blacklist save.
     const settings = this.store.settings();
     this.assertProjectWorkersAllowed(owner, settings);
+    // Resolve the target checkout before creating any row: a bad local project id, a blocked
+    // target, or a conflicting actual path fails the request instead of leaving a placeholder.
+    const targetProjectPath = this.resolveProjectPath(owner, input.workspace);
     const { config, plan } = this.resolveStartConfig(input, settings, owner);
     const type = config.type;
     this.rejectNonCodexProvider(type, input.provider);
@@ -1253,6 +1312,14 @@ export class WorkerService {
     const id = randomUUID();
     const runId = randomUUID();
     const createdAt = new Date(this.now()).toISOString();
+    const placeholderWorkspace: WorkerWorkspace = {
+      mode: input.workspace.mode,
+      path: targetProjectPath,
+      projectPath: targetProjectPath,
+      ...(input.workspace.projectId !== undefined
+        ? { projectId: input.workspace.projectId }
+        : {}),
+    };
     const homes = nativeHome(
       type,
       this.options.dataDirectory,
@@ -1301,11 +1368,8 @@ export class WorkerService {
       projectId: owner.projectId,
       projectPath: owner.projectPath,
       writePaths: [...input.writePaths],
-      workspace: {
-        mode: input.workspace.mode,
-        path: owner.projectPath,
-      },
-      cwd: owner.projectPath,
+      workspace: placeholderWorkspace,
+      cwd: targetProjectPath,
       createdAt,
       latestRun: null,
     };
@@ -1321,7 +1385,7 @@ export class WorkerService {
         "start",
         fingerprint,
       );
-      if (binding) this.associateTaskRun(binding, runId, id);
+      if (binding) this.associateTaskRun(binding, runId, id, worker.configId);
     });
     this.prompts.set(
       runId,
@@ -1335,9 +1399,12 @@ export class WorkerService {
     try {
       const workspace = await this.workspace.resolve(
         id,
-        owner.projectPath,
+        targetProjectPath,
         input.workspace,
       );
+      workspace.projectPath = targetProjectPath;
+      if (input.workspace.projectId !== undefined)
+        workspace.projectId = input.workspace.projectId;
       worker.workspace = workspace;
       worker.cwd = workspace.path;
       this.store.replaceWorkspace(id, workspace);
@@ -1357,7 +1424,12 @@ export class WorkerService {
    * Associates a run with its task version idempotently. A stale/closed task rolls the caller's
    * transaction back instead of leaving an unowned run behind.
    */
-  private associateTaskRun(binding: TaskStartBinding, runId: string, workerId: string): void {
+  private associateTaskRun(
+    binding: TaskStartBinding,
+    runId: string,
+    workerId: string,
+    configId?: string,
+  ): void {
     try {
       this.taskLedger.associateRun(binding.scope, {
         taskId: binding.taskId,
@@ -1366,6 +1438,7 @@ export class WorkerService {
         workerId,
         inputVersion: binding.inputVersion,
         baseCommit: binding.baseCommit,
+        ...(configId ? { configId } : {}),
       });
     } catch (error) {
       throw workerTaskFailure(error);
@@ -1463,6 +1536,7 @@ export class WorkerService {
         "WORKER_TYPE_UNSUPPORTED",
         "DSH Worker 已停止支持；历史记录仍可读取，但不能续接",
       );
+    this.assertTargetProjectCurrent(worker);
     const config = configById(settings, worker.configId);
     if (!config || !config.enabled)
       throw new WorkerFailure("WORKER_TYPE_DISABLED", "该 worker 类型已禁用或配置不存在，不能续接");
@@ -1553,7 +1627,8 @@ export class WorkerService {
       // An explicit resume rebinds only this stopped worker to the current generation.
       this.store.saveWorker(rebound);
       this.store.insertRun(run);
-      if (binding) this.associateTaskRun(binding, run.id, worker.id);
+      if (binding)
+        this.associateTaskRun(binding, run.id, worker.id, worker.configId);
       this.store.addRequest(
         requestKey,
         requestId,
@@ -1660,6 +1735,11 @@ export class WorkerService {
         cwd: clean(input.workspace.cwd),
         baseRef: clean(input.workspace.baseRef),
         allowDirtySource: input.workspace.allowDirtySource === true,
+        // Omitted keys stay absent so pre-project replay hashes remain identical.
+        ...(input.workspace.projectId !== undefined
+          ? { projectId: input.workspace.projectId }
+          : {}),
+        ...(input.workspace.setup === true ? { setup: true } : {}),
       },
       writePaths: [...input.writePaths],
       model: clean(input.model),
@@ -2003,7 +2083,7 @@ export class WorkerService {
         let selected: WorkerRun | null = null;
         // Actual write scopes of everything already occupying admission. Unknown and unconfirmed
         // stops keep occupying, while read-only runs and disjoint worktrees never conflict.
-        const heldScopes: { runId: string; projectId: string; paths: string[] }[] = [];
+        const heldScopes: { runId: string; paths: string[] }[] = [];
         for (const active of occupied) {
           const activeWorker = this.store.worker(active.workerId);
           if (!activeWorker) continue;
@@ -2012,7 +2092,6 @@ export class WorkerService {
           if (activeWorker.type === "dsh") continue;
           heldScopes.push({
             runId: active.id,
-            projectId: activeWorker.projectId,
             paths: this.tasks.writeScope(activeWorker),
           });
         }
@@ -2074,7 +2153,7 @@ export class WorkerService {
           const writeScope = this.tasks.writeScope(worker);
           if (
             writeScope.length &&
-            this.writeScopeBlocked(worker, run, writeScope, queued, skipped, heldScopes)
+            this.writeScopeBlocked(run, writeScope, queued, skipped, heldScopes)
           )
             continue;
           selected = run;
@@ -2087,17 +2166,29 @@ export class WorkerService {
           skipped.add(selected.id);
           continue;
         }
+        // Re-validate the live target mapping before recovery or setup: a removed, disabled, or
+        // moved project must fail this run instead of launching from its stale cached root.
+        try {
+          this.assertTargetProjectCurrent(worker);
+        } catch (error) {
+          this.finishAdmissionFailure(selected, error);
+          continue;
+        }
         // A crash between admission and `workspace.resolve` leaves the placeholder row in the
         // project root. Re-resolve the ledger's requested workspace before any launch so the run
         // never starts in the wrong checkout; its role prompt is rebuilt from the ledger as well.
         const workspaceRequest = this.tasks.workspaceRequest(worker, selected.id);
         if (workspaceRequest) {
           try {
+            const targetProjectPath = this.workspaceRoot(worker);
             const resolved = await this.workspace.resolve(
               worker.id,
-              owner.projectPath,
+              targetProjectPath,
               workspaceRequest,
             );
+            resolved.projectPath = targetProjectPath;
+            if (workspaceRequest.projectId !== undefined)
+              resolved.projectId = workspaceRequest.projectId;
             worker.workspace = resolved;
             worker.cwd = resolved.path;
             this.store.replaceWorkspace(worker.id, resolved);
@@ -2139,18 +2230,17 @@ export class WorkerService {
     }
   }
 
-  /** True when an occupying run or an earlier same-project admission already holds these paths. */
+  /** True when an occupying run or an earlier admission already holds overlapping absolute paths. */
   private writeScopeBlocked(
-    worker: WorkerRecord,
     run: WorkerRun,
     writeScope: string[],
     queued: WorkerRun[],
     skipped: Set<string>,
-    heldScopes: { runId: string; projectId: string; paths: string[] }[],
+    heldScopes: { runId: string; paths: string[] }[],
   ): boolean {
-    const conflict = (other: { projectId: string; paths: string[] }): boolean =>
-      other.projectId === worker.projectId &&
-      other.paths.length > 0 &&
+    // Scopes are already canonical absolute paths, so equality, nesting, and symlinks compare
+    // correctly even when two owners name the same checkout through different roots.
+    const conflict = (other: { paths: string[] }): boolean =>
       TaskDispatcher.overlaps(writeScope, other.paths);
     if (heldScopes.some((held) => held.runId !== run.id && conflict(held))) return true;
     for (const earlier of queued) {
@@ -2160,7 +2250,6 @@ export class WorkerService {
       if (!earlierWorker) continue;
       if (
         conflict({
-          projectId: earlierWorker.projectId,
           paths: this.tasks.writeScope(earlierWorker),
         })
       )
@@ -2183,6 +2272,11 @@ export class WorkerService {
           : body;
     }
     if (!prompt) throw new WorkerFailure("PROMPT_MISSING", "运行 prompt 已丢失");
+    // A setup script may have reserved a localhost port for this workspace. The run must know it,
+    // including a direct start and a task rebuilt after restart, so it never guesses another one.
+    const assignedPort = worker.workspace.port;
+    if (typeof assignedPort === "number")
+      prompt += `\n\n本机可用端口：${assignedPort}。执行需要时请自行设置环境变量 PORT=${assignedPort}。`;
     if (this.mailPort) {
       const binding = this.taskLedger.attemptForRun(taskScopeOf(worker), run.id);
       if (binding) {
@@ -3638,7 +3732,13 @@ export class WorkerService {
     // re-checked and dropped instead of advancing the task.
     this.mailTokens.delete(runId);
     const promptStarted = evidence?.promptStarted ?? (status === "completed" || !!run.progress.lastEventAt);
-    const next = this.tasks.finish(worker, run, status, parsed?.finalText ?? null, promptStarted);
+    const next = this.tasks.finish(
+      worker,
+      run,
+      status,
+      parsed?.finalText ?? null,
+      promptStarted,
+    );
     if (status !== "unknown" && next !== "continuing")
       this.notify(worker, run, status, hold);
     this.emitChanged(worker.id);
@@ -3715,7 +3815,7 @@ export class WorkerService {
     this.store.saveRun(current);
     const worker = this.store.worker(current.workerId);
     if (worker) {
-      this.tasks.finish(worker, current, "failed", null);
+      this.tasks.finish(worker, current, "failed", null, false);
       this.notify(worker, current, "failed", false);
       this.emitChanged(worker.id);
     }
@@ -3769,9 +3869,18 @@ export class WorkerService {
       ...fields,
     };
     if (run.error?.code === AGY_QUOTA_REACHED) notification.summary = run.error.message;
+    if (
+      notification.status === "failed" &&
+      fields.next &&
+      !notification.summary.includes(fields.next)
+    )
+      notification.summary += `。下一步：${fields.next}`;
     if (notification.reason?.startsWith("WAITING_INPUT: ")) {
       notification.status = "waiting_input";
-      notification.summary = "请用 worker_task_update action=answer，notes 填答复，或选择 abandon";
+      const options = notification.question?.options;
+      notification.summary =
+        "请用 worker_task_update action=answer，notes 填答复，或选择 abandon" +
+        (options?.length ? "；选项：" + options.join(" / ") : "");
     }
     this.store.saveNotification(notification);
     this.emitNotification(notification);
@@ -3779,12 +3888,387 @@ export class WorkerService {
 
   //------------------ TASK GRAPH --------------
 
-  sendTaskMessage(ownerId: string, planId: string, to: string[], text: string) {
+  /**
+   * Sends one message to a task, or to a selector group (`@all`, `@idle`, an engine, or
+   * `@worktree:<workerId>`). Without `followUpId` this keeps the historical synchronous
+   * per-task receipt. With `followUpId` it creates independent read-only follow-up tasks for
+   * terminal results and returns their new identities, or a reason each target was skipped.
+   */
+  sendTaskMessage(
+    ownerId: string,
+    planId: string,
+    to: string[],
+    text: string,
+  ): TaskMessageDelivery[];
+  sendTaskMessage(
+    ownerId: string,
+    planId: string,
+    to: string[],
+    text: string,
+    followUpId: string,
+  ): Promise<TaskFollowUpOutcome[]>;
+  sendTaskMessage(
+    ownerId: string,
+    planId: string,
+    to: string[],
+    text: string,
+    followUpId?: string,
+  ): TaskMessageReceipt[] | Promise<TaskFollowUpOutcome[]>;
+  sendTaskMessage(
+    ownerId: string,
+    planId: string,
+    to: string[],
+    text: string,
+    followUpId?: string,
+  ): TaskMessageReceipt[] | Promise<TaskFollowUpOutcome[]> {
     const owner = this.requireOwner(ownerId);
     if (owner.paused) throw new WorkerFailure("OWNER_PAUSED", "owner 已暂停");
     this.assertProjectWorkersAllowed(owner, this.store.settings());
     const scope = this.taskScope(owner);
-    return [...new Set(to)].map(id => this.enqueueMessage(scope, planId, id, text, null));
+    if (followUpId === undefined) {
+      const { ids, skipped } = this.selectMessageTargets(
+        scope,
+        planId,
+        to,
+        null,
+        false,
+      );
+      return [
+        ...ids.map((id) => this.enqueueMessage(scope, planId, id, text, null)),
+        ...skipped,
+      ];
+    }
+    if (!followUpId.trim())
+      throw new WorkerFailure("INVALID_INPUT", "followUpId 不能为空");
+    return this.followUpTasks(owner, scope, planId, to, text, followUpId.trim());
+  }
+
+  /** Every task in one plan/owner scope, closed results included, paged through the panel. */
+  private planTaskSummaries(
+    scope: WorkerTaskScope,
+    planId: string,
+  ): WorkerTaskSummary[] {
+    const items: WorkerTaskSummary[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const page = this.taskLedger.panel({
+        parentSessionId: scope.parentSessionId,
+        projectId: scope.projectId,
+        cursor,
+        limit: 200,
+      });
+      items.push(...page.items.filter((task) => task.planId === planId));
+      if (!page.nextCursor) break;
+      cursor = page.nextCursor;
+    }
+    return items;
+  }
+
+  /** True when no native run for this task is still occupying its checkout. */
+  private taskIdle(task: WorkerTaskSummary): boolean {
+    const worker = task.workerId ? this.store.worker(task.workerId) : null;
+    // A retained ledger result without a live Worker row has no active native process.
+    if (!worker) return true;
+    const latest = this.store.latestRun(worker.id);
+    return !latest || !ACTIVE_REFERENCES.includes(latest.status);
+  }
+
+  /** The task's current attempt really succeeded; a failed/waiting result is never a follow-up. */
+  private taskSucceeded(
+    scope: WorkerTaskScope,
+    task: WorkerTaskSummary,
+  ): boolean {
+    if (!task.runId) return false;
+    const attempt = this.taskLedger.taskAttempt(
+      scope,
+      task.taskId,
+      task.version,
+    );
+    return attempt?.status === "succeeded" || attempt?.status === "reused";
+  }
+
+  /**
+   * Expands selectors to concrete task ids. Overlapping selectors and duplicate ids collapse to
+   * one delivery; the sender is always excluded. `@idle` is only valid for an explicit follow-up,
+   * and a follow-up never targets another follow-up (so replaying one key cannot chain new asks).
+   */
+  private selectMessageTargets(
+    scope: WorkerTaskScope,
+    planId: string,
+    to: string[],
+    fromTaskId: string | null,
+    forFollowUp: boolean,
+  ): {
+    ids: string[];
+    skipped: TaskSelectorSkip[];
+  } {
+    const ids = new Set<string>();
+    const skipped: TaskSelectorSkip[] = [];
+    const skip = (taskId: string, reason: string) =>
+      skipped.push({ taskId, queued: false, skipped: true, reason });
+    let tasks: WorkerTaskSummary[] | null = null;
+    const planTasks = (): WorkerTaskSummary[] =>
+      (tasks ??= this.planTaskSummaries(scope, planId));
+    const workerOf = (task: WorkerTaskSummary) =>
+      task.workerId ? this.store.worker(task.workerId) : null;
+    const add = (task: WorkerTaskSummary) => {
+      if (task.taskId !== fromTaskId) ids.add(task.taskId);
+    };
+    for (const raw of to) {
+      const token = raw?.trim();
+      if (!token) continue;
+      if (!token.startsWith("@")) {
+        if (token !== fromTaskId) ids.add(token);
+        continue;
+      }
+      if (forFollowUp && token !== "@idle") {
+        skip(token, "追问只支持终态任务ID或 @idle");
+        continue;
+      }
+      if (!forFollowUp && token === "@idle") {
+        skip(token, "@idle 需要显式 followUpId 发起独立只读追问");
+        continue;
+      }
+      let matches: WorkerTaskSummary[] = [];
+      if (token === "@all") {
+        matches = planTasks();
+      } else if (token === "@idle") {
+        matches = planTasks().filter(
+          (task) =>
+            (task.status === "review" || task.status === "accepted") &&
+            !task.followUp &&
+            this.taskIdle(task) &&
+            this.taskSucceeded(scope, task),
+        );
+      } else if (token.startsWith("@worktree:")) {
+        const reference = this.store.worker(token.slice("@worktree:".length).trim());
+        // The anchor must be a real task in this same plan; a worker from another plan or
+        // project never supplies a directory to message.
+        if (
+          reference &&
+          planTasks().some((task) => task.workerId === reference.id)
+        ) {
+          matches = planTasks().filter((task) => {
+            const worker = workerOf(task);
+            return Boolean(worker && path.resolve(worker.cwd) === path.resolve(reference.cwd));
+          });
+        }
+      } else {
+        const engine = token.slice(1);
+        if (["pi", "codex", "codex-magpie", "agy"].includes(engine)) {
+          matches = planTasks().filter((task) => workerOf(task)?.type === engine);
+        }
+      }
+      // A normal group message only reaches tasks that can actually accept a steer now.
+      if (!forFollowUp)
+        matches = matches.filter((task) => task.status === "running");
+      const matchedBeforeSender = matches.length > 0;
+      if (fromTaskId)
+        matches = matches.filter((task) => task.taskId !== fromTaskId);
+      if (!matches.length) {
+        skip(
+          token,
+          matchedBeforeSender
+            ? "选择器只匹配到发送者"
+            : "选择器没有匹配到同计划任务",
+        );
+        continue;
+      }
+      for (const task of matches) add(task);
+    }
+    return { ids: [...ids], skipped };
+  }
+
+  /**
+   * Creates independent read-only follow-up tasks through the normal submit path. Each task
+   * references one completed attempt in this plan and reuses that task's execution project; it
+   * never resumes the writable native session and never becomes a dependency of the original.
+   */
+  private async followUpTasks(
+    owner: WorkerOwner,
+    scope: WorkerTaskScope,
+    planId: string,
+    to: string[],
+    text: string,
+    followUpId: string,
+  ) {
+    const { ids, skipped } = this.selectMessageTargets(
+      scope,
+      planId,
+      to,
+      null,
+      true,
+    );
+    type Outcome =
+      | {
+          taskId: string;
+          sourceTaskId: string;
+          version: number;
+          status: string;
+          created: boolean;
+          followUpId: string;
+        }
+      | { taskId: string; sourceTaskId: string; skipped: true; reason: string };
+    const outcomes: Outcome[] = skipped.map((item) => ({
+      taskId: item.taskId,
+      sourceTaskId: item.taskId,
+      skipped: true,
+      reason: item.reason,
+    }));
+    const skip = (sourceTaskId: string, reason: string) =>
+      outcomes.push({ taskId: sourceTaskId, sourceTaskId, skipped: true, reason });
+    const pending: { source: WorkerTaskSummary; task: WorkerTaskSubmitItem }[] = [];
+    for (const sourceTaskId of ids) {
+      const source = this.taskLedger.taskSummary(scope, sourceTaskId);
+      if (!source || source.planId !== planId) {
+        skip(sourceTaskId, "任务不存在或不在该计划");
+        continue;
+      }
+      if (source.followUp) {
+        skip(sourceTaskId, "追问任务不能再作为追问目标");
+        continue;
+      }
+      if (
+        (source.status !== "review" && source.status !== "accepted") ||
+        !source.runId ||
+        !this.taskSucceeded(scope, source)
+      ) {
+        skip(sourceTaskId, "仅成功完成且可引用的任务可以追问");
+        continue;
+      }
+      const detail = this.taskLedger.panelResult(scope, sourceTaskId);
+      if (!detail) {
+        skip(sourceTaskId, "任务详情不可用");
+        continue;
+      }
+      const taskId =
+        "followup-" +
+        createHash("sha256")
+          .update(
+            [
+              planId,
+              followUpId,
+              sourceTaskId,
+              source.version,
+              source.runId,
+            ].join("\u0000"),
+          )
+          .digest("hex")
+          .slice(0, 24);
+      // The workspace is deliberately not part of the key: a task created before its worktree
+      // was cleaned must still be reused by the same follow-up id afterwards.
+      const existing = this.taskLedger.taskSummary(scope, taskId);
+      if (existing) {
+        const prior = this.taskLedger.panelResult(scope, taskId);
+        if (
+          existing.followUp?.taskId !== sourceTaskId ||
+          !prior ||
+          prior.task.prompt.trim() !== text.trim()
+        ) {
+          skip(
+            sourceTaskId,
+            "FOLLOWUP_CONFLICT: 同一 followUpId 已用于不同内容",
+          );
+          continue;
+        }
+        outcomes.push({
+          taskId,
+          sourceTaskId,
+          version: existing.version,
+          status: existing.status,
+          created: false,
+          followUpId,
+        });
+        continue;
+      }
+      const worker = source.workerId
+        ? this.store.worker(source.workerId)
+        : null;
+      const projectId = detail.task.workspace.projectId;
+      // Always resolve the live target mapping before creating a new follow-up: a disabled,
+      // removed, or remapped project must skip this source instead of carrying the old report
+      // into a different checkout. This also runs when the original cwd still exists.
+      let resolvedRoot: string;
+      try {
+        resolvedRoot = this.resolveProjectPath(owner, detail.task.workspace);
+      } catch (error) {
+        skip(
+          sourceTaskId,
+          error instanceof Error ? error.message : String(error),
+        );
+        continue;
+      }
+      const attempt = detail.attempts.find(
+        (item) => item.version === source.version && item.runId === source.runId,
+      );
+      const previousRoot =
+        attempt?.workspace?.projectPath ?? worker?.workspace.projectPath;
+      if (
+        projectId !== undefined &&
+        previousRoot !== undefined &&
+        path.resolve(resolvedRoot) !== path.resolve(previousRoot)
+      ) {
+        skip(
+          sourceTaskId,
+          "目标项目目录已变更，不能把原结果送到另一个目录",
+        );
+        continue;
+      }
+      // Prefer the original checkout while it is still usable. After cleanup (or when the
+      // Worker row is gone) fall back to the current root of the same valid target; never
+      // create a new worktree and never re-run setup.
+      const originalUsable =
+        worker !== null &&
+        !this.store.workerCleanedAt(worker.id) &&
+        fs.existsSync(worker.cwd);
+      const cwd = originalUsable ? worker!.cwd : resolvedRoot;
+      const workspace: WorkerStartWorkspace = {
+        mode: "existing",
+        cwd,
+        ...(projectId !== undefined ? { projectId } : {}),
+      };
+      pending.push({
+        source,
+        task: {
+          taskId,
+          taskName: `追问: ${source.taskName}`,
+          prompt: text,
+          acceptance: "只读回答，不修改任何文件；给出结论、验证和证据",
+          workspace,
+          writePaths: [],
+          followUp: {
+            taskId: sourceTaskId,
+            version: source.version,
+            runId: source.runId,
+          },
+        },
+      });
+    }
+    if (!pending.length) return outcomes;
+    let submitted: WorkerTaskSubmitResult;
+    try {
+      submitted = await this.tasks.submit(scope, {
+        planId,
+        tasks: pending.map((item) => item.task),
+      });
+    } catch (error) {
+      throw workerTaskFailure(error);
+    }
+    const receipts = new Map(
+      submitted.tasks.map((receipt) => [receipt.taskId, receipt]),
+    );
+    for (const { source, task } of pending) {
+      const receipt = receipts.get(task.taskId);
+      outcomes.push({
+        taskId: task.taskId,
+        sourceTaskId: source.taskId,
+        version: receipt?.version ?? 1,
+        status: receipt?.status ?? "ready",
+        created: receipt?.created ?? true,
+        followUpId,
+      });
+    }
+    return outcomes;
   }
 
   private enqueueMessage(scope: WorkerTaskScope, planId: string, taskId: string, text: string, fromTaskId: string | null) {
@@ -3815,8 +4299,31 @@ export class WorkerService {
     const task = this.taskLedger.attemptForRun(scope, runId)?.task;
     if (!task || task.runId !== runId || task.status !== "running")
       throw new WorkerFailure("TASK_STALE", "运行已失效");
-    if (input.action === "send")
-      return this.enqueueMessage(scope, task.planId, input.to, input.text, task.taskId);
+    if (input.action === "send") {
+      const rawTo = (input as { to: string | string[] }).to;
+      // A plain single id keeps the historical receipt; groups and selectors return per-target.
+      if (typeof rawTo === "string" && !rawTo.trim().startsWith("@"))
+        return this.enqueueMessage(
+          scope,
+          task.planId,
+          rawTo,
+          input.text,
+          task.taskId,
+        );
+      const { ids, skipped } = this.selectMessageTargets(
+        scope,
+        task.planId,
+        typeof rawTo === "string" ? [rawTo] : rawTo,
+        task.taskId,
+        false,
+      );
+      return [
+        ...ids.map((id) =>
+          this.enqueueMessage(scope, task.planId, id, input.text, task.taskId),
+        ),
+        ...skipped,
+      ];
+    }
     if (input.action === "progress") {
       this.taskLedger.progress(scope, task.taskId, runId, input.text);
       this.emitChanged(worker.id);
@@ -3867,6 +4374,15 @@ export class WorkerService {
     const owner = this.requireOwner(ownerId);
     const scope = this.taskScope(owner);
     const before = this.taskLedger.taskSummary(scope, input.taskId);
+    // Reassignment must name a live, enabled config; otherwise the next launch would only fail
+    // admission and leave the task blocked instead of applying the explicit decision.
+    if (input.configId !== undefined) {
+      const config = configById(this.store.settings(), input.configId);
+      if (!config)
+        throw new WorkerFailure("CONFIG_NOT_FOUND", "worker 配置不存在");
+      if (!config.enabled)
+        throw new WorkerFailure("WORKER_TYPE_DISABLED", "该 worker 配置已停用");
+    }
     // Rework creates a new run immediately. A previous run that still occupies its paths without
     // a confirmed stop (unknown after restart, or stopping with no live handle) must not be
     // bypassed by a second Worker: refuse until recover()/stop confirmation releases it.
@@ -5270,6 +5786,54 @@ export class WorkerService {
     const access = this.projectWorkerAccess(owner, settings);
     if (!access.enabled)
       throw new WorkerFailure(access.code, access.message);
+  }
+
+  /**
+   * Resolves the checkout root for a start request. The owner keeps its own project identity;
+   * only the workspace root moves. A blocked target or an unknown local project id is refused
+   * here, before any worktree is created or any native process can start from a stale cwd.
+   */
+  private resolveProjectPath(
+    owner: Pick<WorkerOwner, "projectId" | "projectPath">,
+    workspace: WorkerStartWorkspace,
+  ): string {
+    try {
+      return resolveTaskProject(
+        owner,
+        workspace,
+        this.store.settings().blockedProjectIds,
+      );
+    } catch (error) {
+      if (error instanceof WorkerFailure) throw error;
+      throw new WorkerFailure(
+        "PROJECT_PATH_INVALID",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  /** Actual checkout root a Worker executes in; never its source project identity. */
+  private workspaceRoot(worker: WorkerRecord): string {
+    return worker.workspace.projectPath ?? worker.projectPath;
+  }
+
+  /**
+   * Re-checks a cross-project worker against the live catalog before it launches again. A target
+   * that was removed, disabled, or moved must not start from its old cached root; the owner's own
+   * project keeps the existing host behavior for already-started workers.
+   */
+  private assertTargetProjectCurrent(worker: WorkerRecord): void {
+    const projectId = worker.workspace.projectId;
+    if (projectId === undefined || projectId === worker.projectId) return;
+    const root = this.resolveProjectPath(worker, {
+      mode: worker.workspace.mode,
+      projectId,
+    });
+    if (path.resolve(root) !== path.resolve(this.workspaceRoot(worker)))
+      throw new WorkerFailure(
+        "PROJECT_PATH_CHANGED",
+        "目标项目目录已变更，请重新提交任务",
+      );
   }
 
   private requireOwner(ownerId: string): WorkerOwner {

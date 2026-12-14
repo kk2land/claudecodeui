@@ -405,6 +405,153 @@ test(
   },
 );
 
+test(
+  "real service: gate blocks, resolve replays, launch carries the decision, follow-up freezes the report",
+  { timeout: 45000 },
+  async (t: TestContext) => {
+    const root = temporaryRoot("worker-task-gate-");
+    const { service, project, data } = createService(t, root, {
+      TEST_FINAL_TEXT: REPORT,
+    });
+    const mcp = await connected(service, owner(project), "gate-token");
+    t.after(mcp.close);
+
+    const gate = { question: "选择执行模式？", options: ["a", "b"] };
+    const submitted = await mcp.call("worker_task_submit", {
+      planId: "plan-gate",
+      tasks: [
+        {
+          taskId: "G",
+          taskName: "关卡任务",
+          prompt: "执行关卡任务",
+          acceptance: "按决定执行并通过自检",
+          workspace: { mode: "existing" },
+          writePaths: [],
+          gate,
+        },
+      ],
+    });
+    assert.equal(submitted.isError, false);
+    assert.equal(submitted.value.tasks[0].status, "ready");
+
+    // Unresolved gates block before any real run and surface the decision in the notification.
+    const blocked = await waitFor(
+      async () => {
+        const context = await mcp.call("worker_context", {});
+        return (context.value.notifications as any[]).find(
+          (item) => item.taskId === "G" && item.status === "blocked",
+        );
+      },
+      (item) => item !== undefined,
+      "gate block notification",
+    );
+    assert.match(blocked.reason, /^TASK_GATE_PENDING:/);
+    assert.deepEqual(blocked.question, gate);
+    const before = (await mcp.call("worker_task_result", { taskId: "G" }))
+      .value;
+    assert.equal(before.summary.status, "ready");
+    assert.equal(before.summary.runId, null);
+    assert.equal(before.attempt.runId, null);
+    assert.deepEqual(before.summary.gate, gate);
+    assert.match(before.summary.next, /action=resolve/);
+
+    const decision = {
+      taskId: "G",
+      version: before.summary.version,
+      runId: null,
+      action: "resolve",
+      notes: "a",
+    };
+    const resolved = await mcp.call("worker_task_update", decision);
+    assert.equal(resolved.isError, false);
+    assert.equal(resolved.value.task.gate.resolution, "a");
+    const replayed = await mcp.call("worker_task_update", decision);
+    assert.equal(replayed.isError, false);
+    assert.equal(replayed.value.task.gate.resolution, "a");
+    assert.equal(replayed.value.task.version, before.summary.version);
+
+    const done = await waitFor(
+      async () =>
+        (await mcp.call("worker_task_result", { taskId: "G" })).value,
+      (value) => value.summary.status === "review",
+      "gated task review",
+    );
+    assert.ok(done.summary.workerId && done.summary.runId);
+    const promptPath = path.join(
+      data,
+      "logs",
+      done.summary.workerId,
+      done.summary.runId,
+      "prompt.md",
+    );
+    const prompt = await waitFor(
+      async () =>
+        fs.existsSync(promptPath) ? fs.readFileSync(promptPath, "utf8") : "",
+      (value) => value !== "",
+      "launch prompt",
+    );
+    assert.equal(
+      prompt.match(/关卡决定: 选择执行模式？ => a/g)?.length,
+      1,
+    );
+    assert.equal(prompt.match(/选择执行模式？/g)?.length, 1);
+    assert.equal(prompt.match(/=> a(?!\w)/g)?.length, 1);
+
+    // A completed report can seed an independent read-only follow-up task; the original stays put.
+    const source = {
+      taskId: "G",
+      version: done.summary.version,
+      runId: done.summary.runId,
+    };
+    const follow = await mcp.call("worker_task_submit", {
+      planId: "plan-gate",
+      tasks: [
+        {
+          taskId: "F",
+          taskName: "追问任务",
+          prompt: "基于原报告补充说明",
+          acceptance: "回答基于原报告且不改动原任务",
+          workspace: { mode: "existing" },
+          writePaths: [],
+          followUp: source,
+        },
+      ],
+    });
+    assert.equal(follow.isError, false);
+    const created = (
+      await mcp.call("worker_task_result", { taskId: "F" })
+    ).value;
+    assert.deepEqual(created.summary.followUp, source);
+    assert.deepEqual(created.summary.dependsOn, []);
+
+    const followDone = await waitFor(
+      async () =>
+        (await mcp.call("worker_task_result", { taskId: "F" })).value,
+      (value) => value.summary.status === "review",
+      "follow-up review",
+    );
+    const followPromptPath = path.join(
+      data,
+      "logs",
+      followDone.summary.workerId,
+      followDone.summary.runId,
+      "prompt.md",
+    );
+    const followPrompt = fs.readFileSync(followPromptPath, "utf8");
+    assert.match(followPrompt, /## 追问来源（只读）/);
+    assert.match(followPrompt, /原任务: G 关卡任务/);
+    assert.match(followPrompt, /结论: 集成任务完成/);
+    assert.match(followPrompt, /证据: plugins\/worker\/tests\/task-integration\.test\.ts/);
+
+    const original = (await mcp.call("worker_task_result", { taskId: "G" }))
+      .value;
+    assert.equal(original.summary.version, done.summary.version);
+    assert.equal(original.summary.status, "review");
+    assert.equal(original.summary.runId, done.summary.runId);
+    assert.equal(original.conclusion, done.conclusion);
+  },
+);
+
 test("live mail: parent fan-out, scoped peer send, progress and per-attempt receipts", async t => {
   const dir = temporaryRoot("worker-mail-");
   const release = path.join(dir, "release");

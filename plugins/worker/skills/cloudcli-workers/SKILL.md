@@ -10,7 +10,8 @@ any skill marked disabled uses normal tools. When project Workers are enabled, d
 implementation and validation to Workers. Work directly only when project Workers are explicitly
 disabled or the environment has no configured Worker workflow. Then follow this checklist. Details
 are in `references/routing.md` and `references/workflows.md`. `references/legacy.md` is only for an
-old host or an existing Markdown plan.
+old host or an existing Markdown plan. Gates, follow-ups, grouped messages, the start-failure
+breaker, local cross-project targets, and worktree setup are in `references/coordination.md`.
 
 ## 1. Gate
 
@@ -23,6 +24,8 @@ old host or an existing Markdown plan.
 - With an old tool list, use the legacy gate and `worker_context({ view: "compact" })` when
   supported, checking `projectWorkers.enabled === false` first. Do not fail the gate because an old
   schema lacks `capabilities`.
+- For a task that must run in another local project, use `worker_context({ view: "projects" })` when
+  supported and pass its enabled id as `workspace.projectId`; the owner stays the source project.
 - In a normal new session, submit the batch directly after the gate. Query `worker_task_snapshot` or
   the full `worker_context` only for real recovery, a scope change, or missing configuration.
 
@@ -53,6 +56,11 @@ old host or an existing Markdown plan.
 - Submit once with `worker_task_submit`: `planId` plus shared `baseline`, `constraints`, and `checks`;
   tasks carry a stable `taskId`, `taskName`, `prompt`, independent `acceptance`, explicit
   `workspace`, `writePaths`, and optional `dependsOn`, `taskRole`, `configId`, `verificationKey`.
+- A pre-launch decision is `gate: {question, options?}`: it blocks the task with
+  `TASK_GATE_PENDING` until `action: "resolve"` records the answer in `notes`. An independent
+  read-only follow-up is `followUp: {taskId, version, runId}` with `writePaths: []`; it freezes the
+  accepted report, gets a new `taskId`, and is not a dependency. Never combine `verificationKey`
+  with either.
 - Keep `taskId` stable across the parent/project scope, not just one plan. `rework` keeps it; a new
   unrelated task gets a new ID. `dependsOn` only for a required accepted artifact or fixed version;
   independent items run in parallel. The server auto-releases downstream after acceptance. Do not
@@ -87,6 +95,15 @@ old host or an existing Markdown plan.
   `worker_ack`; notifications, reminders, and acceptance behavior are otherwise unchanged.
 - `accept`: `review`, successful attempt, accepted dependencies; idempotent.
 - `rework`: `review` or `accepted`; same `taskId`, new attempt, version + 1; invalidates downstream.
+- `answer`: a `waiting_input` task, with the choice in `notes`; an option outside the asked list is
+  rejected. `resolve` answers a gate with the current version and `runId: null`; the same answer is
+  idempotent, a different one conflicts.
+- `retry`: only an undispatched/blocked task (`runId: null`). A real start failure is a persisted
+  attempt and stays in `review` with its non-null `runId`; recover with `rework` at the current
+  version, preferring `mode: "fresh"` if it never started. The third consecutive real start failure
+  requires explicit `reopen: true`; do not auto-retry. Pass `configId` on `retry`/`rework` to change
+  config; the task id and submission identity stay, and rework bumps the version with prior
+  attempts preserved.
 - `handoff`: an existing result (`running`/`review`/`accepted`); same `taskId`/`version`/`runId`,
   add artifacts (path plus optional commit, the evidence reference) and notes; no separate evidence
   input. No new attempt or run and no downstream invalidation.
@@ -103,8 +120,24 @@ old host or an existing Markdown plan.
 - `worker_task_snapshot` defaults to unresolved tasks and is paged with `nextCursor`.
   `worker_task_result` returns a summary by default; prefer `view: "compact"` for review and
   `full: true` only for intentional history.
+- Read `summary.next` (and the notification's `next`) for the concrete recovery step. A task's
+  `startFailures`, `question`, `gate`, and `targetProjectId` are read-only context.
 
-## 5. Waiting, Stop, and budget
+## 5. Coordinate
+
+- `worker_send.to` is an array: task ids plus `@all`, `@idle`, `@pi`, `@codex`, `@agy`,
+  `@codex-magpie`, and `@worktree:<workerId>` (same actual directory). Overlaps deduplicate, the
+  sender is excluded, and the reply lists each recipient's delivery or skip. `@idle` excludes queued
+  tasks and tasks produced by an automatic follow-up dispatch; group selectors address active tasks.
+  Terminal tasks need `followUpId` (an idempotency key) and start independent read-only follow-ups.
+  Running tasks keep the normal steering/queue path.
+- Children use `mail.mjs send '<target>' '<message>'` with one target string (task id or group
+  selector except `@idle`) for guidance only; they cannot pass an array, start follow-ups, or
+  dispatch recursively.
+- A `worktree` task may set `setup: true` (new worktree only) to apply the target repo's local
+  `info/cloudcli-worker.json` copy/setup/cleanup/port/env preset. Without it, behavior is unchanged.
+
+## 6. Waiting, Stop, and budget
 
 - A soft reminder first fires at 600 seconds or 20 steps, then every 600 seconds while delivered; it
   never auto-stops. Check for new valid output; running, step count, and a live process are not
@@ -122,7 +155,7 @@ old host or an existing Markdown plan.
 - After a Stop, wait for explicit continuation; do not resume an `unknown` run or an unconfirmed
   cancellation.
 
-## 6. Finish
+## 7. Finish
 
 - Verify the real changes/evidence/dependencies; reconcile old Markdown against the ledger or actual
   run state, not self-reports. Merge only within authorization. Clean only a plugin-created, stopped,

@@ -53,6 +53,11 @@ const INVALIDATED_REASONS = new Set([
   "DEPENDENCY_ABANDONED",
 ]);
 
+function coveredReason(reason: string | null | undefined, gate: boolean, question: boolean): boolean {
+  if (!reason) return false;
+  return (gate && reason.startsWith("TASK_GATE_PENDING")) || (question && reason.startsWith("WAITING_INPUT"));
+}
+
 export function taskStatus(task: WorkerTaskSummary) {
   if (task.attention) return { label: task.attention === "blocked" ? "已阻塞" : "等待答复", tone: "warn" };
   if (task.status === "review" && task.reason && INVALIDATED_REASONS.has(task.reason))
@@ -79,18 +84,39 @@ function taskKey(task: Pick<WorkerTaskSummary, "projectId" | "parentSessionId" |
 
 export function TaskAcceptance({ detail }: { detail: WorkerTaskDetail }) {
   const { summary, task } = detail;
+  const gate = summary.gate;
+  const question = summary.question;
+  const reason = coveredReason(summary.reason, Boolean(gate), Boolean(question)) ? null : summary.reason;
   return (
     <div className="worker-task-detail">
       {summary.status === "waiting" || summary.reason ? (
         <p className="worker-task-wait">
           状态：{taskStatus(summary).label}
-          {summary.reason ? " · " + taskReason(summary) : ""}
+          {reason ? " · " + taskReason(summary) : ""}
           {summary.status === "waiting" && summary.dependsOn.length
             ? " · 依赖 " + summary.dependsOn.join("、")
             : ""}
         </p>
       ) : null}
       {summary.progressNote && <p>最新进度 · {summary.progressNote}</p>}
+      {gate ? (
+        <div className="worker-task-note">
+          <strong>决策关卡</strong>
+          <p>{gate.question}</p>
+          {gate.options?.length ? <p className="worker-task-options">可选答案：{gate.options.join(" / ")}</p> : null}
+          <p>{gate.resolution ? "已决定：" + gate.resolution : "尚未决定，任务不会启动"}</p>
+        </div>
+      ) : null}
+      {question ? (
+        <div className="worker-task-note">
+          <strong>待回答追问</strong>
+          <p>{question.question}</p>
+          {question.options?.length ? <p className="worker-task-options">可选答案：{question.options.join(" / ")}</p> : null}
+        </div>
+      ) : null}
+      {summary.next ? <p>下一步：{summary.next}</p> : null}
+      {summary.startFailures ? <p className="worker-task-failure">连续启动失败 {summary.startFailures} 次</p> : null}
+      {summary.targetProjectId ? <p>目标项目：{summary.targetProjectId}</p> : null}
       <details className="worker-task-acceptance">
         <summary>
           <span className="worker-task-acceptance-label">验收要求：</span>
@@ -113,12 +139,16 @@ export function TaskDetailBody({
   onOpenRun(workerId: string, runId: string): void;
 }) {
   const task = detail.task;
+  const followUp = task.followUp;
+  const gate = task.gate;
+  const question = task.question;
   return (
     <div className="worker-task-detail">
       {detail.task.conclusion ? <p>结论：{detail.task.conclusion}</p> : null}
       {detail.task.verification ? <p>验证：{detail.task.verification}</p> : null}
       {detail.task.evidence.length ? <p>证据：{detail.task.evidence.join("、")}</p> : null}
       {detail.task.reusedFromTaskId ? <p>复用任务：{detail.task.reusedFromTaskId}</p> : null}
+      {followUp ? <p>追问来源：{followUp.taskId} · 版本 {followUp.version} · 运行 {followUp.runId}</p> : null}
       {([ ["依赖任务", detail.upstream], ["下游任务", detail.downstream] ] as const).map(([label, items]) => items.length ? (
         <div key={label}>
           <strong>{label}</strong>
@@ -138,6 +168,13 @@ export function TaskDetailBody({
           {detail.attempts.map((attempt) => {
             const status = ATTEMPT_STATUS[attempt.status];
             const historical = attempt.version < task.version;
+            const reason = historical || !coveredReason(attempt.reason, Boolean(gate), Boolean(question))
+              ? attempt.reason
+              : null;
+            const current = worker && attempt.workerId === worker.id && attempt.runId && worker.latestRun?.id === attempt.runId
+              ? worker
+              : null;
+            const workspace = current?.workspace ?? attempt.workspace;
             const review = historical && task.status !== "accepted" && task.status !== "abandoned" &&
               (attempt.status === "succeeded" || attempt.status === "reused");
             return (
@@ -147,12 +184,15 @@ export function TaskDetailBody({
                   <span>版本 {attempt.version} · {attempt.kind === "reuse" ? "复用" : "运行"} · 负责人 {attempt.workerId ?? "未分配"}</span>
                   {historical ? <small>{review ? "历史结果，当前版本需重新复核" : "历史版本"}</small> : null}
                   <small>运行 {attempt.runId ?? "尚无运行"}</small>
-                  {attempt.workerId === worker?.id && attempt.runId && worker.latestRun?.id === attempt.runId ? <small>运行状态：{STATUS_LABELS[worker.latestRun.status]}</small> : null}
+                  {current?.latestRun ? <small>运行状态：{STATUS_LABELS[current.latestRun.status]}</small> : null}
                   {attempt.dependsOn.length ? <small>本次依赖：{attempt.dependsOn.join("、")}</small> : null}
                   {attempt.messages?.map((message, index) => (
                     <small key={index}>{message.fromTaskId ?? "父会话"} · {message.delivery ? MAIL_LABELS[message.delivery] : message.read ? "已取走" : "未取走"} · {message.text}</small>
                   ))}
-                  {attempt.reason ? <small title={attempt.reason}>原因：{REASONS[attempt.reason] ?? attempt.reason}</small> : null}
+                  {reason ? <small title={reason}>原因：{REASONS[reason] ?? reason}</small> : null}
+                  {attempt.configId ? <small>配置：{attempt.configId}</small> : null}
+                  {workspace?.setup ? <small>初始化：已启用</small> : null}
+                  {workspace?.port ? <small>端口：{workspace.port}</small> : null}
                   {attempt.notes ? <p>备注：{attempt.notes}</p> : null}
                   {attempt.conclusion ? <small>结论：{attempt.conclusion}</small> : null}
                   {attempt.verification ? <small>验证：{attempt.verification}</small> : null}
@@ -183,6 +223,7 @@ export function TaskDetailBody({
         <summary>任务信息与原文</summary>
         <p>角色：{detail.task.taskRole ? TASK_ROLE_LABELS[detail.task.taskRole] : "未指定"}</p>
         <p>配置：{detail.task.configId ?? "未指定"}</p>
+        {task.overrideConfigId ? <p>改派配置：{task.overrideConfigId}</p> : null}
         <p>工作区：{detail.task.workspace.mode}{detail.task.workspace.cwd ? " · " + detail.task.workspace.cwd : ""}</p>
         <p>写入范围：{detail.task.writePaths.length ? detail.task.writePaths.join("、") : "只读"}</p>
         {detail.task.inputVersion ? <p>输入版本：{detail.task.inputVersion}</p> : null}

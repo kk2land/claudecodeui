@@ -78,6 +78,24 @@ config preference. When a task falls back to the default config after a failure,
 `settings.defaultConfigId` as the new `worker_start` `configId`, keep the original `taskRole`, and
 use a new `requestId`.
 
+### Recovery routing
+
+For a ledger task, change the config on the task itself instead of starting a second worker:
+
+- `rework` on a persisted failed attempt, or `retry` on an undispatched/blocked task, may carry
+  `configId`. `rework` with `configId` forces `mode: "fresh"`; the same `taskId` and submission
+  identity stay, and attempt history records the config used.
+- A real start failure stays in `review` with a non-null `runId`. Three consecutive real native
+  start failures open a persistent breaker; recover with `rework` at the current version and that
+  `runId`, and the third requires explicit `reopen: true`. `retry` with `runId: null` is only for a
+  task with no dispatched attempt. Config errors, workspace preparation, pump loops, queueing,
+  quota, and execution failures do not count toward the three.
+- `summary.next` and the failure notification state the concrete next action; read them before
+  choosing `retry` or `rework` and deciding whether to pass `reopen: true`. `reopen` is a field on
+  those actions, not a separate action.
+
+Details and examples are in [coordination.md](coordination.md).
+
 ### 配置路由（中文速查）
 
 显式 `configId` 必须存在且启用；省略时按已启用配置路由：有角色匹配则按配置顺序取第一个尚有并发空位的匹配项（可跨引擎），都满时在第一个匹配项排队，不为了容量改用不含该角色的配置；无角色匹配时默认配置优先。AGY 配置在 Gemini 额度耗尽时按其 Claude 备用模型派发，两个额度组都耗尽时跳过该配置；无可选配置时返回 `AGY_QUOTA_REACHED`。故障后为同一任务回退默认配置时，传完整 `worker_context` 的 `settings.defaultConfigId`、原 `taskRole` 和新 `requestId`。

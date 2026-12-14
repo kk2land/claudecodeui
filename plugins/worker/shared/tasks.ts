@@ -78,6 +78,7 @@ export const WORKER_TASK_ACTIONS = [
   "reuse",
   "answer",
   "retry",
+  "resolve",
 ] as const;
 
 /** One decision applied to the task version identified by the CAS triple. */
@@ -106,6 +107,29 @@ export type WorkerTaskAttemptStatus =
 
 /** Kind of attempt: a real Worker run, or a recorded reuse without a new run. */
 export type WorkerTaskAttemptKind = "run" | "reuse";
+
+/**
+ * A decision the parent session must make before a task may start. `options` is an optional
+ * closed set of acceptable answers. `resolution` is written only by
+ * `worker_task_update.action = "resolve"` and is carried into the launched prompt, so a restart
+ * keeps the same decision. A gate without a resolution blocks `launchDecision`.
+ */
+export type WorkerTaskGate = {
+  question: string;
+  options?: string[];
+  resolution?: string;
+};
+
+/**
+ * Source identity of an independent follow-up task. The referenced attempt must be a completed
+ * (succeeded/reused) run in the same plan and owner scope; it is frozen into the new task's prompt
+ * notes and is never turned into a dependency.
+ */
+export type WorkerTaskFollowUpSource = {
+  taskId: string;
+  version: number;
+  runId: string;
+};
 
 /** Stable owner scope; tasks never cross this boundary. */
 export type WorkerTaskScope = {
@@ -139,6 +163,13 @@ export type WorkerTaskSubmitItem = {
    * and the same trusted input version may reuse a result; a different target is independent.
    */
   verificationKey?: string;
+  /** Decision the parent must resolve before this task may launch. */
+  gate?: WorkerTaskGate;
+  /**
+   * Read-only follow-up of a completed attempt. Mutually exclusive with `verificationKey`.
+   * The source is frozen into this task's prompt notes; it is not an implicit dependency.
+   */
+  followUp?: WorkerTaskFollowUpSource;
 };
 
 /** `worker_task_submit` input; `baseline`/`constraints`/`checks` are shared plan text. */
@@ -156,6 +187,16 @@ export type WorkerTaskUpdateInput = {
   baseRef?: string;
   notes?: string;
   artifacts?: WorkerTaskArtifact[];
+  /**
+   * Explicit engine config assignment. Allowed with `rework`/`retry` to force a fresh attempt
+   * under a different config while keeping the task identity/history.
+   */
+  configId?: string;
+  /**
+   * Explicitly clear the persisted startup-failure circuit breaker. Required after three
+   * consecutive real startup failures before rework/retry may create another attempt.
+   */
+  reopen?: boolean;
   /** Return the compact receipt instead of the default attempt snapshot. */
   view?: "compact";
   /**
@@ -249,6 +290,10 @@ export type WorkerTaskAttempt = {
   reason: string | null;
   /** True when the final text yielded structured conclusion/verification/evidence. */
   parsed?: boolean;
+  /** Structured question returned with `waiting_input`, retained for review. */
+  question?: { question: string; options?: string[] };
+  /** Engine config that actually ran this attempt, retained as history after reassignment. */
+  configId?: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -296,6 +341,20 @@ export type WorkerTask = {
   reusedFromVersion?: number | null;
   /** Immediate task named by an explicit `reuse`; used only for idempotency. */
   reuseRequestTaskId?: string | null;
+  /** Pre-launch decision gate; unresolved gates block launch. */
+  gate?: WorkerTaskGate;
+  /** Original completed attempt this task was created as an independent follow-up of. */
+  followUp?: WorkerTaskFollowUpSource;
+  /** Frozen read-only report carried into the prompt notes; not part of submission identity. */
+  followUpContext?: string;
+  /** Explicit engine config reassignment; launch prefers it over the submitted `configId`. */
+  overrideConfigId?: string | null;
+  /** Consecutive real startup failures on this task; reset by reopen or a real run. */
+  startFailures?: number;
+  /** Structured question from the latest `waiting_input` result. */
+  question?: { question: string; options?: string[] };
+  /** Optional persisted next-step hint; summaries derive the current one from state. */
+  next?: string;
   createdAt: string;
   updatedAt: string;
 };
@@ -330,6 +389,15 @@ export type WorkerTaskSummary = {
   /** Real producing task/version for an inherited attempt; null for a direct run. */
   sourceTaskId?: string | null;
   sourceVersion?: number | null;
+  /** Target local project id resolved from the workspace, when one was requested. */
+  targetProjectId?: string;
+  gate?: WorkerTaskGate;
+  followUp?: WorkerTaskFollowUpSource;
+  startFailures?: number;
+  /** Structured question awaiting an `answer`, mirrored from the task. */
+  question?: { question: string; options?: string[] };
+  /** Short, actionable Chinese next step derived from the current state. */
+  next?: string;
   parentSessionId: string;
   projectId: string;
 };
@@ -475,6 +543,8 @@ export const WORKER_TASK_LAUNCH_BLOCKS = [
   "AWAITING_REVIEW",
   "OWNER_PENDING",
   "TASK_CLOSED",
+  "TASK_GATE_PENDING",
+  "TASK_START_FAILURES",
 ] as const;
 
 /** Why a task cannot launch; callers may surface this verbatim. */
@@ -499,6 +569,8 @@ export type WorkerTaskLaunchInput = {
   pendingMessages?: WorkerTask["pendingMessages"];
   /** Rework notes that must be delivered to this attempt. */
   notes?: string | null;
+  /** Gate (with resolution, once decided) carried to the dispatcher/prompt. */
+  gate?: WorkerTaskGate;
 };
 
 /** `worker_task_snapshot` / panel item payload. */

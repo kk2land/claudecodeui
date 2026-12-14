@@ -85,6 +85,11 @@ Worker 或后续 Worker。用户明确要求只委派部分工作时，按指定
 - `existing`：在已存在目录（默认项目根目录）中运行。同项目共享目录下，已声明 `writePaths` 相交的
   legacy 与批任务都会排队（FIFO，等待不占并发）；不相交的任务、独立 worktree 可并行。
 
+本机其它项目通过 `workspace.projectId` 选择（`CLOUDCLI_PROJECTS_FILE` 中已启用的目录 ID），任务的
+归属仍是源项目与父会话；目标被列入设置里的 `blockedProjectIds` 时拒绝启动。新建 `worktree` 可显式传
+`setup: true`，按目标源仓库的本机预设执行初始化/拷贝/清理并分配端口；不传时保持原有行为。详见下文
+「本机跨项目工作区」与「worktree 自动准备」。
+
 `writePaths` 是相对 cwd 的已声明范围，`[]` 表示只读任务，不占用写范围。它只影响调度排队，不构成
 OS 文件权限，也不提供文件锁。`worker_start`/`worker_resume` 是异步派发：接受请求（包括进入排队）后立即返回，Worker 在后台继续，
 父会话可以接收新的用户提示词。父会话只剩等待 Worker 时，应报告「已派发/后台进行」并结束当前派发回合、
@@ -209,7 +214,10 @@ MCP 工具清单同时出现 `worker_task_submit`、`worker_task_update`、`work
 
 `worker_task_submit` 以 `planId`、共享的 `baseline`/`constraints`/`checks` 和任务数组原子提交整批任务；
 每项含 `taskId`、`taskName`、`prompt`、独立 `acceptance`、`workspace`、`writePaths`，可带
-`dependsOn`、`taskRole`、`configId` 与 `verificationKey`。插件按依赖自动放行就绪任务；等待依赖的任务
+`dependsOn`、`taskRole`、`configId`、`verificationKey`、`gate` 与 `followUp`。`gate` 是启动前的
+决策关卡（`{question, options?}`），未解决时任务停在 `TASK_GATE_PENDING` 且不占运行；`followUp`
+（`{taskId, version, runId}`）从同计划已成功的原版本创建独立只读追问，自带新 `taskId`，不当作依赖，
+也不改动原结果；`gate`/`followUp` 不能与 `verificationKey` 混用。插件按依赖自动放行就绪任务；等待依赖的任务
 不占并发，`accept` 后放行下游，`rework`/`abandon` 会使下游失效；`handoff` 只补交同一
 `taskId`/`version`/`runId` 的产物和证据，不新建尝试、不使下游失效。验收只针对 `review` 状态
 且使用当前 `version`/`runId`；`accept`/`rework`/`handoff`/`abandon`/`reuse` 的语义、CAS 冲突和
@@ -229,8 +237,9 @@ MCP 工具清单同时出现 `worker_task_submit`、`worker_task_update`、`work
 账本与插件页的 `/tasks` 面板共用同一数据，面板列表也包含已结任务。共享任务摘要至少含
 `planId`、`taskId`、`taskName`、`version`、`status`、`dependsOn`、`workerId`、`runId`、`reason`、
 `parentSessionId`、`projectId`；详情为 `{ task, attempts, ... }`，每次尝试按 `runId`/`workerId`/
-`version`/`status` 记录；列表分页统一为 `{ items, nextCursor }`。通知可带 `taskId`、`version`、
-`reason` 与 `evidence`，无需从文本解析。`taskId` 在父会话/项目范围内跨计划稳定：`rework`
+`version`/`status` 记录，并可带该次的 `question`；列表分页统一为 `{ items, nextCursor }`。通知可带 `taskId`、`version`、
+`reason`、`evidence`、`next` 与 `question`，无需从文本解析。摘要另有可选 `gate`、`followUp`、
+`startFailures`、`question`、`next` 与 `targetProjectId`。`taskId` 在父会话/项目范围内跨计划稳定：`rework`
 接受 `review` 或 `accepted` 并保留同一 `taskId`，只递增版本；新任务才用新 ID。上游变化后已开工的下游
 先收尾并进入 `review`，复审新上游版本后对同一 `taskId` 显式 `reuse` 或 `rework`，不要另建任务。
 
@@ -242,7 +251,14 @@ MCP 工具清单同时出现 `worker_task_submit`、`worker_task_update`、`work
 ### 批任务协作与阻塞恢复
 
 父会话用 `worker_send({ planId, to: ["api", "ui"], text: "统一使用 v2" })` 给指定任务留言。
-同一项目、父会话和计划中已派发的任务可以收信。父会话和同计划 Worker 共用以下投递规则。
+`to` 是字符串数组，除任务编号外还支持同计划内的分组选择器：`@all`（全部活动任务）、`@idle`
+（已成功待验收或已验收、且没有活跃原生运行的任务，不含排队及自动追问产生的任务）、`@pi`/`@codex`/`@agy`/`@codex-magpie`
+（按引擎）与 `@worktree:<workerId>`（与该 Worker 实际目录相同；填 Worker 记录 ID，不是任务编号）。
+分组只给活动任务留言，发送者始终排除，重叠选择器去重，
+返回逐个接收者的投递结果或跳过原因。普通运行中的任务沿用原队列/追加行为；终态任务只能配合
+`followUpId` 发起独立只读追问。同一项目、父会话和计划中已派发的任务可以收信。父会话和同计划
+Worker 共用以下投递规则；子任务用 `mail.mjs send '<目标>' '<消息>'` 只传一个目标字符串（任务 ID 或
+分组选择器，不含 `@idle`），只能发指导消息，不能传数组、发起追问或子派发。
 
 | 接收引擎 | 当前轮次如何接收 |
 | --- | --- |
@@ -265,15 +281,22 @@ MCP 工具清单同时出现 `worker_task_submit`、`worker_task_update`、`work
 用 `progress '进度'` 更新任务详情并同时查收。进度最多 500 字符，留言最多 2000 字符。
 命令需要 Node 和本机插件端口。消息不会打断正在执行的工具，普通进度不会唤醒父会话。
 
-遇到必须由父会话决定的问题，子任务以 `WORKER_ASK 是否保留旧字段？` 作为整轮最终回复。
+遇到必须由父会话决定的问题，子任务以 `WORKER_ASK 是否保留旧字段？` 作为整轮最终回复；也可用结构化
+形式 `WORKER_ASK {"question":"用哪个字段名？","options":["displayName","name"]}`。最安全的写法是整段
+最终回复只输出这一条指令，后面不要再跟正文；代码块和行内代码里的示例不算提问。旧宿主仍可使用纯文本
+形式。
 本轮结束并释放并发名额。任务保持 `review`，附带 `attention=waiting_input`，无法直接验收。
+问题与选项会出现在任务摘要的 `question` 和通知中。
 父会话收到通知后用 `worker_task_update`，带上当前 `taskId`、`version`、`runId` 和对应的 `eventId`，
 指定 `action: "answer"`，将答复写入 `notes`。下一版本在原会话和工作区继续，并一并处理提问前尚未领取的排队消息。
+若问题带 `options`，`notes` 必须精确匹配其中一个，否则返回 `TASK_INVALID_INPUT`；`answer` 处理运行中的
+提问，启动前的决策关卡用 `resolve`（见下节），两者不要混用。
 AGY ACP 批任务优先识别明确的提问。没有提问时，单行报告和旧版分行报告按出现顺序取最后一份，历史尝试保留完整原文。
 Magpie 会等本轮追加请求的回执再决定是否续接。等待回执期间取消任务也会停止自动续接。
 AGY 报告中引用的行内代码示例不会触发提问。追加指令后若收到额度警告或 429，任务会标记为失败，
 原报告只保留作历史记录，不能据此验收。原生追加成功后只解析追加后的回复。
-代码块和行内代码里的示例不参与验收。以 `WORKER_ASK` 开头的提问即使在同一行或后续行引用了报告，也会等待答复。
+代码块和行内代码里的示例不参与验收。`WORKER_ASK` 的识别以最终回复开头为准；为避免歧义，仍建议整段
+最终回复只输出这一条指令。收到后任务会等待答复。
 追加后除提问外，报告须包含结论、验证和证据三项，缺项时任务以 `STEER_REPORT_MISSING` 失败，需复核。
 
 对有自己运行记录的写任务和独立 worktree，`rework` 默认使用 `mode: "continue"`。
@@ -293,6 +316,140 @@ AGY 报告中引用的行内代码示例不会触发提问。追加指令后若�
 ```json
 { "taskId": "integration-test", "version": 1, "runId": null, "action": "retry", "baseRef": "integration" }
 ```
+
+### 决策关卡与独立追问
+
+启动前的选择用 `gate` 声明，任务不会在未解决时启动：
+
+```json
+{
+  "taskId": "W3",
+  "taskName": "迁移 API",
+  "prompt": "按交接实现并自测。",
+  "acceptance": "契约测试通过，v1 行为有记录。",
+  "workspace": { "mode": "existing", "cwd": "/abs/project" },
+  "writePaths": ["src/api"],
+  "gate": { "question": "保留 v1 兼容层吗？", "options": ["保留一层", "直接移除"] }
+}
+```
+
+未解决时派发返回/记录 `TASK_GATE_PENDING`，生成阻塞通知，下游保持等待。用当前版本和
+`runId: null` 回答：
+
+```json
+{ "taskId": "W3", "version": 1, "runId": null, "action": "resolve", "notes": "保留一层" }
+```
+
+- 有 `options` 时 `notes` 必须精确匹配其中一项，否则 `TASK_INVALID_INPUT`。
+- 同一任务/版本的相同答案幂等；不同答案返回冲突，不覆盖已存决定。
+- 解决结果持久化并送入启动提示，重启或 `retry` 后仍保留；`launchDecision` 仍拒绝未解决关卡。
+- 未解决关卡不能被重新提交同一 `taskId` 或追问绕过。
+
+独立追问读取已成功任务的冻结报告，是新的只读任务，不是依赖，也不改动原任务：
+
+```json
+{
+  "taskId": "W4",
+  "taskName": "解释 W1 的缓存失效",
+  "prompt": "基于冻结报告列出失效触发条件。",
+  "acceptance": "结论可追溯到报告，不改代码。",
+  "workspace": { "mode": "existing", "cwd": "/abs/project" },
+  "writePaths": [],
+  "followUp": { "taskId": "W1", "version": 2, "runId": "r-7" }
+}
+```
+
+账本会核实同计划同范围内该成功版本，冻结原任务标题/结论/验证/证据与必要报告摘录到新任务，
+分配新 `taskId`；原任务与已验收结果、下游都不受影响。`followUp` 不进入 `dependsOn`，读写范围仍显式，
+必须为 `[]`。终态任务也可通过 `worker_send` 追问，但必须带幂等键 `followUpId`：
+
+```json
+{ "planId": "checkout-1", "to": ["W1"], "text": "解释缓存触发条件。", "followUpId": "fu-cache-1" }
+```
+
+相同 `followUpId` 与相同请求返回同一新身份；同一键换成不同文字会冲突，不会静默复用；缺键不启动。
+`@idle` 为每个匹配任务各建一个独立只读追问，逐项返回新身份或跳过原因；它排除排队任务和自动追问
+产生的任务。追问在原执行项目运行，不自动续接可写会话；原 worktree 已清理或不存在时，回退到同一
+执行项目的当前根目录作为只读上下文，不新建 worktree，也不重跑初始化。子任务不能用这种方式派发。
+
+### 启动熔断与失败改派
+
+只有原生启动在任何输出/步骤前失败才算“真实启动失败”，按同一任务连续计数。配置错误、工作区准备失败、
+反复 pump、排队、配额和执行失败不累计。真实启动失败会作为一次真实尝试保留：任务停在 `review`，
+带该次非空 `runId` 和配置历史，不会退回 `ready`。
+
+连续 3 次后任务保持原 `taskId` 并持久熔断，通知给出 `next` 建议；只有在恢复动作上显式传
+`reopen: true` 才可继续（`reopen` 是 `retry`/`rework` 的可选字段，不是独立动作）。用 `rework`、
+当前 `version` 和失败尝试的非空 `runId`：
+
+```json
+{ "taskId": "W2", "version": 3, "runId": "r-9", "action": "rework",
+  "mode": "fresh", "reopen": true, "notes": "第三次真实启动失败，显式重开" }
+```
+
+不带 `reopen: true` 的第三次失败恢复仍保持阻塞，达到上限后不要自动重试。`rework` 会升版并保留历史；
+如果该尝试实际未曾启动，优先 `mode: "fresh"`。`retry` + `runId: null` 只用于尚未派发、没有尝试的
+阻塞任务，例如调度阻塞，不用于真实启动失败。
+
+失败后要换配置时，在恢复动作上带 `configId`；`rework` 带 `configId` 会强制 `mode: "fresh"`。
+任务编号与提交身份不变，尝试历史记录实际配置。`summary.next` 和失败通知给出可行下一步；
+未解决关卡与熔断都不能被复用绕过。
+
+```json
+{ "taskId": "W2", "version": 1, "runId": "r-9", "action": "rework",
+  "mode": "fresh", "configId": "codex-2", "notes": "执行失败，换配置重做" }
+```
+
+### 本机跨项目工作区
+
+`CLOUDCLI_PROJECTS_FILE` 描述本机项目目录；支持的宿主用
+`worker_context({ view: "projects" })` 只列已启用目标，把返回的 ID 作为 `workspace.projectId`。
+
+```json
+{ "mode": "existing", "projectId": "proj-b" }
+```
+
+目标目录来自本机项目注册表；`owner.projectId`、父会话、任务和通知归属仍是源项目/父会话。目标在
+`blockedProjectIds` 中时以 `WorkerFailure` 拒绝。调用者先解析目标项目路径再交给工作区解析，作用域不变。
+两个任务实际目标路径相同且 `writePaths` 相交时仍串行。跨项目依赖必须交接明确的已验收产物（路径与提交）；
+写任务的提交及内容需能在目标仓库校验，完全无关仓库的提交不能直接当作目标基线。上下文隔离：只有冻结的
+已验收报告跨项目，验证缓存按目标项目隔离。只读报告可以跨项目传递；写产物验证规则不放宽。
+
+### worktree 自动准备
+
+只有新建 `worktree` 且显式传 `setup: true` 才启用；不传时保持原行为：
+
+```json
+{ "mode": "worktree", "projectId": "proj-b", "baseRef": "main", "setup": true }
+```
+
+目标源仓库可在 `<git-common-dir>/info/cloudcli-worker.json` 放置本机预设（从源仓库读取，不从检出内容执行，
+不写账本）：
+
+```json
+{
+  "copy": ["config/local.json"],
+  "setup": "scripts/worker-setup.sh",
+  "cleanup": "scripts/worker-cleanup.sh",
+  "port": true,
+  "env": { "NODE_ENV": "test" }
+}
+```
+
+- `copy` 相对源仓库根目录，在 worktree 创建后复制；源必须是普通文件（不允许符号链接），目标不得已存在，
+  且源与目标都必须被 gitignore，否则准备失败。`setup` 在 worktree 中执行，`cleanup` 在移除前执行。
+- `env` 只注入初始化/清理脚本，不写入账本。
+- 脚本获得 `CLOUDCLI_WORKTREE`、`CLOUDCLI_PROJECT_ROOT`、`CLOUDCLI_WORKER_ID`。
+- `port: true` 自动分配空闲 `PORT`，导出给脚本并通过 `workspace.port` 告知任务。
+- 显式 `setup: true` 但缺少或配置非法会报错；拷贝/初始化/清理失败会在运行原因中可见，不静默回退。
+
+### 任务面板与旧宿主
+
+任务详情只读展示新增信息：关卡问题/选项/已定答案、追问来源、`startFailures`、`next`、
+`targetProjectId`，以及工作区的 `port`/`setup` 状态；这些字段不提供人工面板干预入口。
+所有新字段均为可选：旧宿主没有 `view: "projects"`、`gate`、`followUp`、分组选择器或 `followUpId` 时，
+按既有门槛与兼容路径处理，不在同一批任务中改用 legacy。字段被拒绝或不受支持时不要按瞬时失败重试，
+也不要用 `notes` 伪造关卡；旧宿主仍可用纯文本 `WORKER_ASK`。
 
 ## Worker 配置：引擎、启用、角色、并发、硬超时、模型与 Codex 服务
 

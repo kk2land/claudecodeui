@@ -105,6 +105,17 @@ function repoRoot(cwd: string): string | null {
   return toplevel ? canonicalize(toplevel) : null;
 }
 
+/** Git toplevel of the deepest existing ancestor directory, used for not-yet-created probes. */
+function existingRepoRoot(target: string): string | null {
+  let current = path.resolve(target);
+  for (;;) {
+    if (isDirectory(current)) return repoRoot(current);
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
 /** Resolves any revision to a full commit id and rejects option-like or non-commit input. */
 function resolveCommit(cwd: string, ref: string): string | null {
   const requested = ref.trim();
@@ -360,10 +371,11 @@ export function verifyTaskHandoff(
     }
 
     if (targetExists && !targetRoot) return false;
-    const comparisonRepo = targetRoot ?? sourceRepo;
+    const probeRepo = !targetExists ? existingRepoRoot(targetCwd) : null;
+    const comparisonRepo = targetRoot ?? probeRepo ?? sourceRepo;
     const targetCommit = targetRoot
       ? head
-      : resolveCommit(sourceRepo, pinnedBase || (sourceWasRemoved ? "" : "HEAD"));
+      : resolveCommit(comparisonRepo, pinnedBase || (sourceWasRemoved ? "" : "HEAD"));
     if (!targetCommit) return false;
     if (
       sourceWasRemoved &&

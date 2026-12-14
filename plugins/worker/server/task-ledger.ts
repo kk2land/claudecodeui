@@ -50,6 +50,8 @@ import type {
   WorkerTaskCompactAttempt,
   WorkerTaskCompactResult,
   WorkerTaskDetail,
+  WorkerTaskFollowUpSource,
+  WorkerTaskGate,
   WorkerTaskLaunchBlockReason,
   WorkerTaskLaunchDecision,
   WorkerTaskLaunchInput,
@@ -113,6 +115,9 @@ type NormalizedTask = {
   taskRole: WorkerTaskRole | null;
   configId: string | null;
   verificationKey: string | null;
+  gate?: WorkerTaskGate;
+  followUp?: WorkerTaskFollowUpSource;
+  followUpContext?: string;
 };
 
 type Cursor = {
@@ -232,7 +237,45 @@ function canonicalWorkspace(
       invalid(`${field}.allowDirtySource must be a boolean`);
     workspace.allowDirtySource = record.allowDirtySource;
   }
+  const projectId = optionalNonEmpty(record.projectId, `${field}.projectId`);
+  if (projectId) workspace.projectId = projectId;
+  if (record.setup !== undefined) {
+    if (typeof record.setup !== "boolean")
+      invalid(`${field}.setup must be a boolean`);
+    workspace.setup = record.setup;
+  }
   return workspace;
+}
+
+/** Clones an already-validated submit gate; the MCP boundary owns structural validation. */
+function canonicalGate(gate: WorkerTaskGate): WorkerTaskGate {
+  return {
+    question: gate.question,
+    ...(gate.options?.length ? { options: [...new Set(gate.options)] } : {}),
+  };
+}
+
+/** Single-line decision text; `mergeNotes` dedupes it across resolve/rework/relaunch. */
+function gateDecision(gate: WorkerTaskGate | undefined): string | undefined {
+  return gate?.resolution !== undefined
+    ? `关卡决定: ${gate.question} => ${gate.resolution}`
+    : undefined;
+}
+
+function canonicalFollowUp(
+  value: unknown,
+  field: string,
+): WorkerTaskFollowUpSource {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    invalid(`${field} must be an object`);
+  const record = value as Record<string, unknown>;
+  if (!Number.isInteger(record.version) || (record.version as number) < 1)
+    invalid(`${field}.version must be a positive integer`);
+  return {
+    taskId: nonEmpty(record.taskId, `${field}.taskId`),
+    version: record.version as number,
+    runId: nonEmpty(record.runId, `${field}.runId`),
+  };
 }
 
 function contentKey(task: {
@@ -246,6 +289,8 @@ function contentKey(task: {
   taskRole: WorkerTaskRole | null;
   configId: string | null;
   verificationKey: string | null;
+  gate?: WorkerTaskGate;
+  followUp?: WorkerTaskFollowUpSource;
 }): string {
   return JSON.stringify({
     planId: task.planId,
@@ -258,6 +303,10 @@ function contentKey(task: {
     taskRole: task.taskRole,
     configId: task.configId,
     verificationKey: task.verificationKey,
+    gate: task.gate
+      ? { question: task.gate.question, options: task.gate.options ?? [] }
+      : null,
+    followUp: task.followUp ?? null,
   });
 }
 
@@ -272,6 +321,22 @@ function canonicalTask(
   if (taskRole && !roleValues.has(taskRole))
     invalid(`tasks[${index}].taskRole is not a known role`);
   const dependsOn = stringArray(value.dependsOn, `tasks[${index}].dependsOn`);
+  const gate =
+    value.gate === undefined || value.gate === null
+      ? undefined
+      : canonicalGate(value.gate);
+  const followUp =
+    value.followUp === undefined || value.followUp === null
+      ? undefined
+      : canonicalFollowUp(value.followUp, `tasks[${index}].followUp`);
+  const verificationKey = optionalNonEmpty(
+    value.verificationKey,
+    `tasks[${index}].verificationKey`,
+  );
+  if (verificationKey && (gate || followUp))
+    invalid(
+      `tasks[${index}] cannot combine verificationKey with gate or followUp`,
+    );
   return {
     taskId: nonEmpty(value.taskId, `tasks[${index}].taskId`),
     planId,
@@ -283,10 +348,9 @@ function canonicalTask(
     writePaths: stringArray(value.writePaths, `tasks[${index}].writePaths`),
     taskRole: (taskRole as WorkerTaskRole | null) ?? null,
     configId: optionalNonEmpty(value.configId, `tasks[${index}].configId`),
-    verificationKey: optionalNonEmpty(
-      value.verificationKey,
-      `tasks[${index}].verificationKey`,
-    ),
+    verificationKey,
+    gate,
+    followUp,
   };
 }
 
@@ -369,6 +433,57 @@ function attention(reason: string | null, runtime?: string | null) {
   return undefined;
 }
 
+/** Short Chinese next step for the summary and failure notifications. */
+function nextOf(
+  task: WorkerTask,
+  attempt: WorkerTaskAttempt | null,
+): string | undefined {
+  const failures = task.startFailures ?? 0;
+  if (task.status === "abandoned") return undefined;
+  if (task.gate && task.gate.resolution === undefined) {
+    const options = task.gate.options?.length
+      ? `（可选：${task.gate.options.join(" / ")}）`
+      : "";
+    return `先解决关卡：worker_task_update action=resolve，notes 回答「${task.gate.question}」${options}`;
+  }
+  if (failures >= 3)
+    return task.status === "review"
+      ? `连续 ${failures} 次启动失败已熔断；worker_task_update action=rework, reopen:true（可附 configId）重新指派`
+      : `连续 ${failures} 次启动失败已熔断；worker_task_update action=retry, reopen:true（可附 configId）再启动`;
+  if (task.question || task.reason?.startsWith("WAITING_INPUT: "))
+    return "等待答复：worker_task_update action=answer，notes 回答当前问题";
+  const runtime = task.runtimeReason ?? "";
+  const code = runtime.split(":")[0]?.trim() ?? "";
+  // OWNER_PENDING is an automatic wait for a shared verification owner, not a failure.
+  if (code === "OWNER_PENDING") return undefined;
+  if (code === "TASK_HANDOFF_MISSING" || code === "TASK_HANDOFF_SOURCE_MISSING" || code === "TASK_HANDOFF_UNVERIFIED")
+    return "上游产物缺失或无法核实：先让上游 worker_task_update action=handoff 补交/确认产物，再重试";
+  if (code === "TASK_VERIFICATION_STALE")
+    return "上游验证凭证已过期：先 worker_task_update action=rework 上游验证任务，再重试";
+  if (code === "TASK_RESUME_MISSING")
+    return "原会话已不可用：worker_task_update action=retry, mode=fresh 重新开始";
+  if (code === "STOP_UNCONFIRMED")
+    return "上次停止未确认：先用 worker_recover 确认停止，再重试";
+  switch (task.status) {
+    case "waiting":
+      return task.dependsOn.length
+        ? `等待依赖验收：${task.dependsOn.join(", ")}`
+        : undefined;
+    case "ready":
+      if (runtime.startsWith("START_FAILED"))
+        return `启动失败 ${failures}/3；检查后用 action=retry（可附 configId）重试`;
+      return runtime
+        ? `当前被阻塞：${code || runtime}；处理后用 action=retry 重试`
+        : undefined;
+    case "review":
+      if (attempt?.status !== "failed") return undefined;
+      return failures > 0
+        ? `启动失败 ${failures}/3；worker_task_update action=rework（可附 configId）重新指派`
+        : "运行失败：worker_task_update action=rework（可附 configId）重新指派";
+  }
+  return undefined;
+}
+
 export class TaskLedger {
   private readonly now: () => number;
 
@@ -385,6 +500,67 @@ export class TaskLedger {
 
   private timestamp(): string {
     return new Date(this.now()).toISOString();
+  }
+
+  /**
+   * Validates a follow-up source and freezes its accepted report into the new task's prompt.
+   * The source stays an independent reference: it is never added to `dependsOn`, and the original
+   * task/attempt is never modified. Doing this at submit time keeps the prompt stable across
+   * restarts and lets the dispatcher's normal prompt composition carry the fixed context.
+   */
+  private freezeFollowUp(
+    scope: WorkerTaskScope,
+    planId: string,
+    task: NormalizedTask,
+  ): string {
+    const source = task.followUp!;
+    if (source.taskId === task.taskId)
+      invalid(`task ${task.taskId}: followUp cannot reference itself`);
+    const origin = this.task(scope, source.taskId);
+    if (!origin)
+      throw new TaskLedgerError(
+        "TASK_NOT_FOUND",
+        `task ${task.taskId} followUp source ${source.taskId} does not exist in this scope`,
+      );
+    if (origin.planId !== planId)
+      invalid(
+        `task ${task.taskId}: followUp source ${source.taskId} belongs to plan ${origin.planId}`,
+      );
+    if (task.dependsOn.includes(source.taskId))
+      invalid(
+        `task ${task.taskId}: followUp source ${source.taskId} cannot also be a dependency`,
+      );
+    if (
+      (origin.workspace.projectId ?? scope.projectId) !==
+      (task.workspace.projectId ?? scope.projectId)
+    )
+      invalid(
+        `task ${task.taskId}: followUp must run in the same project as ${source.taskId}`,
+      );
+    const attempt = this.attempt(scope, source.taskId, source.version);
+    if (
+      !attempt ||
+      attempt.runId !== source.runId ||
+      (attempt.status !== "succeeded" && attempt.status !== "reused")
+    )
+      throw new TaskLedgerError(
+        "TASK_RUN_NOT_SUCCEEDED",
+        `task ${task.taskId}: followUp source ${source.taskId} v${source.version} run ${source.runId} is not a completed attempt`,
+      );
+    const finalText = attempt.finalText?.trim();
+    const excerpt =
+      finalText && finalText.length > 2000
+        ? `${finalText.slice(0, 2000)}…`
+        : finalText;
+    const lines = [
+      "## 追问来源（只读）",
+      `- 原任务: ${origin.taskId} ${origin.taskName}（版本 ${source.version}，运行 ${source.runId}）`,
+      `- 结论: ${attempt.conclusion ?? "(none)"}`,
+      `- 验证: ${attempt.verification ?? "(none)"}`,
+      `- 证据: ${attempt.evidence.length ? attempt.evidence.join("; ") : "(none)"}`,
+    ];
+    if (excerpt) lines.push("- 报告摘录:", excerpt);
+    return lines.join("\n");
   }
 
   //----------------- SUBMISSION ------------
@@ -439,7 +615,10 @@ export class TaskLedger {
           plan: { planId, ...fixed },
           tasks: [...normalized]
             .sort((left, right) => left.taskId.localeCompare(right.taskId))
-            .map((task) => ({ taskId: task.taskId, content: task })),
+            .map(({ followUpContext: _context, ...task }) => ({
+              taskId: task.taskId,
+              content: task,
+            })),
         }),
       );
       const duplicate = this.db
@@ -507,6 +686,15 @@ export class TaskLedger {
       }
       this.assertAcyclic(existing, normalized);
 
+      for (const task of normalized) {
+        if (!task.followUp || existing.has(task.taskId)) continue;
+        if (task.writePaths.length)
+          invalid(
+            `task ${task.taskId}: a followUp task is read-only; writePaths must be empty`,
+          );
+        task.followUpContext = this.freezeFollowUp(scope, planId, task);
+      }
+
       const at = this.timestamp();
       this.savePlan({
         parentSessionId: scope.parentSessionId,
@@ -561,11 +749,16 @@ export class TaskLedger {
           conclusion: null,
           verification: null,
           evidence: [],
-          notes: null,
+          notes: task.followUpContext ?? null,
           inputVersion: null,
           reusedFromTaskId: null,
           reusedFromVersion: null,
           reuseRequestTaskId: null,
+          gate: task.gate,
+          followUp: task.followUp,
+          followUpContext: task.followUpContext,
+          overrideConfigId: null,
+          startFailures: 0,
           createdAt: at,
           updatedAt: at,
         };
@@ -633,6 +826,16 @@ export class TaskLedger {
     if (notes !== undefined && notes.length > 20_000)
       invalid("notes is too long");
     const artifacts = canonicalArtifacts(input.artifacts);
+    const configId =
+      input.configId === undefined
+        ? undefined
+        : nonEmpty(input.configId, "configId");
+    if (input.reopen !== undefined && typeof input.reopen !== "boolean")
+      invalid("reopen must be a boolean");
+    if (input.reopen && input.action !== "retry" && input.action !== "rework")
+      invalid("reopen requires retry or rework");
+    if (configId && input.action !== "retry" && input.action !== "rework")
+      invalid("configId requires retry or rework");
 
     return this.store.transaction(() => {
       const task = this.requireTask(scope, taskId);
@@ -645,6 +848,16 @@ export class TaskLedger {
         task.version === input.version &&
         task.runId === input.runId;
       if (duplicate) return this.updateResult(scope, task, []);
+
+      // A decided gate stays replayable with the original runId:null even after the task has
+      // launched. Only the same version is relaxed; every other action keeps full CAS.
+      if (
+        input.action === "resolve" &&
+        input.runId === null &&
+        task.version === input.version &&
+        task.gate?.resolution !== undefined
+      )
+        return this.resolveGate(scope, task, notes, at);
 
       this.requireCas(task, input.version, input.runId);
       if (task.status === "abandoned")
@@ -659,8 +872,15 @@ export class TaskLedger {
         case "retry":
           if (task.status !== "ready" || !task.runtimeReason)
             throw new TaskLedgerError("TASK_NOT_READY", "Only blocked, unstarted tasks can retry");
+          if ((task.startFailures ?? 0) >= 3 && !input.reopen)
+            throw new TaskLedgerError(
+              "TASK_NOT_READY",
+              "Startup failures are circuit-broken; retry requires reopen=true",
+            );
+          if (input.reopen) task.startFailures = 0;
+          if (configId) task.overrideConfigId = configId;
           if (input.mode === "continue") invalid("retry only accepts fresh");
-          if (input.mode === "fresh") {
+          if (input.mode === "fresh" || configId) {
             delete task.resumeRunId;
             delete task.pendingMessages;
           }
@@ -669,6 +889,7 @@ export class TaskLedger {
               invalid("baseRef requires a new worktree");
             task.retryBaseRef = input.baseRef;
           }
+          if (input.reopen) task.runtimeReason = null;
           task.updatedAt = at;
           this.saveTask(task);
           return this.updateResult(scope, task, []);
@@ -676,6 +897,14 @@ export class TaskLedger {
           const attempt = this.attempt(scope, taskId, task.version);
           if (attempt?.status !== "waiting_input" || !notes?.trim())
             invalid("answer requires a pending question and nonempty notes");
+          const options = attempt.question?.options;
+          if (options?.length) {
+            const chosen = options.find(
+              (option) => option.trim() === notes.trim(),
+            );
+            if (!chosen)
+              invalid(`answer must be one of: ${options.join(", ")}`);
+          }
           task.resumeRunId = task.runId ?? undefined;
           const answer = "问题 " + task.reason!.slice("WAITING_INPUT: ".length) + "\n答复 " + notes;
           return this.rework(scope, task, answer, at);
@@ -683,13 +912,32 @@ export class TaskLedger {
         case "accept":
           return this.accept(scope, task, notes, artifacts, at);
         case "rework": {
+          if ((task.startFailures ?? 0) >= 3 && !input.reopen)
+            throw new TaskLedgerError(
+              "TASK_NOT_READY",
+              "Startup failures are circuit-broken; rework requires reopen=true",
+            );
           const editing = task.workspace.mode === "worktree" || task.writePaths.length > 0;
-          const mode = input.mode ?? (editing && task.runId && !task.reusedFromTaskId ? "continue" : "fresh");
+          const previous = this.attempt(scope, task.taskId, task.version);
+          if (configId && previous?.status !== "failed")
+            invalid("configId reassignment requires a failed attempt");
+          if (configId) task.overrideConfigId = configId;
+          if (input.reopen) task.startFailures = 0;
+          const started = previous?.promptStarted !== false;
+          const mode = configId
+            ? "fresh"
+            : (input.mode ??
+              (editing && task.runId && !task.reusedFromTaskId && started
+                ? "continue"
+                : "fresh"));
           if (mode === "continue" && (!task.runId || task.reusedFromTaskId))
             invalid("continue requires a run owned by this task");
           task.resumeRunId = mode === "continue" ? task.runId! : undefined;
+          if (mode === "fresh") delete task.pendingMessages;
           return this.rework(scope, task, notes, at);
         }
+        case "resolve":
+          return this.resolveGate(scope, task, notes, at);
         case "handoff":
           return this.handoff(scope, task, notes, artifacts, at);
         case "abandon":
@@ -700,6 +948,47 @@ export class TaskLedger {
           return invalid(`unknown action: ${String(input.action)}`);
       }
     });
+  }
+
+  /**
+   * Answers a pre-launch gate with the reviewer notes. The same answer on the same version is
+   * idempotent; a different answer after a decision is a conflict. A closed option set is
+   * enforced here so an invalid choice can never reach the launched prompt.
+   */
+  private resolveGate(
+    scope: WorkerTaskScope,
+    task: WorkerTask,
+    notes: string | undefined,
+    at: string,
+  ): WorkerTaskUpdateResult {
+    const gate = task.gate;
+    if (!gate)
+      throw new TaskLedgerError(
+        "TASK_NOT_READY",
+        `task ${task.taskId} has no gate to resolve`,
+      );
+    const answer = notes?.trim();
+    if (!answer) invalid("resolve requires notes containing the chosen answer");
+    const chosen = gate.options?.length
+      ? gate.options.find((option) => option.trim() === answer)
+      : answer;
+    if (!chosen)
+      invalid(`answer must be one of: ${(gate.options ?? []).join(", ")}`);
+    if (gate.resolution !== undefined) {
+      if (gate.resolution === chosen)
+        return this.updateResult(scope, task, []);
+      throw new TaskLedgerError(
+        "TASK_CONTENT_CONFLICT",
+        `task ${task.taskId} gate was already resolved as ${gate.resolution}`,
+      );
+    }
+    gate.resolution = chosen;
+    task.notes = mergeNotes(task.notes ?? null, gateDecision(gate));
+    if (task.runtimeReason?.startsWith("TASK_GATE_PENDING"))
+      task.runtimeReason = null;
+    task.updatedAt = at;
+    this.saveTask(task);
+    return this.updateResult(scope, task, []);
   }
 
   private accept(
@@ -730,6 +1019,7 @@ export class TaskLedger {
     task.status = "accepted";
     task.reason = null;
     task.runtimeReason = null;
+    delete task.question;
     task.notes = notes?.trim() || null;
     task.conclusion = attempt.conclusion;
     task.verification = attempt.verification;
@@ -789,9 +1079,13 @@ export class TaskLedger {
     task.reusedFromVersion = null;
     task.reuseRequestTaskId = null;
     task.runtimeReason = null;
+    delete task.question;
     delete task.progressNote;
     task.reason = notes?.trim() || "REWORK";
-    task.notes = notes?.trim() || null;
+    task.notes = mergeNotes(
+      mergeNotes(task.followUpContext ?? null, gateDecision(task.gate)),
+      notes,
+    );
     task.updatedAt = at;
     this.saveTask(task);
     this.saveAttempt(scope, this.pendingAttempt(task, at, task.notes ?? null));
@@ -848,6 +1142,7 @@ export class TaskLedger {
     task.status = "abandoned";
     task.reason = notes?.trim() || "ABANDONED";
     task.runtimeReason = null;
+    delete task.question;
     task.notes = notes?.trim() || null;
     task.updatedAt = at;
     this.saveTask(task);
@@ -892,6 +1187,16 @@ export class TaskLedger {
         `task ${task.taskId} is ${task.status}; only an invalidated task can be reused`,
       );
     this.requireDependenciesAccepted(scope, task);
+    if (task.gate && task.gate.resolution === undefined)
+      throw new TaskLedgerError(
+        "TASK_NOT_READY",
+        `task ${task.taskId} has an unresolved gate`,
+      );
+    if ((task.startFailures ?? 0) >= 3)
+      throw new TaskLedgerError(
+        "TASK_NOT_READY",
+        `task ${task.taskId} is circuit-broken by startup failures`,
+      );
     const prior = this.latestSuccessfulAttempt(
       scope,
       task.taskId,
@@ -932,6 +1237,7 @@ export class TaskLedger {
     task.reuseRequestTaskId = null;
     task.reason = null;
     task.runtimeReason = null;
+    delete task.question;
     task.notes = notes?.trim() || null;
     task.conclusion = prior.conclusion;
     task.verification = prior.verification;
@@ -976,6 +1282,18 @@ export class TaskLedger {
       return this.blocked(
         "TASK_CLOSED",
         `task ${taskId} is ${task.status}`,
+        summary,
+      );
+    if (task.gate && task.gate.resolution === undefined)
+      return this.blocked(
+        "TASK_GATE_PENDING",
+        `task ${taskId} has an unresolved gate: ${task.gate.question}`,
+        summary,
+      );
+    if ((task.startFailures ?? 0) >= 3)
+      return this.blocked(
+        "TASK_START_FAILURES",
+        `task ${taskId} failed to start ${task.startFailures} times; reopen it before retrying`,
         summary,
       );
 
@@ -1057,9 +1375,20 @@ export class TaskLedger {
       pendingMessages: task.pendingMessages,
       writePaths: [...task.writePaths],
       taskRole: task.taskRole,
-      configId: task.configId,
+      configId: task.overrideConfigId ?? task.configId,
       verificationKey: task.verificationKey,
       notes: task.notes ?? null,
+      gate: task.gate
+        ? {
+            question: task.gate.question,
+            ...(task.gate.options?.length
+              ? { options: [...task.gate.options] }
+              : {}),
+            ...(task.gate.resolution !== undefined
+              ? { resolution: task.gate.resolution }
+              : {}),
+          }
+        : undefined,
     };
   }
 
@@ -1076,6 +1405,8 @@ export class TaskLedger {
       workerId: string;
       baseCommit?: string;
       inputVersion?: string | null;
+      /** Actual config chosen by runtime routing; wins over the task's assignment. */
+      configId?: string;
     },
   ): WorkerTaskUpdateResult {
     const taskId = nonEmpty(input.taskId, "taskId");
@@ -1113,6 +1444,8 @@ export class TaskLedger {
       attempt.status = "running";
       attempt.runId = runId;
       attempt.workerId = workerId;
+      attempt.configId =
+        input.configId ?? task.overrideConfigId ?? task.configId;
       if (input.baseCommit) attempt.baseCommit = input.baseCommit;
       attempt.inputVersion = task.inputVersion;
       attempt.notes = task.notes ?? null;
@@ -1154,6 +1487,14 @@ export class TaskLedger {
        * but the report is kept and the result remains eligible for manual acceptance.
        */
       verifiedInputUnchanged?: boolean;
+      /**
+       * True only for a real native startup failure (process/spawn never produced a session).
+       * Counts toward the per-task circuit breaker; business/config/environment failures must
+       * leave it false so they never accumulate.
+       */
+      startFailed?: boolean;
+      /** Structured question parsed from a `waiting_input` result. */
+      question?: { question: string; options?: string[] };
     },
   ): WorkerTaskUpdateResult & { continuing?: true } {
     const taskId = nonEmpty(input.taskId, "taskId");
@@ -1171,6 +1512,11 @@ export class TaskLedger {
     const workspace = input.workspace;
     const parsed =
       input.parsed ?? Boolean(conclusion || verification || evidence.length);
+    const question = input.question;
+    if (input.startFailed !== undefined && typeof input.startFailed !== "boolean")
+      invalid("startFailed must be a boolean");
+    if (input.startFailed && input.outcome !== "failed")
+      invalid("startFailed requires outcome failed");
     if (
       input.verifiedInputUnchanged !== undefined &&
       typeof input.verifiedInputUnchanged !== "boolean"
@@ -1221,6 +1567,15 @@ export class TaskLedger {
             `task ${taskId} is ${task.status}, not running`,
           );
         task.status = "review";
+        const failures = task.startFailures ?? 0;
+        task.startFailures = input.startFailed
+          ? failures + 1
+          : input.outcome === "succeeded" || input.promptStarted !== false
+            ? 0
+            : failures;
+        if (input.outcome === "waiting_input" && question)
+          task.question = question;
+        else delete task.question;
         if (input.promptStarted) delete task.pendingMessages;
         task.conclusion = conclusion;
         task.verification = verification;
@@ -1250,10 +1605,12 @@ export class TaskLedger {
         attempt.parsed = parsed;
         if (workspace) attempt.workspace = workspace;
         attempt.reason = reason;
+        if (question) attempt.question = question;
         attempt.updatedAt = at;
         if (input.verifiedInputUnchanged === false)
           this.clearReuseCredential(task, attempt, at);
-        attempt.promptStarted = input.promptStarted;
+        attempt.promptStarted =
+          input.promptStarted ?? (input.startFailed ? false : undefined);
         attempt.steerOffset = input.steerOffset;
         if (input.rejectedSteer) {
           const steered = attempt.messages?.find(m => m.delivery === "delivered");
@@ -1340,6 +1697,16 @@ export class TaskLedger {
           `task ${taskId} is ${task.status}, not ready to reuse`,
         );
       this.requireDependenciesAccepted(scope, task);
+      if (task.gate && task.gate.resolution === undefined)
+        throw new TaskLedgerError(
+          "TASK_REUSE_UNAVAILABLE",
+          `task ${taskId} has an unresolved gate`,
+        );
+      if ((task.startFailures ?? 0) >= 3)
+        throw new TaskLedgerError(
+          "TASK_REUSE_UNAVAILABLE",
+          `task ${taskId} is circuit-broken by startup failures`,
+        );
       if (task.version !== 1 || !task.verificationKey)
         throw new TaskLedgerError(
           "TASK_REUSE_UNAVAILABLE",
@@ -1355,6 +1722,8 @@ export class TaskLedger {
         target.planId !== task.planId ||
         target.verificationKey !== task.verificationKey ||
         target.inputVersion !== inputVersion ||
+        (target.workspace.projectId ?? "") !==
+          (task.workspace.projectId ?? "") ||
         !target.runId
       )
         throw new TaskLedgerError(
@@ -1915,6 +2284,7 @@ export class TaskLedger {
         `SELECT t.body FROM task_ledger_tasks t
           WHERE parent_session_id=? AND project_id=? AND plan_id=?
             AND verification_key=? AND input_version=? AND version=1
+            AND COALESCE(json_extract(t.body,'$.workspace.projectId'),'')=?
             AND NOT EXISTS (
               SELECT 1 FROM task_ledger_attempts a
               WHERE a.parent_session_id=t.parent_session_id AND a.project_id=t.project_id
@@ -1933,6 +2303,7 @@ export class TaskLedger {
         task.planId,
         task.verificationKey,
         inputVersion,
+        task.workspace.projectId ?? "",
         task.taskId,
       ) as { body: string } | undefined;
     if (!row) return null;
@@ -2046,6 +2417,7 @@ export class TaskLedger {
         task.reuseRequestTaskId = null;
         task.notes = null;
         task.runtimeReason = null;
+        delete task.question;
         task.reason = reason;
         task.updatedAt = at;
         this.saveTask(task);
@@ -2314,6 +2686,12 @@ export class TaskLedger {
       inputVersion: attempt?.inputVersion ?? null,
       sourceTaskId: attempt?.sourceTaskId ?? null,
       sourceVersion: attempt?.sourceVersion ?? null,
+      targetProjectId: task.workspace.projectId,
+      gate: task.gate,
+      followUp: task.followUp,
+      startFailures: task.startFailures ?? 0,
+      question: task.question,
+      next: nextOf(task, attempt),
       parentSessionId: task.parentSessionId,
       projectId: task.projectId,
     };

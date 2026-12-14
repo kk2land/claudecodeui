@@ -11,7 +11,8 @@ import type {
 import { WorkerFailure } from "./shared/index.js";
 import { WORKER_TASK_ROLES } from "../shared/task-roles.js";
 import type { WorkerTaskRole } from "../shared/task-roles.js";
-import { registerWorkerTaskTools } from "./tasks.js";
+import { workerProjects } from "./task-projects.js";
+import { registerWorkerTaskTools, workspaceSchema } from "./tasks.js";
 
 const timeoutSeconds = z.number().int().positive().nullable().optional().describe(
   "Omit for the config hard timeout; pass seconds only when this turn's hard timeout is explicit; null removes it",
@@ -27,10 +28,10 @@ const viewField = z
   .optional()
   .describe("Omit for full; compact returns locating and acceptance fields only");
 const contextViewField = z
-  .enum(["compact", "capabilities"])
+  .enum(["compact", "capabilities", "projects"])
   .optional()
   .describe(
-    "Omit for full; compact returns locating/acceptance fields; capabilities returns projectWorkers and capabilities only",
+    "Omit for full; compact returns locating/acceptance fields; capabilities returns projectWorkers and capabilities only; projects lists enabled local catalog projects",
   );
 const taskRoleValues = WORKER_TASK_ROLES.map((role) => role.value) as [
   WorkerTaskRole,
@@ -52,12 +53,7 @@ const startShape = {
     .optional()
     .describe("Role by main deliverable; affects config routing and built-in duties"),
   prompt: z.string(),
-  workspace: z.object({
-    mode: z.enum(["worktree", "existing"]),
-    cwd: z.string().optional(),
-    baseRef: z.string().optional(),
-    allowDirtySource: z.boolean().optional(),
-  }),
+  workspace: workspaceSchema,
   writePaths: z.array(z.string()),
   model: z.string().optional(),
   provider: providerField,
@@ -122,6 +118,8 @@ function compactNotifications(notifications: WorkerNotification[]) {
       delivery: item.delivery,
       summary: item.summary,
       ...(item.taskId ? { taskId: item.taskId, version: item.version, reason: item.reason } : {}),
+      ...(item.next ? { next: item.next } : {}),
+      ...(item.question ? { question: item.question } : {}),
     }));
 }
 
@@ -185,7 +183,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_context",
     {
-      description: "Read owner, plan, configs/concurrency, active tasks, and pending notifications; do not dispatch when projectWorkers is off. view=compact returns locators/acceptance; capabilities returns projectWorkers+capabilities only",
+      description: "Read owner, plan, configs/concurrency, active tasks, and pending notifications; do not dispatch when projectWorkers is off. view=compact returns locators/acceptance; capabilities returns projectWorkers+capabilities only; projects lists enabled local catalog projects",
       inputSchema: { view: contextViewField },
     },
     async ({ view }) => {
@@ -194,6 +192,12 @@ export function createWorkerMcpServer(
         const capabilities = { taskGraph: true } as const;
         if (view === "capabilities")
           return result({ projectWorkers: context.projectWorkers, capabilities });
+        if (view === "projects") {
+          const blocked = new Set(service.settings().blockedProjectIds);
+          return result({
+            projects: workerProjects().filter((project) => !blocked.has(project.id)),
+          });
+        }
         if (view !== "compact")
           return result({ ...context, capabilities });
         return result({
@@ -314,7 +318,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_start",
     {
-      description: "Start a Pi, Codex, Codex Magpie, or Antigravity subtask asynchronously; explicitly choose worktree or existing. Returns immediately; notifications wake. Routing: configId/taskRole; code: AGY_QUOTA_REACHED",
+      description: "Start a Pi, Codex, Codex Magpie, or Antigravity subtask asynchronously; explicitly choose worktree or existing (optional workspace.projectId for another enabled local project, workspace.setup:true for new worktree preset). Returns immediately; notifications wake. Routing: configId/taskRole; code: AGY_QUOTA_REACHED",
       inputSchema: startShape,
     },
     async ({ view, ...input }) => {

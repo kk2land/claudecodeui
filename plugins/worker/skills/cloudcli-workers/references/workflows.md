@@ -65,6 +65,32 @@ Each child prompt/constraints block must also say: do not recursively delegate; 
 merge, or push; do not clean worktrees; run long commands in the background and keep one synchronous
 wait at or below 60 seconds; report changes, commands, results, and artifact paths.
 
+## Gates, follow-ups, groups, and recovery
+
+- A `gate` blocks launch with `TASK_GATE_PENDING` until `action: "resolve"` stores the answer in
+  `notes`; the same answer is idempotent, a different one conflicts. A child's structured
+  `WORKER_ASK {"question":…,"options":[…]}` must be the whole final reply, and is answered with
+  `action: "answer"`.
+- A `followUp: {taskId, version, runId}` is a new read-only task (`writePaths: []`) with a frozen
+  report and a new `taskId`; it is not a dependency. Terminal tasks reached through `worker_send`
+  need `followUpId`; the same key with different text conflicts. If the source worktree was
+  cleaned, the follow-up uses the same execution project root without running setup.
+- A real start failure stays in `review` with its non-null `runId`. After three consecutive real
+  native start failures, recover with `rework` at the current version and that `runId`, plus
+  explicit `reopen: true`; prefer `mode: "fresh"` if it never started. `retry` + `runId: null` is
+  only for an undispatched block. `configId` keeps the task identity and history;
+  `summary.next` states the next step.
+- `worker_send.to` also accepts `@all`, `@idle`, engine selectors, and
+  `@worktree:<workerId>` (a Worker record id). Overlaps deduplicate, the sender is excluded, and
+  each recipient's delivery or skip is returned. Group selectors address active tasks only;
+  `@idle` excludes queued tasks and tasks produced by an automatic follow-up dispatch.
+- A local target project is selected with `workspace.projectId`; `setup: true` applies the target
+  repo's local `info/cloudcli-worker.json`. A read-only report may cross projects; a write task's
+  commit/content must be verifiable in the target repo, never an unrelated repo's commit as its
+  baseline.
+
+Parameter details and examples are in [coordination.md](coordination.md).
+
 ## Notification and acceptance
 
 A notification with `taskId`, `version`, `reason`, and sufficient `evidence` can be verified directly:
@@ -121,6 +147,7 @@ actual ack. Older hosts without these fields keep the default result and the sta
 
 - 提交：`TASK_INVALID_INPUT` 输入或角色非法；`TASK_CONTENT_CONFLICT` 同 `taskId` 内容冲突；
   `TASK_DEPENDENCY_MISSING` 依赖不存在；`TASK_DEPENDENCY_CYCLE` 依赖成环。
+- 关卡：`TASK_GATE_PENDING` 任务的决策关卡尚未解决，不能启动；解决后按版本幂等，不同答案冲突。
 - 更新：`TASK_STALE` `version` 已过期；`TASK_NOT_READY` 当前状态不允许该动作；
   `TASK_DEPENDENCIES_UNMET` 依赖尚未验收；`TASK_ALREADY_CLOSED` 任务已接收或终止；
   `TASK_RUN_NOT_SUCCEEDED` 尝试未成功，不能 `accept`；`TASK_NOTHING_TO_REUSE` 没有可复用成功尝试；

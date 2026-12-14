@@ -31,14 +31,55 @@ const nonBlank = (message: string) =>
 
 const optionalNonBlank = (message: string) => nonBlank(message).optional();
 
-const workspaceSchema: z.ZodType<WorkerStartWorkspace> = z
+export const workspaceSchema: z.ZodType<WorkerStartWorkspace> = z
   .object({
     mode: z.enum(["worktree", "existing"]),
     cwd: z.string().optional(),
     baseRef: z.string().optional(),
     allowDirtySource: z.boolean().optional(),
+    projectId: optionalNonBlank("workspace.projectId 不能为空").describe(
+      "Target local project id from worker_context view=projects; owner projectId stays unchanged",
+    ),
+    setup: z
+      .boolean()
+      .optional()
+      .describe(
+        "Only for new worktree mode: set true to run local worktree setup/copy/port config",
+      ),
   })
   .describe("Explicitly choose worktree or existing; fields match worker_start");
+
+const gateOptionsSchema = z
+  .array(nonBlank("options 项不能为空"))
+  .min(1, "options 不能为空")
+  .refine(
+    (values) =>
+      new Set(values.map((value) => value.trim())).size === values.length,
+    "options 不能包含重复项",
+  )
+  .optional()
+  .describe("Optional non-empty unique choices for the decision gate");
+
+const gateSchema = z
+  .object({
+    question: nonBlank("gate.question 不能为空"),
+    options: gateOptionsSchema,
+  })
+  .optional()
+  .describe(
+    "Pre-launch decision gate; blocks launch until worker_task_update action=resolve records the decision in notes",
+  );
+
+const followUpSchema = z
+  .object({
+    taskId: nonBlank("followUp.taskId 不能为空"),
+    version: z.number().int().positive("followUp.version 必须为正整数"),
+    runId: nonBlank("followUp.runId 不能为空"),
+  })
+  .optional()
+  .describe(
+    "Independent read-only follow-up of a completed attempt in the same plan; freezes its report without modifying or invalidating it",
+  );
 
 const submitTaskSchema = z.object({
   taskId: nonBlank("taskId 不能为空"),
@@ -51,6 +92,8 @@ const submitTaskSchema = z.object({
   taskRole: z.enum(taskRoleValues).optional(),
   configId: z.string().optional(),
   verificationKey: z.string().optional(),
+  gate: gateSchema,
+  followUp: followUpSchema,
 });
 
 const taskSubmitSchema = z.object({
@@ -61,6 +104,20 @@ const taskSubmitSchema = z.object({
   tasks: z.array(submitTaskSchema).min(1, "tasks 至少包含一个任务"),
 });
 
+const sendTaskSchema = z.object({
+  planId: nonBlank("planId 不能为空"),
+  to: z
+    .array(nonBlank("任务编号不能为空"))
+    .min(1, "to 至少包含一个目标")
+    .describe(
+      "Target task ids or selectors in the same plan: taskId, @all, @idle, @pi, @codex, @agy, @codex-magpie, @worktree:<workerId>",
+    ),
+  text: z.string().trim().min(1).max(2000),
+  followUpId: optionalNonBlank("followUpId 不能为空").describe(
+    "Explicit idempotency key for independent read-only follow-up on terminal taskId or @idle targets",
+  ),
+});
+
 const taskUpdateSchema = z.object({
   taskId: nonBlank("taskId 不能为空"),
   version: z.number().int().positive("version 必须为正整数"),
@@ -68,6 +125,8 @@ const taskUpdateSchema = z.object({
   action: z.enum(WORKER_TASK_ACTIONS),
   mode: z.enum(["continue", "fresh"]).optional().describe("Rework: continue in the last native session or start fresh. Defaults to continue for writing or worktree tasks with their own previous run."),
   baseRef: optionalNonBlank("baseRef 不能为空").describe("retry: use an integrated commit for a blocked worktree"),
+  configId: optionalNonBlank("configId 不能为空").describe("Optional replacement configId on failed rework or unstarted blocked retry; forces fresh"),
+  reopen: z.boolean().optional().describe("rework/retry: set true to explicitly reopen a task circuit-broken after 3 consecutive real start failures"),
   notes: z.string().optional(),
   artifacts: z
     .array(
@@ -205,21 +264,26 @@ export function registerWorkerTaskTools(
   server.registerTool(
     "worker_send",
     {
-      description: "Send guidance to active tasks in one plan. steering means native submission in progress (supported AGY ACP or Magpie), queued means checkpoint pickup or automatic continuation on success. Inspect full task result for receipts. Unknown delivery must be reviewed before resending.",
-      inputSchema: {
-        planId: nonBlank("planId 不能为空"),
-        to: z.array(nonBlank("任务编号不能为空")).min(1),
-        text: z.string().trim().min(1).max(2000),
-      },
+      description:
+        "Send guidance to tasks in one plan via taskId or selectors (@all, @idle, @pi, @codex, @agy, @codex-magpie, @worktree:<workerId>). steering means native submission in progress (supported AGY ACP or Magpie), queued means checkpoint pickup or automatic continuation on success. Pass followUpId to launch independent read-only follow-up tasks for terminal taskId or @idle targets without mutating settled results. Inspect full task result for receipts. Unknown delivery must be reviewed before resending.",
+      inputSchema: sendTaskSchema.shape,
     },
-    async ({ planId, to, text }) => result(service.sendTaskMessage(ownerId, planId, to, text)),
+    async ({ planId, to, text, followUpId }) => {
+      try {
+        return result(
+          await service.sendTaskMessage(ownerId, planId, to, text, followUpId),
+        );
+      } catch (error) {
+        return taskFailure(error);
+      }
+    },
   );
 
   server.registerTool(
     "worker_task_submit",
     {
       description:
-        "Submit an acceptance-checked task graph with dependencies and dispatch ready tasks asynchronously; returns locators, not prompts. planId identifies the plan; baseline/constraints/checks are shared. Each task needs acceptance and explicit workspace; unmet dependencies wait, do not poll. Codes: TASK_CONTENT_CONFLICT/TASK_DEPENDENCY_MISSING/TASK_DEPENDENCY_CYCLE/TASK_INVALID_INPUT",
+        "Submit an acceptance-checked task graph with dependencies and dispatch ready tasks asynchronously; returns locators, not prompts. planId identifies the plan; baseline/constraints/checks are shared. Each task needs acceptance and explicit workspace (optional workspace.projectId, workspace.setup:true for new worktree preset); optional gate blocks launch until resolved, optional followUp creates an independent read-only follow-up of a completed attempt (mutually exclusive with verificationKey); unmet dependencies wait, do not poll. Codes: TASK_CONTENT_CONFLICT/TASK_DEPENDENCY_MISSING/TASK_DEPENDENCY_CYCLE/TASK_INVALID_INPUT",
       inputSchema: taskSubmitSchema.shape,
     },
     async (input) => {
@@ -235,7 +299,7 @@ export function registerWorkerTaskTools(
     "worker_task_update",
     {
       description:
-        "Record an acceptance decision by taskId and version: accept/rework/handoff/abandon/reuse. For waiting_input use answer with notes to continue. For blocked tasks use retry after resolving the cause, optionally with an integrated baseRef. Retry returns the post-dispatch state; attention=blocked means inspect reason even if status=ready. runId identifies the attempt (null if none); artifacts list evidence paths and commits. Pass view:compact for a compact receipt; pass eventId to ack the matching task/version/run terminal notification in the same call (ack only after a successful CAS). A successful update applies the decision even if ack.acknowledged is false; do not retry the decision. Use standalone worker_ack only for a verified event actually handled that still needs a receipt (for example an old/invalidated terminal record or a reminder with no matching CAS). Codes: TASK_STALE/TASK_NOT_READY/TASK_ALREADY_CLOSED/TASK_INVALID_INPUT",
+        "Record an acceptance decision by taskId and version: accept/rework/handoff/abandon/reuse/resolve. Use resolve with notes to answer a pending gate (runId:null when unstarted). For waiting_input use answer with notes to continue. For blocked tasks use retry after resolving the cause, optionally with an integrated baseRef, reopen:true (for rework/retry after 3 consecutive real start failures), or configId (also allowed on failed rework; forces fresh). Retry returns the post-dispatch state; attention=blocked means inspect reason even if status=ready. runId identifies the attempt (null if none); artifacts list evidence paths and commits. Pass view:compact for a compact receipt; pass eventId to ack the matching task/version/run terminal notification in the same call (ack only after a successful CAS). A successful update applies the decision even if ack.acknowledged is false; do not retry the decision. Use standalone worker_ack only for a verified event actually handled that still needs a receipt (for example an old/invalidated terminal record or a reminder with no matching CAS). Codes: TASK_STALE/TASK_NOT_READY/TASK_ALREADY_CLOSED/TASK_INVALID_INPUT",
       inputSchema: taskUpdateSchema.shape,
     },
     async (input) => {

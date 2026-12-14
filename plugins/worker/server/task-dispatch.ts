@@ -12,6 +12,7 @@ import type {
 import type {
   WorkerTaskAttempt,
   WorkerTaskDetail,
+  WorkerTaskGate,
   WorkerTaskLaunchInput,
   WorkerTaskScope,
   WorkerTaskSummary,
@@ -72,6 +73,8 @@ export type TaskDispatcherOptions = {
   blocked?: (owner: WorkerOwner, task: WorkerTaskSummary) => void;
   /** Actual checkout of a Worker run, used as the upstream handoff source. */
   workerFor: (workerId: string) => WorkerRecord | null;
+  /** Resolves the target local project root for a task workspace; defaults to owner.projectPath. */
+  projectPath?: (owner: WorkerOwner, workspace: WorkerStartWorkspace) => string;
   /**
    * Runs that currently occupy a checkout, using the existing Worker run store. A verification
    * run must not trust an input while a known task is still writing into the same checkout or
@@ -104,24 +107,99 @@ export type TaskReport = {
   structured: boolean;
 };
 
+export type WorkerAskQuestion = {
+  question: string;
+  options?: string[];
+};
+
 type PreparedLaunch = {
   ok: true;
   launch: WorkerTaskLaunchInput;
   inputVersion: string | null;
   /** Existing target checkout, or a non-existent probe used to validate a future worktree. */
   targetCwd: string;
+  /** Resolved target project root for this launch (never alters owner scope). */
+  targetProjectRoot: string;
   targetBaseRef?: string;
 };
 
 type PreparedBlock = { ok: false; code: string; message: string };
 
-/** The ledger owns the public shape; W3 only adds the input-trust flag it passes on finish. */
-type FinishLedgerInput = Parameters<TaskLedger["finishRun"]>[1] & {
-  verifiedInputUnchanged?: boolean;
-};
+type FinishLedgerInput = Parameters<TaskLedger["finishRun"]>[1];
 
 const OPEN_PAGE_SIZE = 100;
 const GIT_TIMEOUT_MS = 5_000;
+const START_FAILURE_CODES = new Set([
+  "GUARDIAN_SPAWN_FAILED",
+  "GUARDIAN_ERROR",
+  "EXECUTABLE_MISSING",
+  "ACP_TRANSPORT_CLOSED",
+  "NATIVE_FAILED",
+  "PROTOCOL_INVALID",
+]);
+
+/**
+ * Parses a `WORKER_ASK` directive from the final reply. Supports both plain text
+ * (`WORKER_ASK <question>`) and structured JSON (`WORKER_ASK {"question":"...","options":["a"]}`).
+ * Invalid JSON or objects without a non-empty question string fall back to plain text.
+ */
+export function parseWorkerAsk(
+  raw: string | null | undefined,
+): WorkerAskQuestion | null {
+  const match = raw?.trim().match(/^WORKER_ASK\s+([\s\S]+)/);
+  const body = match?.[1]?.trim();
+  if (!body) return null;
+  if (body.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(body) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        const question =
+          typeof record.question === "string" ? record.question.trim() : "";
+        if (question) {
+          if (record.options === undefined) {
+            return { question: clipReport(question, 1000) };
+          }
+          if (
+            Array.isArray(record.options) &&
+            record.options.every(
+              (item) => typeof item === "string" && item.trim().length > 0,
+            )
+          ) {
+            const options = [
+              ...new Set(
+                record.options.map((item) => clipReport(item.trim(), 200)),
+              ),
+            ];
+            return options.length
+              ? { question: clipReport(question, 1000), options }
+              : { question: clipReport(question, 1000) };
+          }
+        }
+      }
+    } catch {
+      /* malformed JSON falls back to plain-text question */
+    }
+  }
+  return { question: clipReport(body, 1000) };
+}
+
+/**
+ * Identifies a genuine native process startup failure from execution evidence. Configuration,
+ * workspace setup, quota, queueing, cancellation, and post-start execution failures return false.
+ */
+export function isNativeStartFailure(
+  run: WorkerRun,
+  status: string,
+  promptStarted: boolean,
+): boolean {
+  if (status !== "failed") return false;
+  if (promptStarted) return false;
+  if (!run.startedAt) return false;
+  if (run.finalText?.trim()) return false;
+  const code = run.error?.code;
+  return typeof code === "string" && START_FAILURE_CODES.has(code);
+}
 
 export function scopeOf(
   owner: Pick<WorkerOwner, "parentSessionId" | "projectId">,
@@ -385,6 +463,7 @@ export class TaskDispatcher {
           detail,
           prepared.targetCwd,
           prepared.targetBaseRef,
+          prepared.targetProjectRoot,
         );
         if (!handoff.ok) {
           this.note(
@@ -480,19 +559,42 @@ export class TaskDispatcher {
     launch: WorkerTaskLaunchInput,
     detail: WorkerTaskDetail,
   ): PreparedLaunch | PreparedBlock {
-    const upstreamCommit = this.upstreamCommit(detail);
+    const gate = launch.gate ?? detail.task.gate;
+    if (gate && (gate.resolution === undefined || !gate.resolution.trim())) {
+      return {
+        ok: false,
+        code: "TASK_GATE_PENDING",
+        message: gateMessage(gate),
+      };
+    }
+    if ((detail.task.startFailures ?? 0) >= 3) {
+      return {
+        ok: false,
+        code: "TASK_START_FAILURES",
+        message: `连续启动失败 ${detail.task.startFailures} 次已熔断，请使用 action=rework 且 reopen:true 重新打开`,
+      };
+    }
+
     let workspace = launch.workspace;
+    const resolvedProject = this.resolveProjectRoot(owner, workspace);
+    if (!resolvedProject.ok) return resolvedProject;
+    const targetProjectRoot = resolvedProject.projectPath;
 
     if (launch.resumeRunId) {
       const prior = detail.attempts.find(a => a.runId === launch.resumeRunId);
       const worker = prior?.workerId && this.options.workerFor(prior.workerId);
       if (!worker || !fs.existsSync(worker.cwd))
         return { ok: false, code: "TASK_RESUME_MISSING", message: "原工作区不可用，请使用 retry + fresh" };
-      workspace = { mode: "existing", cwd: worker.cwd };
+      workspace = {
+        mode: "existing",
+        cwd: worker.cwd,
+        ...(workspace.projectId ? { projectId: workspace.projectId } : {}),
+      };
     }
     if (workspace.mode === "worktree") {
+      const upstreamCommit = this.upstreamCommit(detail, targetProjectRoot);
       const ref = workspace.baseRef?.trim() || upstreamCommit || "HEAD";
-      const commit = resolveCommit(owner.projectPath, ref);
+      const commit = resolveCommit(targetProjectRoot, ref);
       if (!commit)
         return {
           ok: false,
@@ -506,17 +608,18 @@ export class TaskDispatcher {
         inputVersion: launch.verificationKey ? commit : null,
         // A future worktree does not exist yet; verify against its pinned base commit.
         targetCwd: path.join(
-          owner.projectPath,
+          targetProjectRoot,
           ".worker-task-probe",
           `${launch.taskId}-v${launch.version}`,
         ),
+        targetProjectRoot,
         targetBaseRef: commit,
       };
     }
 
     const targetCwd = workspace.cwd?.trim()
-      ? path.resolve(owner.projectPath, workspace.cwd.trim())
-      : owner.projectPath;
+      ? path.resolve(targetProjectRoot, workspace.cwd.trim())
+      : targetProjectRoot;
     // Only a task with a shared verification target can claim one input; a dirty or unversioned
     // checkout still runs, it just proves its own result (inputVersion null) and never reuses a
     // trusted credential. Each dirty task of the same key therefore runs its own verification.
@@ -524,11 +627,7 @@ export class TaskDispatcher {
     // the tree happens to be clean at this instant: the verification must not stamp a version
     // that a concurrent writer is about to change.
     const inputVersion = launch.verificationKey
-      ? this.activeWriteConflict(
-          scopeOf(owner),
-          targetCwd,
-          launch.writePaths,
-        )
+      ? this.activeWriteConflict(targetCwd, launch.writePaths)
         ? null
         : taskInputVersion(targetCwd)
       : null;
@@ -537,31 +636,54 @@ export class TaskDispatcher {
       launch: { ...launch, workspace },
       inputVersion,
       targetCwd,
+      targetProjectRoot,
     };
   }
 
+  private resolveProjectRoot(
+    owner: WorkerOwner,
+    workspace: WorkerStartWorkspace,
+  ): { ok: true; projectPath: string } | PreparedBlock {
+    if (!this.options.projectPath) return { ok: true, projectPath: owner.projectPath };
+    try {
+      return { ok: true, projectPath: this.options.projectPath(owner, workspace) };
+    } catch (error) {
+      return {
+        ok: false,
+        code: failureCode(error) ?? "PROJECT_NOT_FOUND",
+        message: messageOf(error),
+      };
+    }
+  }
+
   /**
-   * Whether an occupying, non-retired run writes into the same checkout as a would-be trusted
-   * verification input, or overlaps the declared paths. Read-only tasks add no git read here.
+   * Whether an occupying, non-retired run writes into the same actual checkout as a would-be
+   * trusted verification input, or overlaps the declared paths. Compared by real filesystem paths
+   * rather than owner projectId so cross-project runs targeting the same directory stay excluded.
    */
   private activeWriteConflict(
-    scope: WorkerTaskScope,
     targetCwd: string,
     taskPaths: string[],
   ): boolean {
+    const resolvedTaskPaths = taskPaths.length
+      ? resolveTaskWritePaths(targetCwd, taskPaths)
+      : [];
     for (const active of this.options.activeWrites?.() ?? []) {
-      if (active.projectId !== scope.projectId) continue;
       // Only declared writes make an input untrusted; another read-only verification of the
       // same checkout stays compatible with the one-owner-per-input rule.
       if (active.paths.length === 0) continue;
       if (samePath(active.cwd, targetCwd)) return true;
-      if (taskPaths.length > 0 && taskPathsOverlap(taskPaths, active.paths))
+      if (taskPathsOverlap([targetCwd], active.paths)) return true;
+      if (resolvedTaskPaths.length > 0 && taskPathsOverlap(resolvedTaskPaths, active.paths))
         return true;
     }
     return false;
   }
 
-  private upstreamCommit(detail: WorkerTaskDetail): string | null {
+  private upstreamCommit(
+    detail: WorkerTaskDetail,
+    targetProjectRoot: string,
+  ): string | null {
     let commit: string | null = null;
     for (const upstream of detail.upstream) {
       if (upstream.status !== "accepted") continue;
@@ -569,11 +691,22 @@ export class TaskDispatcher {
         scopeOfSummary(detail),
         upstream.taskId,
       );
-      for (const artifact of settledAttempt(stored, upstream.version)?.artifacts ??
-        [])
+      const attempt = settledAttempt(stored, upstream.version);
+      // Never adopt a commit from an unrelated repository as the target worktree baseline.
+      const sourcePath = this.sourceRepoPath(attempt);
+      if (sourcePath && !sameGitRepo(sourcePath, targetProjectRoot)) continue;
+      for (const artifact of attempt?.artifacts ?? [])
         if (artifact.commit?.trim()) commit = artifact.commit.trim();
     }
     return commit;
+  }
+
+  private sourceRepoPath(attempt: WorkerTaskAttempt | null): string | null {
+    const source = this.handoffSource(attempt);
+    if (!source) return null;
+    if (typeof source === "string") return source;
+    if (fs.existsSync(source.path)) return source.path;
+    return source.sourcePath ?? source.projectPath ?? null;
   }
 
   /**
@@ -586,7 +719,9 @@ export class TaskDispatcher {
     detail: WorkerTaskDetail,
     targetCwd: string,
     targetBaseRef?: string,
+    targetProjectRoot?: string,
   ): { ok: true } | { ok: false; code: string; message: string } {
+    const targetRepo = targetProjectRoot ?? existingDirectory(targetCwd);
     for (const upstream of detail.upstream) {
       if (upstream.status !== "accepted")
         return {
@@ -598,8 +733,10 @@ export class TaskDispatcher {
       // One selected attempt carries this accepted version's credential, artifacts, and real
       // workspace. Never borrow artifacts from one version and a workspace from another.
       const attempt = settledAttempt(upstreamDetail, upstream.version);
+      const sourcePath = this.sourceRepoPath(attempt);
+      const sameRepo = !sourcePath || !targetRepo || sameGitRepo(sourcePath, targetRepo);
       const credential =
-        upstreamDetail?.task.verificationKey && attempt
+        sameRepo && upstreamDetail?.task.verificationKey && attempt
           ? attempt.inputVersion
           : null;
       if (credential) {
@@ -746,6 +883,20 @@ export class TaskDispatcher {
         code: "TASK_STALE",
         message: "任务版本或其接管运行已过期，本次运行不再启动",
       };
+    if (task.gate && (task.gate.resolution === undefined || !task.gate.resolution.trim()))
+      return {
+        ok: false,
+        wait: false,
+        code: "TASK_GATE_PENDING",
+        message: gateMessage(task.gate),
+      };
+    if ((task.startFailures ?? 0) >= 3)
+      return {
+        ok: false,
+        wait: false,
+        code: "TASK_START_FAILURES",
+        message: `连续启动失败 ${task.startFailures} 次已熔断，请使用 action=rework 且 reopen:true 重新打开`,
+      };
 
     // A trusted credential that no longer matches the actual checkout must not be spent: the
     // queued run is cancelled with an explicit reason so review/rework decides the next attempt.
@@ -768,11 +919,43 @@ export class TaskDispatcher {
 
     const detail = this.ledger.panelResult(scope, task.taskId);
     if (!detail) return { ok: true };
+    let targetProjectRoot =
+      worker.workspace.projectPath ?? worker.workspace.sourcePath ?? worker.cwd;
+    if (this.options.projectPath) {
+      const owner = this.options.ownerFor(scope);
+      if (owner) {
+        const resolved = this.resolveProjectRoot(owner, detail.task.workspace);
+        if (!resolved.ok) {
+          this.note(scope, task.taskId, task.version, resolved.code, resolved.message);
+          return {
+            ok: false,
+            wait: false,
+            code: resolved.code,
+            message: resolved.message,
+          };
+        }
+        const recordedRoot =
+          worker.workspace.projectPath ??
+          (worker.workspace.mode === "worktree" ? worker.workspace.sourcePath : undefined);
+        if (recordedRoot && !samePath(resolved.projectPath, recordedRoot)) {
+          const message = `目标项目目录已变更为 ${resolved.projectPath}`;
+          this.note(scope, task.taskId, task.version, "TASK_PROJECT_CHANGED", message);
+          return {
+            ok: false,
+            wait: false,
+            code: "TASK_PROJECT_CHANGED",
+            message,
+          };
+        }
+        targetProjectRoot = resolved.projectPath;
+      }
+    }
     const handoff = this.verifyUpstream(
       scope,
       detail,
       worker.cwd,
       worker.workspace.baseCommit,
+      targetProjectRoot,
     );
     if (!handoff.ok) {
       this.note(scope, task.taskId, task.version, handoff.code, handoff.message);
@@ -820,9 +1003,10 @@ export class TaskDispatcher {
     const streamed = worker.type === "agy" && run.nativeProtocol === "acp";
     const output = streamed && raw ? finalAgyTaskOutput(raw.slice(run.steerOffset ?? 0)) : raw;
     const quota = streamed && run.error?.code === AGY_QUOTA_REACHED;
-    const question = status === "completed" && output?.trim().match(/^WORKER_ASK\s+([\s\S]+)/)?.[1]?.trim();
-    const report = parseTaskReport(quota || question ? null : output, { streamed });
-    const outcome = status !== "completed" ? "failed" : question ? "waiting_input" : "succeeded";
+    const ask = status === "completed" ? parseWorkerAsk(output) : null;
+    const report = parseTaskReport(quota || ask ? null : output, { streamed });
+    const outcome = status !== "completed" ? "failed" : ask ? "waiting_input" : "succeeded";
+    const startFailed = isNativeStartFailure(run, status, promptStarted);
     const input: FinishLedgerInput = {
       taskId: binding.task.taskId,
       version: binding.attempt.version,
@@ -831,6 +1015,7 @@ export class TaskDispatcher {
       promptStarted,
       steerOffset: run.steerOffset,
       ...(quota ? { rejectedSteer: true } : {}),
+      ...(startFailed ? { startFailed: true } : {}),
       parsed: report.structured && run.error?.code !== "STEER_REPORT_MISSING",
       ...(raw === null || raw === undefined ? {} : { finalText: raw }),
       ...(report.conclusion === null ? {} : { conclusion: report.conclusion }),
@@ -839,7 +1024,12 @@ export class TaskDispatcher {
         : { verification: report.verification }),
       evidence: report.evidence,
       workspace: worker.workspace,
-      ...(question ? { reason: "WAITING_INPUT: " + clipReport(question, 1000) } : {}),
+      ...(ask
+        ? {
+            reason: "WAITING_INPUT: " + clipReport(ask.question, 1000),
+            question: ask,
+          }
+        : {}),
       ...(outcome === "failed" ? { reason: run.error?.code ?? "RUN_FAILED" } : {}),
     };
     // A run that stamped a trusted input may have seen that checkout change while it worked
@@ -893,6 +1083,19 @@ export class TaskDispatcher {
       fields.reason = "MESSAGE_DELIVERY_UNKNOWN: 追加消息未确认，验收前核实执行结果";
     const evidence = binding.attempt.evidence;
     if (evidence.length) fields.evidence = evidence.slice(0, 8);
+    if (!stale) {
+      const question = binding.attempt.question ?? binding.task.question;
+      if (question) fields.question = question;
+      const ledgerNext = binding.task.next;
+      const next =
+        binding.attempt.status === "waiting_input" && question?.options?.length
+          ? `${ledgerNext ?? "等待答复：worker_task_update action=answer"}（可选：${question.options.join(" / ")}）`
+          : (ledgerNext ??
+            (binding.attempt.status === "waiting_input"
+              ? "等待答复：worker_task_update action=answer，notes 回答当前问题"
+              : undefined));
+      if (next) fields.next = next;
+    }
     return fields;
   }
 
@@ -946,10 +1149,25 @@ export class TaskDispatcher {
       const baseRef = binding.attempt.baseCommit ?? task.retryBaseRef ?? task.workspace.baseRef;
       return { ...task.workspace, baseRef };
     }
+    const baseRoot =
+      worker.workspace.projectPath ??
+      this.targetRootForRestart(worker, task.workspace);
     const target = task.workspace.cwd
-      ? path.resolve(worker.projectPath, task.workspace.cwd)
-      : worker.projectPath;
+      ? path.resolve(baseRoot, task.workspace.cwd)
+      : baseRoot;
     return samePath(worker.cwd, target) ? null : task.workspace;
+  }
+
+  private targetRootForRestart(
+    worker: WorkerRecord,
+    workspace: WorkerStartWorkspace,
+  ): string {
+    const owner = this.options.ownerFor(scopeOfWorker(worker));
+    if (owner) {
+      const resolved = this.resolveProjectRoot(owner, workspace);
+      if (resolved.ok) return resolved.projectPath;
+    }
+    return worker.projectPath;
   }
 
   //------------------ WRITE-PATH MUTUAL EXCLUSION ----------------
@@ -1047,6 +1265,56 @@ function composeTaskPrompt(
     "最终回复首个非空行不加 Markdown，严格按“结论 … | 验证 … | 证据 …”短写。",
   );
   return lines.join("\n");
+}
+
+function gateMessage(gate: WorkerTaskGate): string {
+  const question = gate.question.trim();
+  return gate.options?.length
+    ? `${question}（选项：${gate.options.join(" / ")}）`
+    : question;
+}
+
+function existingDirectory(target: string): string | null {
+  let current = path.resolve(target);
+  for (;;) {
+    try {
+      if (fs.statSync(current).isDirectory()) return current;
+    } catch {
+      /* keep walking up */
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+function gitCommonDir(cwd: string): string | null {
+  try {
+    const output = execFileSync(
+      "git",
+      ["-C", cwd, "rev-parse", "--git-common-dir"],
+      {
+        encoding: "utf8",
+        timeout: GIT_TIMEOUT_MS,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    ).trim();
+    if (!output) return null;
+    const resolved = path.isAbsolute(output) ? output : path.resolve(cwd, output);
+    try {
+      return fs.realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  } catch {
+    return null;
+  }
+}
+
+function sameGitRepo(left: string, right: string): boolean {
+  const leftCommon = gitCommonDir(left);
+  const rightCommon = gitCommonDir(right);
+  return Boolean(leftCommon && rightCommon && leftCommon === rightCommon);
 }
 
 function samePath(left: string, right: string): boolean {

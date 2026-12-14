@@ -8,7 +8,7 @@
  */
 
 import type { WorkerTaskRole } from "./task-roles.js";
-import type { WorkerTaskSummary } from "./tasks.js";
+import type { WorkerTaskGate, WorkerTaskSummary } from "./tasks.js";
 import type { AgyQuotaGroupKind } from "./agy.js";
 
 export type { WorkerTaskRole };
@@ -126,6 +126,14 @@ export type WorkerWorkspace = {
   createdByPlugin?: boolean;
   /** Branch left in place by cleanup. */
   branch?: string;
+  /** Target local project id when running against a different catalog project than the owner. */
+  projectId?: string;
+  /** Target project root directory resolved for this workspace. */
+  projectPath?: string;
+  /** True when the source repository's local worktree setup preset was enabled. */
+  setup?: boolean;
+  /** Local port allocated for the worktree setup preset and reported to the task. */
+  port?: number;
 };
 
 /** Workspace selection in a start request; every start must choose a mode explicitly. */
@@ -146,6 +154,13 @@ export type WorkerStartWorkspace = {
    * source rejects the request instead of silently creating a worktree from it.
    */
   allowDirtySource?: boolean;
+  /** Target local project id from the host catalog; does not change `owner.projectId`. */
+  projectId?: string;
+  /**
+   * Only for newly created `worktree` mode: explicitly set `true` to run the source repository's
+   * local `.git/info/cloudcli-worker.json` setup/copy/port preset.
+   */
+  setup?: boolean;
 };
 
 /**
@@ -512,6 +527,10 @@ export type WorkerNotification = {
   reason?: string;
   /** Short verification evidence lines; never the full run log. */
   evidence?: string[];
+  /** Short, actionable next step suggested for the parent session. */
+  next?: string;
+  /** Pre-launch decision gate or `waiting_input` question carried with the notification. */
+  question?: WorkerTaskGate;
 };
 
 //----------------- WORKER CONFIGS, SETTINGS, COUNTS, AND UI SNAPSHOTS ------------

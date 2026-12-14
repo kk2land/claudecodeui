@@ -1818,6 +1818,24 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.worker-task-note {
+  display: grid;
+  gap: 2px;
+  padding: 9px 12px;
+  border: 1px solid var(--worker-border);
+  border-radius: 8px;
+  background: var(--worker-soft);
+}
+.worker-task-note strong {
+  color: var(--worker-muted);
+  font-size: 12px;
+}
+.worker-task-options {
+  color: var(--worker-ink);
+}
+.worker-task-failure {
+  color: var(--worker-red);
+}
 .worker-task-acceptance {
   min-width: 0;
   border: 1px solid var(--worker-border);
