@@ -565,7 +565,12 @@ export class CodexAppServerRuntime implements IProviderRuntime {
     if (session && session.threadId && session.threadId !== providerId) {
       if (session.turn && !session.turn.terminal) throw new Error('Cannot replace an active Codex thread.');
       // Editing/forking replaces the mapping, but the old thread may still own tools or a goal.
+      // This internal stop must not turn an open queue into a user Stop; keep any
+      // hold that was already present unless a real Stop raced the replacement.
+      const queueHeld = this.settings.get(sessionId).queueHeld;
+      const stopVersion = this.stopVersions.get(sessionId) ?? 0;
       if (!await this.abort(sessionId, false)) throw new Error('Stop the previous Codex thread before replacing it.');
+      if (stopVersion === (this.stopVersions.get(sessionId) ?? 0)) this.settings.update(sessionId, { queueHeld });
       this.sessions.delete(sessionId);
       session = undefined;
     }

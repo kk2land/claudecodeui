@@ -31,7 +31,8 @@ function harness(config: { keepaliveIntervalMs?: number } = {}) {
       calls.push({ method, params });
       if (requestOverride) return await requestOverride(method, params) as T;
       switch (method) {
-        case 'thread/start': case 'thread/resume': return { thread: { id: 'native-thread' } } as T;
+        case 'thread/start': return { thread: { id: 'native-thread' } } as T;
+        case 'thread/resume': return { thread: { id: params.threadId ?? 'native-thread' } } as T;
         case 'thread/read': return { thread: { turns: [] } } as T;
         case 'thread/goal/get': return { goal: null } as T;
         case 'thread/unsubscribe': return { status: 'notLoaded' } as T;
@@ -151,6 +152,61 @@ test('a worker wake-up never clears a held queue', async () => {
   );
   assert.equal(h.calls.some((call) => call.method === 'turn/start'), false);
   assert.equal(h.bridgeCalls.some((call) => call.startsWith('activate:')), false);
+  await h.runtime.close();
+});
+
+test('replacing an edited thread keeps its queue open for a later Worker wake-up', async () => {
+  const h = harness();
+  const first = h.runtime.run('start Workers', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.filter((call) => call.method === 'turn/start').length === 1);
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'completed' } } });
+  await first;
+
+  h.context.resolveProviderSessionId = () => 'fork-thread';
+  const edited = h.runtime.run('edited message', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.filter((call) => call.method === 'turn/start').length === 2);
+  h.event({ method: 'turn/completed', params: { threadId: 'fork-thread', turn: { id: 'turn-2', status: 'completed' } } });
+  await edited;
+
+  assert.equal(h.calls.filter((call) => call.method === 'thread/resume').length, 1);
+  assert.equal(h.calls.find((call) => call.method === 'thread/resume')?.params.threadId, 'fork-thread');
+  assert.equal(h.settingsDb.get('session-1').queueHeld, false);
+
+  const wake = h.runtime.run('Worker result', { ...options, workerWakeup: true }, h.writer, h.context);
+  await eventually(() => h.calls.filter((call) => call.method === 'turn/start').length === 3);
+  h.event({ method: 'turn/completed', params: { threadId: 'fork-thread', turn: { id: 'turn-3', status: 'completed' } } });
+  await wake;
+  assert.equal(h.settingsDb.get('session-1').queueHeld, false);
+
+  await h.runtime.abort('session-1');
+  assert.equal(h.settingsDb.get('session-1').queueHeld, true);
+  await assert.rejects(
+    h.runtime.run('wake after Stop', { ...options, workerWakeup: true }, h.writer, h.context),
+    { code: 'CODEX_WORKER_WAKE_STOPPED' },
+  );
+  await h.runtime.close();
+});
+
+test('replacing an edited thread preserves an existing queue hold', async () => {
+  const h = harness();
+  const first = h.runtime.run('start Workers', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.filter((call) => call.method === 'turn/start').length === 1);
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'completed' } } });
+  await first;
+
+  h.settingsDb.update('session-1', { queueHeld: true });
+  h.context.resolveProviderSessionId = () => 'fork-thread';
+  const edited = h.runtime.run('edited while held', { ...options, userTurn: true }, h.writer, h.context);
+  await eventually(() => h.calls.filter((call) => call.method === 'turn/start').length === 2);
+  h.event({ method: 'turn/completed', params: { threadId: 'fork-thread', turn: { id: 'turn-2', status: 'completed' } } });
+  await edited;
+
+  assert.equal(h.settingsDb.get('session-1').queueHeld, true);
+  await assert.rejects(
+    h.runtime.run('wake while held', { ...options, workerWakeup: true }, h.writer, h.context),
+    { code: 'CODEX_WORKER_WAKE_STOPPED' },
+  );
+  assert.equal(h.calls.filter((call) => call.method === 'turn/start').length, 2);
   await h.runtime.close();
 });
 
