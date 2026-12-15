@@ -94,16 +94,19 @@ const readQuoteReference = (blockquote: HTMLElement): QuoteReference => {
 const isExternalHref = (href?: string): boolean =>
   !!href && (/^(https?:|mailto:|tel:|data:)/i.test(href) || href.startsWith('#'));
 
-// Read the trailing `:line` / `:line:col` suffix so the editor can reveal it.
-// Both this and stripLineSuffix are anchored at the end, so callers pass an
-// already-trimmed reference.
+// Match a trailing `:line`, `:line:col` or `#Lline` suffix. Shared with
+// stripLineSuffix; anchored at the end, so callers pass an already-trimmed
+// reference.
+const LINE_SUFFIX_PATTERN = /(?::(\d+)(?::\d+)?|#L(\d+))$/;
+
+// Read the trailing line suffix so the editor can reveal it.
 const lineFromRef = (value: string): number | null => {
-  const match = value.match(/:(\d+)(?::\d+)?$/);
-  return match ? Number(match[1]) : null;
+  const match = value.match(LINE_SUFFIX_PATTERN);
+  return match ? Number(match[1] ?? match[2]) : null;
 };
 
-// Strip a trailing `:line` / `:line:col` suffix (e.g. `src/foo.ts:130`).
-const stripLineSuffix = (value: string): string => value.replace(/:\d+(?::\d+)?$/, '');
+// Strip a trailing line suffix (e.g. `src/foo.ts:130`, `src/foo.ts#L130`).
+const stripLineSuffix = (value: string): string => value.replace(LINE_SUFFIX_PATTERN, '');
 
 // Markdown hrefs are URLs, while the editor needs a filesystem path. Decode
 // once at this boundary; repeated decoding would rename literal `%20` files.
@@ -501,9 +504,9 @@ function MarkdownBodyRenderer({ children, breaks = false, onQuoteClick }: Omit<M
                 // trailing space (``[`src/foo.ts:12` ]()``), and that space
                 // defeats the `$`-anchored suffix strip.
                 const reference = fileRef.trim();
-                // Strip line metadata before decoding so an encoded colon in
-                // a filename is not mistaken for a line suffix. Link text is
-                // already literal text and must not be URL-decoded.
+                // Strip line metadata before decoding so an encoded colon or
+                // `#` in a filename is not mistaken for a line suffix. Link
+                // text is already literal text and must not be URL-decoded.
                 const path = stripLineSuffix(reference);
                 const filePath = href === fileRef ? decodeFileHref(path) : path;
                 if (filePath.endsWith('/')) {

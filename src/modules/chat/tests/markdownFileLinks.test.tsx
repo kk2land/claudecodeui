@@ -43,6 +43,10 @@ test.each([
   ['/workspace/%ED%A0%80%20notes.md', '/workspace/%ED%A0%80 notes.md', null],
   ['/workspace/자료/%F0%9F%93%9D.md', '/workspace/자료/📝.md', null],
   ['/workspace/bad%E0%A4.md', '/workspace/bad%E0%A4.md', null],
+  ['app/api_stock/controller/UController.php#L64', 'app/api_stock/controller/UController.php', 64],
+  ['UController.php#L64', 'UController.php', 64],
+  ['/workspace/name%23part%3F%2B.md#L64', '/workspace/name#part?+.md', 64],
+  ['/workspace/notes.md%23L64', '/workspace/notes.md#L64', null],
 ])('opens the local href %s as an exact filesystem path', (href, expected, line) => {
   const { getByRole } = render(<Markdown>{`[원장](<${href}>)`}</Markdown>);
   fireEvent.click(getByRole('link'));
@@ -66,12 +70,30 @@ test('link-text fallback is literal filesystem text, not an encoded URL', () => 
   assert.deepEqual(openFileInEditor.mock.calls, [['src/literal%20.ts', 7]]);
 });
 
+test('link-text fallback strips a trailing #L line suffix', () => {
+  const { getByRole } = render(<Markdown>{'[app/api_stock/controller/UController.php#L64]()'}</Markdown>);
+  fireEvent.click(getByRole('link'));
+  assert.deepEqual(openFileInEditor.mock.calls, [
+    ['app/api_stock/controller/UController.php', 64],
+  ]);
+});
+
 test('external URLs keep their browser navigation and encoding', () => {
   const href = 'https://example.com/%EC%9D%B4%EB%A0%A5.md';
   const { getByRole } = render(<Markdown>{`[원장](${href})`}</Markdown>);
   const link = getByRole('link');
   assert.equal(link.getAttribute('href'), href);
   assert.equal(link.getAttribute('target'), '_blank');
+  const click = new MouseEvent('click', { bubbles: true, cancelable: true });
+  assert.equal(fireEvent(link, click), true);
+  assert.equal(openFileInEditor.mock.calls.length, 0);
+  assert.equal(openDirectory.mock.calls.length, 0);
+});
+
+test('in-page anchors, including #L anchors, keep browser navigation', () => {
+  const { getByRole } = render(<Markdown>{'[section](#L64)'}</Markdown>);
+  const link = getByRole('link');
+  assert.equal(link.getAttribute('href'), '#L64');
   const click = new MouseEvent('click', { bubbles: true, cancelable: true });
   assert.equal(fireEvent(link, click), true);
   assert.equal(openFileInEditor.mock.calls.length, 0);
