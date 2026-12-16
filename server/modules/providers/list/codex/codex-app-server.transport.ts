@@ -5,7 +5,6 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { createInterface } from 'node:readline';
 
 import type { CodexRpcClient, CodexRpcFrame } from '@/shared/index.js';
 import {
@@ -46,6 +45,11 @@ type FollowerCredentials = {
 
 /** Production cadence for noticing a primary-written refresh after a follower 401 exit. */
 const FOLLOWER_AUTH_POLL_MS = 5_000;
+
+// V8 strings top out near 512M UTF-16 code units on current Node releases.
+// 64 MiB leaves an 8x margin for concatenation while staying above normal
+// app-server frames, and stops an unterminated stdout line before overflow.
+const MAX_STDOUT_LINE_CHARS = 64 * 1024 * 1024;
 
 // A rollout can be observed empty for a few milliseconds while Codex flushes
 // its session metadata. Only these history-reading RPCs may repeat: neither
@@ -204,6 +208,8 @@ export class CodexAppServerTransport implements CodexRpcClient {
     authCoordinator?: CodexAuthCoordinatorLike;
     /** Short-lived renewal transports must not register as live chat connections. */
     forAuthRenewal?: boolean;
+    /** Test seam for the stdout single-line guard; production uses 64 MiB characters. */
+    maxStdoutLineChars?: number;
   } = {}) {
     // A custom spawn is an isolated test seam and stays managed unless the
     // caller supplies a coordinator explicitly. Production has no spawn seam.
@@ -404,17 +410,6 @@ export class CodexAppServerTransport implements CodexRpcClient {
     this.startedAt = child.pid != null ? Date.now() : null;
     this.stderr = '';
     let childStderr = '';
-    const reader = createInterface({ input: child.stdout });
-    reader.on('line', (line) => {
-      if (this.child !== child || !line.trim()) return;
-      try {
-        const frame = JSON.parse(line) as CodexRpcFrame;
-        if (!frame || typeof frame !== 'object') return;
-        this.receive(frame, child);
-      } catch {
-        // Ignore banners without treating stderr or non-JSON stdout as RPC replies.
-      }
-    });
     child.stderr.on('data', (chunk) => {
       childStderr = (childStderr + String(chunk)).slice(-2000);
       if (this.child === child) this.stderr = childStderr;
@@ -468,7 +463,6 @@ export class CodexAppServerTransport implements CodexRpcClient {
           generation: this.startGeneration,
         };
       }
-      reader.close();
       // A broken pipe does not prove the child has exited; release the process too.
       if (!exited && !child.killed) child.kill('SIGTERM');
       this.child = null;
@@ -492,6 +486,53 @@ export class CodexAppServerTransport implements CodexRpcClient {
       this.pending.clear();
       for (const listener of this.exits) listener(error, instanceId ?? undefined);
     };
+    const maxLineChars = this.options.maxStdoutLineChars ?? MAX_STDOUT_LINE_CHARS;
+    let lineBuffer = '';
+    let lineFailed = false;
+    const processLine = (line: string) => {
+      const normalized = line.endsWith('\r') ? line.slice(0, -1) : line;
+      if (this.child !== child || !normalized.trim()) return;
+      try {
+        const frame = JSON.parse(normalized) as CodexRpcFrame;
+        if (!frame || typeof frame !== 'object') return;
+        this.receive(frame, child);
+      } catch {
+        // Ignore banners without treating stderr or non-JSON stdout as RPC replies.
+      }
+    };
+    const failLongLine = () => {
+      lineFailed = true;
+      lineBuffer = '';
+      fail(new AppError(`Codex app-server stdout line exceeded ${maxLineChars} characters.`, {
+        code: 'CODEX_APP_SERVER_LINE_TOO_LONG',
+        statusCode: 502,
+      }));
+    };
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      if (lineFailed || this.child !== child) return;
+      let start = 0;
+      while (start < chunk.length) {
+        const newline = chunk.indexOf('\n', start);
+        const end = newline === -1 ? chunk.length : newline;
+        const segment = chunk.slice(start, end);
+        if (lineBuffer.length + segment.length > maxLineChars) {
+          failLongLine();
+          return;
+        }
+        lineBuffer += segment;
+        if (newline === -1) break;
+        processLine(lineBuffer);
+        lineBuffer = '';
+        start = newline + 1;
+      }
+    });
+    child.stdout.on('end', () => {
+      if (lineFailed || this.child !== child) return;
+      const tail = lineBuffer;
+      lineBuffer = '';
+      if (tail) processLine(tail);
+    });
     child.on('error', fail);
     child.on('exit', (code, signal) => {
       const stopped = this.stopTarget === child;

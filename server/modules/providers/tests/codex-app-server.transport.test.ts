@@ -18,7 +18,7 @@ const APP_SERVER_COMPAT_CLI_VERSION = compatTransportIdentity.cliVersion ?? '';
 const APP_SERVER_COMPAT_LAUNCHER = compatTransportIdentity.launcherPath ?? '';
 
 
-function fakeProcess(pid = 43210) {
+function fakeProcess(pid = 43210, options: { maxStdoutLineChars?: number } = {}) {
   const child = new EventEmitter() as ChildProcessWithoutNullStreams;
   Object.defineProperty(child, 'pid', { value: pid });
   const frames: CodexRpcFrame[] = [];
@@ -32,7 +32,7 @@ function fakeProcess(pid = 43210) {
     done();
   } });
   child.kill = () => { queueMicrotask(() => child.emit('exit', 0, null)); return true; };
-  const transport = new CodexAppServerTransport({ spawn: () => child, timeoutMs: 20 });
+  const transport = new CodexAppServerTransport({ spawn: () => child, timeoutMs: 20, ...options });
   return { child, frames, transport, onFrame: (handler: typeof receive) => { receive = handler; },
     reply: (frame: CodexRpcFrame) => child.stdout.emit('data', `${JSON.stringify(frame)}\n`),
     reject: (frame: CodexRpcFrame, message: string) => child.stdout.emit('data', `${JSON.stringify({ id: frame.id, error: { code: -32603, message } })}\n`) };
@@ -150,6 +150,68 @@ test('transport lazily initializes once, correlates out-of-order responses and h
   await h.transport.close();
   assert.equal(h.transport.status.pid, null);
   assert.equal(h.transport.status.startedAt, null);
+});
+
+test('stdout line reading preserves split UTF-8 chunks, multiple frames and an EOF tail', async () => {
+  const h = fakeProcess();
+  const stdout = h.child.stdout as PassThrough;
+  const ids: Array<string | number> = [];
+  h.onFrame((frame) => {
+    if (frame.id === undefined) return;
+    ids.push(frame.id);
+    if (ids.length < 2) return;
+    const first = Buffer.from(`${JSON.stringify({ id: ids[0], result: { text: '你好🙂' } })}\n`);
+    const second = Buffer.from(JSON.stringify({ id: ids[1], result: { tail: true } }));
+    const emojiStart = first.indexOf(Buffer.from('🙂'));
+    stdout.write(first.subarray(0, emojiStart + 2));
+    stdout.write(first.subarray(emojiStart + 2));
+    stdout.write(second);
+    stdout.end();
+  });
+  const [first, second] = await Promise.all([h.transport.request('first'), h.transport.request('second')]);
+  assert.deepEqual(first, { text: '你好🙂' });
+  assert.deepEqual(second, { tail: true });
+  await h.transport.close();
+});
+
+test('an oversized unterminated stdout line fails the transport and allows a clean restart', async (t) => {
+  const first = fakeProcess(43210, { maxStdoutLineChars: 64 });
+  const replacement = fakeProcess(43211, { maxStdoutLineChars: 64 });
+  const children = [first.child, replacement.child];
+  const transport = new CodexAppServerTransport({
+    spawn: () => children.shift()!,
+    timeoutMs: 100,
+    maxStdoutLineChars: 64,
+  });
+  const exits: Error[] = [];
+  transport.onExit((error) => { exits.push(error); });
+  const kill = t.mock.method(first.child, 'kill', () => {
+    queueMicrotask(() => first.child.emit('exit', null, 'SIGTERM'));
+    return true;
+  });
+  first.onFrame((frame) => {
+    if (frame.method !== 'ping') return;
+    first.child.stdout.emit('data', 'secret'.repeat(10));
+    first.child.stdout.emit('data', 'secret');
+  });
+  replacement.onFrame((frame) => { if (frame.id !== undefined) replacement.reply({ id: frame.id, result: { ok: true } }); });
+  try {
+    await assert.rejects(transport.request('ping'), (error: any) => {
+      assert.equal(error.code, 'CODEX_APP_SERVER_LINE_TOO_LONG');
+      assert.equal(error.message.includes('secret'), false);
+      return true;
+    });
+    assert.equal(transport.status.running, false);
+    assert.equal(transport.status.pendingRequests, 0);
+    assert.deepEqual(kill.mock.calls.map((call) => call.arguments), [['SIGTERM']]);
+    assert.equal(exits.length, 1);
+    assert.equal((exits[0] as any).code, 'CODEX_APP_SERVER_LINE_TOO_LONG');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(await transport.request('ping'), { ok: true });
+    assert.equal(transport.status.pid, replacement.child.pid);
+  } finally {
+    await transport.close();
+  }
 });
 
 test('stopping signals the current PID and a later request lazily starts a new process', async (t) => {
