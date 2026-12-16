@@ -245,3 +245,22 @@ acceptance stay with the parent. A blocked target id is rejected with a `WorkerF
   payload and do not fake the feature. Ask in the parent turn, dispatch a normal read-only task, or
   send to one task id according to the existing host rules.
 - The legacy plain `WORKER_ASK` line remains valid for old hosts.
+
+## Waiting, drift, and stop
+
+- A soft reminder first fires at 600 seconds or 20 steps, then every 600 seconds while delivered; it
+  never auto-stops. Check for new valid output; running status, step count, and a live process are
+  not progress.
+- On drift during an active run, `worker_cancel` the actual `workerIds` with `pause: false` and
+  confirm the run stopped before deciding: `rework` creates the next attempt, while `abandon` closes
+  that side branch (stops its run, invalidates downstream) and is not a rework. A terminal `review`
+  result goes straight to `rework`/`abandon`; `handoff` only adds artifacts/notes to the same
+  attempt. Never start a second run beside an unconfirmed stop. Legacy uses `worker_cancel` then
+  `worker_resume`.
+- Use `worker_wait` only when the user explicitly asks to wait this turn, as a single call at or
+  below 25 seconds. Do not sleep or poll.
+- When only waiting remains, record status/reminders and make `worker_yield` the last call. If
+  accepted, end the turn and wake on the notification. On `YIELD_DEFERRED`, handle the user's input,
+  then retry. If the host does not support it or gives no handoff, end with a short status.
+- After a Stop, wait for explicit continuation; do not resume an `unknown` run or an unconfirmed
+  cancellation.

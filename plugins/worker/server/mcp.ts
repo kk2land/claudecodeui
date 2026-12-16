@@ -15,43 +15,40 @@ import { workerProjects } from "./task-projects.js";
 import { registerWorkerTaskTools, workspaceSchema } from "./tasks.js";
 
 const timeoutSeconds = z.number().int().positive().nullable().optional().describe(
-  "Omit for the config hard timeout; pass seconds only when this turn's hard timeout is explicit; null removes it",
+  "Configured timeout; null=none",
 );
-const providerField = z
-  .string()
-  .optional()
-  .describe(
-    "Optional model service for codex; codex-magpie is fixed to magpie; Pi/agy use full model",
-  );
+const providerField = z.string().optional().describe("codex provider; magpie fixed");
 const viewField = z
   .enum(["compact"])
   .optional()
-  .describe("Omit for full; compact returns locating and acceptance fields only");
+  .describe("compact: locators/acceptance");
+const listViewField = z
+  .enum(["compact", "counts"])
+  .optional()
+  .describe("compact|counts");
 const contextViewField = z
   .enum(["compact", "capabilities", "projects"])
   .optional()
-  .describe(
-    "Omit for full; compact returns locating/acceptance fields; capabilities returns projectWorkers and capabilities only; projects lists enabled local catalog projects",
-  );
+  .describe("compact|capabilities|projects");
 const taskRoleValues = WORKER_TASK_ROLES.map((role) => role.value) as [
   WorkerTaskRole,
   ...WorkerTaskRole[],
 ];
 
 const startShape = {
-  taskName: z.string().describe("Short task title for lists and run cards"),
+  taskName: z.string(),
   // Omitted routes among enabled configs: a role takes the first match in list order with a free
   // concurrency slot for this owner, then the next match (any engine); when every match is full it
   // queues on the first match. A candidate whose AGY quota pool is known to be exhausted is skipped.
   configId: z
     .string()
     .optional()
-    .describe("Config id; omit to route by taskRole, free capacity, and quota. Failure fallback: routing.md"),
+    .describe("Omit to route by taskRole/capacity/quota"),
   type: z.enum(["pi", "codex", "codex-magpie", "agy"]).optional(),
   taskRole: z
     .enum(taskRoleValues)
     .optional()
-    .describe("Role by main deliverable; affects config routing and built-in duties"),
+    .describe("Main deliverable role"),
   prompt: z.string(),
   workspace: workspaceSchema,
   writePaths: z.array(z.string()),
@@ -158,7 +155,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_yield",
     {
-      description: "With no independent work left and only Worker notifications to await, request handoff as the last call; on acceptance the host ends the turn and wakes on a notification. Codes: YIELD_DEFERRED/YIELD_UNSUPPORTED/YIELD_IDLE",
+      description: "Wait-only turn handoff; host ends an accepted turn. Codes: YIELD_DEFERRED/YIELD_UNSUPPORTED/YIELD_IDLE",
       inputSchema: {},
     },
     async () => {
@@ -183,7 +180,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_context",
     {
-      description: "Read owner, plan, configs/concurrency, active tasks, and pending notifications; do not dispatch when projectWorkers is off. view=compact returns locators/acceptance; capabilities returns projectWorkers+capabilities only; projects lists enabled local catalog projects",
+      description: "Read owner/plan/config/active/notifications; no dispatch when projectWorkers off. Views: compact, capabilities, projects",
       inputSchema: { view: contextViewField },
     },
     async ({ view }) => {
@@ -217,13 +214,13 @@ export function createWorkerMcpServer(
     "worker_plan_save",
     {
       description:
-        "Save the current parent session/project Markdown plan; full replace with content, per-task update with task:{id,content}; record only, no dispatch. Error: INVALID_PLAN",
+        "Save plan content or task{id,content}; no dispatch. Error: INVALID_PLAN",
       inputSchema: {
         content: z
           .string()
           .refine((value) => value.trim().length > 0, "计划内容不能为空")
           .optional()
-          .describe("Full Markdown plan (mutually exclusive with task)"),
+          .describe("Full plan; mutually exclusive with task"),
         task: z
           .object({
             id: z
@@ -235,14 +232,14 @@ export function createWorkerMcpServer(
                 },
                 "task.id 不能为空且不能包含空白字符",
               )
-              .describe("Unique task id (e.g. W1)"),
+              .describe("Unique task id, e.g. W1"),
             content: z
               .string()
               .refine((value) => value.trim().length > 0, "任务正文不能为空")
-              .describe("Replace that ## task body; no #/## headings or unclosed fences"),
+              .describe("Replace that ## task body; no headings or unclosed fences"),
           })
           .optional()
-          .describe("Incremental task update (mutually exclusive with top-level content)"),
+          .describe("Task update; mutually exclusive with content"),
         view: viewField,
       },
     },
@@ -270,7 +267,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_list",
     {
-      description: "List this owner's workers and pending notifications, optionally by status; do not poll for liveness",
+      description: "List owner workers/notifications; counts=latest-run status totals (nonzero only, no notifications), compact=locators; status filters latest run; no liveness polling",
       inputSchema: {
         status: z
           .enum([
@@ -285,21 +282,30 @@ export function createWorkerMcpServer(
             "unknown",
           ])
           .optional(),
-        view: viewField,
+        view: listViewField,
       },
     },
     async ({ status, view }) => {
       try {
-        const snapshot = service.state({
+        const scope = {
           projectId: owner.projectId,
           parentSessionId: owner.parentSessionId,
-        });
+        };
+        const snapshot = service.state(scope);
         const workers = snapshot.workers.filter(
           (worker) =>
             worker.parentSessionId === owner.parentSessionId &&
             worker.projectId === owner.projectId &&
             (!status || worker.latestRun?.status === status),
         );
+        if (view === "counts") {
+          const counts: Partial<Record<WorkerRun["status"], number>> = {};
+          for (const worker of workers) {
+            const runStatus = worker.latestRun?.status;
+            if (runStatus) counts[runStatus] = (counts[runStatus] ?? 0) + 1;
+          }
+          return result({ counts });
+        }
         const notifications = service.notificationsForScope(ownerId);
         return result(
           view === "compact"
@@ -318,7 +324,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_start",
     {
-      description: "Start a Pi, Codex, Codex Magpie, or Antigravity subtask asynchronously; explicitly choose worktree or existing (optional workspace.projectId for another enabled local project, workspace.setup:true for new worktree preset). Returns immediately; notifications wake. Routing: configId/taskRole; code: AGY_QUOTA_REACHED",
+      description: "Start a Pi/Codex/Magpie/Antigravity Worker async; returns immediately, notifications wake. workspace+writePaths required; configId/taskRole route. Code: AGY_QUOTA_REACHED",
       inputSchema: startShape,
     },
     async ({ view, ...input }) => {
@@ -336,14 +342,14 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_resume",
     {
-      description: "Resume a confirmed-stopped Worker native session asynchronously; cwd/home/identity stay. For correction, use the same workerId and a new prompt. Returns immediately; notifications wake",
+      description: "Resume a confirmed-stopped session async; cwd/home/identity stay. Correct with workerId+new prompt",
       inputSchema: {
         workerId: z.string(),
         prompt: z.string(),
         taskName: z
           .string()
           .optional()
-          .describe("Short title for this turn; defaults to the first non-empty prompt line; does not rename past runs"),
+          .describe("Defaults to first prompt line"),
         model: z.string().optional(),
         provider: providerField,
         effort: z.string().optional(),
@@ -398,7 +404,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_wait",
     {
-      description: "Wait up to 25s for a Worker terminal state; call once only when the user asks for synchronous waiting this turn",
+      description: "Wait up to 25s for terminal state; once, only when user asks to wait",
       inputSchema: {
         workerId: z.string(),
         timeoutSeconds: z.number().int().positive().max(25).optional(),
@@ -419,7 +425,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_ack",
     {
-      description: "Acknowledge a run reminder or terminal notification; not acceptance",
+      description: "Acknowledge a reminder or terminal notification; not acceptance",
       inputSchema: { eventIds: z.array(z.string()) },
     },
     async ({ eventIds }) => {
@@ -434,7 +440,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_cancel",
     {
-      description: "Cancel this owner's queued/active runs and await stop; for correction pass workerIds and pause:false, then resume. pause:true pauses new tasks and auto-wake",
+      description: "Cancel owner runs and await stop. Correct: workerIds+pause:false, then resume. pause pauses new tasks/auto-wake",
       inputSchema: {
         workerIds: z.array(z.string()).optional(),
         all: z.boolean().optional(),
@@ -459,7 +465,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_recover",
     {
-      description: "After confirming the native session stopped, mark an unknown run interrupted",
+      description: "After confirming native stop, mark unknown run interrupted",
       inputSchema: {
         workerId: z.string(),
         notes: z.string(),
@@ -479,7 +485,7 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_cleanup",
     {
-      description: "Remove plugin-created, clean, stopped worktrees; keep branches, sessions, and logs",
+      description: "Remove plugin-created clean stopped worktrees; keep branches/sessions/logs",
       inputSchema: { workerId: z.string() },
     },
     async ({ workerId }) => {

@@ -4,6 +4,15 @@ Use this reference only for an old host without the batch tools or when continui
 records Worker/run IDs. Normal new work uses the batch flow in [SKILL.md](../SKILL.md); do not load
 this file for it. Task IDs are stable across the parent/project scope; keep an existing ID on resume.
 
+## Old tool list gate
+
+With an old tool list (the four `worker_task_*` tools are absent), use the legacy gate: call
+`worker_context` first (`view: "compact"` when supported), then handle the turn directly when
+`projectWorkers.enabled === false` (existing Workers remain manageable); otherwise use
+`worker_start`/`worker_resume`. Do not fail the gate because an old schema lacks `capabilities`, and
+do not treat tool presence alone as batch support; batch needs `capabilities.taskGraph === true`.
+Cross-project targets and old-host field fallbacks are in [coordination.md](coordination.md).
+
 ## Plan record
 
 ~~~markdown

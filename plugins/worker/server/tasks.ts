@@ -38,16 +38,13 @@ export const workspaceSchema: z.ZodType<WorkerStartWorkspace> = z
     baseRef: z.string().optional(),
     allowDirtySource: z.boolean().optional(),
     projectId: optionalNonBlank("workspace.projectId 不能为空").describe(
-      "Target local project id from worker_context view=projects; owner projectId stays unchanged",
+      "Enabled local project id",
     ),
     setup: z
       .boolean()
       .optional()
-      .describe(
-        "Only for new worktree mode: set true to run local worktree setup/copy/port config",
-      ),
-  })
-  .describe("Explicitly choose worktree or existing; fields match worker_start");
+      .describe("New worktree: run setup preset"),
+  });
 
 const gateOptionsSchema = z
   .array(nonBlank("options 项不能为空"))
@@ -58,7 +55,7 @@ const gateOptionsSchema = z
     "options 不能包含重复项",
   )
   .optional()
-  .describe("Optional non-empty unique choices for the decision gate");
+  .describe("Non-empty unique choices");
 
 const gateSchema = z
   .object({
@@ -66,9 +63,7 @@ const gateSchema = z
     options: gateOptionsSchema,
   })
   .optional()
-  .describe(
-    "Pre-launch decision gate; blocks launch until worker_task_update action=resolve records the decision in notes",
-  );
+  .describe("Blocks until action=resolve records notes");
 
 const followUpSchema = z
   .object({
@@ -77,9 +72,7 @@ const followUpSchema = z
     runId: nonBlank("followUp.runId 不能为空"),
   })
   .optional()
-  .describe(
-    "Independent read-only follow-up of a completed attempt in the same plan; freezes its report without modifying or invalidating it",
-  );
+  .describe("Read-only completed-attempt follow-up");
 
 const submitTaskSchema = z.object({
   taskId: nonBlank("taskId 不能为空"),
@@ -108,13 +101,10 @@ const sendTaskSchema = z.object({
   planId: nonBlank("planId 不能为空"),
   to: z
     .array(nonBlank("任务编号不能为空"))
-    .min(1, "to 至少包含一个目标")
-    .describe(
-      "Target task ids or selectors in the same plan: taskId, @all, @idle, @pi, @codex, @agy, @codex-magpie, @worktree:<workerId>",
-    ),
+    .min(1, "to 至少包含一个目标"),
   text: z.string().trim().min(1).max(2000),
   followUpId: optionalNonBlank("followUpId 不能为空").describe(
-    "Explicit idempotency key for independent read-only follow-up on terminal taskId or @idle targets",
+    "Idempotency key for terminal/@idle follow-up",
   ),
 });
 
@@ -124,8 +114,8 @@ const taskUpdateSchema = z.object({
   runId: z.string().nullable(),
   action: z.enum(WORKER_TASK_ACTIONS),
   mode: z.enum(["continue", "fresh"]).optional().describe("Rework: continue in the last native session or start fresh. Defaults to continue for writing or worktree tasks with their own previous run."),
-  baseRef: optionalNonBlank("baseRef 不能为空").describe("retry: use an integrated commit for a blocked worktree"),
-  configId: optionalNonBlank("configId 不能为空").describe("Optional replacement configId on failed rework or unstarted blocked retry; forces fresh"),
+  baseRef: optionalNonBlank("baseRef 不能为空").describe("retry: integrated commit"),
+  configId: optionalNonBlank("configId 不能为空").describe("Failed rework/unstarted retry; forces fresh"),
   reopen: z.boolean().optional().describe("rework/retry: set true to explicitly reopen a task circuit-broken after 3 consecutive real start failures"),
   notes: z.string().optional(),
   artifacts: z
@@ -265,7 +255,7 @@ export function registerWorkerTaskTools(
     "worker_send",
     {
       description:
-        "Send guidance to tasks in one plan via taskId or selectors (@all, @idle, @pi, @codex, @agy, @codex-magpie, @worktree:<workerId>). steering means native submission in progress (supported AGY ACP or Magpie), queued means checkpoint pickup or automatic continuation on success. Pass followUpId to launch independent read-only follow-up tasks for terminal taskId or @idle targets without mutating settled results. Inspect full task result for receipts. Unknown delivery must be reviewed before resending.",
+        "Send guidance: to=[taskId|@all|@idle|@pi|@codex|@agy|@codex-magpie|@worktree:<workerId>]. steering=native submission; queued=checkpoint/continue. followUpId=read-only terminal/@idle follow-up. Check receipts; review unknown before resend.",
       inputSchema: sendTaskSchema.shape,
     },
     async ({ planId, to, text, followUpId }) => {
@@ -283,7 +273,7 @@ export function registerWorkerTaskTools(
     "worker_task_submit",
     {
       description:
-        "Submit an acceptance-checked task graph with dependencies and dispatch ready tasks asynchronously; returns locators, not prompts. planId identifies the plan; baseline/constraints/checks are shared. Each task needs acceptance and explicit workspace (optional workspace.projectId, workspace.setup:true for new worktree preset); optional gate blocks launch until resolved, optional followUp creates an independent read-only follow-up of a completed attempt (mutually exclusive with verificationKey); unmet dependencies wait, do not poll. Codes: TASK_CONTENT_CONFLICT/TASK_DEPENDENCY_MISSING/TASK_DEPENDENCY_CYCLE/TASK_INVALID_INPUT",
+        "Submit an acceptance-checked task graph; dispatch ready tasks async, return locators. planId names the plan; baseline/constraints/checks shared. gate waits for resolve; followUp reads a completed attempt (not with verificationKey). Unmet deps wait; no polling. Codes: TASK_CONTENT_CONFLICT/TASK_DEPENDENCY_MISSING/TASK_DEPENDENCY_CYCLE/TASK_INVALID_INPUT",
       inputSchema: taskSubmitSchema.shape,
     },
     async (input) => {
@@ -299,7 +289,7 @@ export function registerWorkerTaskTools(
     "worker_task_update",
     {
       description:
-        "Record an acceptance decision by taskId and version: accept/rework/handoff/abandon/reuse/resolve. Use resolve with notes to answer a pending gate (runId:null when unstarted). For waiting_input use answer with notes to continue. For blocked tasks use retry after resolving the cause, optionally with an integrated baseRef, reopen:true (for rework/retry after 3 consecutive real start failures), or configId (also allowed on failed rework; forces fresh). Retry returns the post-dispatch state; attention=blocked means inspect reason even if status=ready. runId identifies the attempt (null if none); artifacts list evidence paths and commits. Pass view:compact for a compact receipt; pass eventId to ack the matching task/version/run terminal notification in the same call (ack only after a successful CAS). A successful update applies the decision even if ack.acknowledged is false; do not retry the decision. Use standalone worker_ack only for a verified event actually handled that still needs a receipt (for example an old/invalidated terminal record or a reminder with no matching CAS). Codes: TASK_STALE/TASK_NOT_READY/TASK_ALREADY_CLOSED/TASK_INVALID_INPUT",
+        "Decide by taskId+version: accept/rework/handoff/abandon/reuse/resolve; answer waiting_input; retry blocked. resolve needs notes (runId:null if unstarted); runId identifies the attempt; artifacts add paths/commits. view:compact receipt; eventId acks the matching terminal in the CAS. A successful update applies the decision even if ack.acknowledged is false; do not retry the decision. Codes: TASK_STALE/TASK_NOT_READY/TASK_ALREADY_CLOSED/TASK_INVALID_INPUT",
       inputSchema: taskUpdateSchema.shape,
     },
     async (input) => {
@@ -315,7 +305,7 @@ export function registerWorkerTaskTools(
     "worker_task_snapshot",
     {
       description:
-        "Page this owner's open-task snapshot; use the previous nextCursor; settled tasks/history: worker_task_result; do not poll",
+        "Page open tasks with nextCursor; settled history: worker_task_result; no polling",
       inputSchema: taskSnapshotSchema.shape,
     },
     async (query) => {
@@ -331,7 +321,7 @@ export function registerWorkerTaskTools(
     "worker_task_result",
     {
       description:
-        "Read a task summary by taskId or runId (both must agree when supplied); raw logs excluded. view:compact returns one selected attempt's review fields (cwd/artifacts/outcome/excerpt, no report/history); view:report adds that attempt's verbatim final text only. Pass full:true only for intentional history; full:true takes precedence over view. Raw events stay in worker_logs. Error: TASK_NOT_FOUND",
+        "Read taskId/runId (both must agree); logs: worker_logs. compact=selected attempt review; report=adds verbatim final text. full:true takes precedence over view and returns history. Error: TASK_NOT_FOUND",
       inputSchema: taskResultSchema.shape,
     },
     async (query) => {

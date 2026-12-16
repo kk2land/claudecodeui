@@ -21,6 +21,9 @@ save after every submit/ack/update.
 Task IDs are stable across the parent/project scope, not just one plan. `rework` keeps the ID; a new
 unrelated task gets a new ID. Task IDs are independent of run IDs.
 
+For status-only counts where supported, `worker_list({ view: "counts" })` returns per-status totals;
+use `view: "compact"` for specific items. Do not poll.
+
 ## Batch submit
 
 Call `worker_task_submit` once for the whole graph. Shared context goes at the top level; tasks
@@ -61,9 +64,14 @@ The submission is atomic and idempotent for the same payload. The server launche
 holds dependency-waiting tasks without consuming concurrency; acceptance releases downstream. Do not
 start the same batch with `worker_start` or poll for it.
 
+In a normal new session, submit the batch directly after the gate. Query `worker_task_snapshot` or
+the full `worker_context` only for real recovery, a scope change, or missing configuration.
+
 Each child prompt/constraints block must also say: do not recursively delegate; do not commit,
 merge, or push; do not clean worktrees; run long commands in the background and keep one synchronous
-wait at or below 60 seconds; report changes, commands, results, and artifact paths.
+wait at or below 60 seconds; report changes, commands, results, and artifact paths. A project
+verification checklist assigns repository checks to the assigned Worker; read-only evidence
+inspection remains the parent's duty.
 
 ## Gates, follow-ups, groups, and recovery
 
@@ -172,7 +180,8 @@ new unrelated work uses a new `taskId`.
 
 `worker_task_snapshot` defaults to unresolved tasks and is paged with `nextCursor`.
 `worker_task_result` returns a summary by default; `full: true` returns the report. Reconcile old
-Markdown against the ledger, not self-reports.
+Markdown against the ledger, not self-reports. A task's `startFailures`, `question`, `gate`, and
+`targetProjectId` are read-only context.
 
 ## Complex decomposition
 

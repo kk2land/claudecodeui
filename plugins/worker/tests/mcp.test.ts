@@ -699,6 +699,23 @@ test("compact view is opt-in, scoped, and keeps only the current run", async (t)
     [],
     "compact list keeps the status filter",
   );
+  const completedCounts = text(
+    await client.callTool({
+      name: "worker_list",
+      arguments: { status: "completed", view: "counts" },
+    }),
+  );
+  assert.deepEqual(completedCounts, { counts: { completed: 1 } });
+  assert.deepEqual(
+    text(
+      await client.callTool({
+        name: "worker_list",
+        arguments: { status: "failed", view: "counts" },
+      }),
+    ),
+    { counts: {} },
+    "counts keeps the status filter",
+  );
 
   // Delivered notifications are consumed; a host Stop/unknown settlement stays visible.
   await client.callTool({ name: "worker_ack", arguments: { eventIds: [terminal.id] } });
@@ -773,6 +790,13 @@ test("compact view is opt-in, scoped, and keeps only the current run", async (t)
     await otherClient.callTool({ name: "worker_list", arguments: { view: "compact" } }),
   ) as unknown;
   assert.deepEqual(otherList, { workers: [], notifications: [] });
+  assert.deepEqual(
+    text(
+      await otherClient.callTool({ name: "worker_list", arguments: { view: "counts" } }),
+    ),
+    { counts: {} },
+    "counts keeps owner scope",
+  );
   const deniedCompact = await otherClient.callTool({
     name: "worker_logs",
     arguments: { workerId: started.workerId },
@@ -992,7 +1016,7 @@ test("worker_list and worker_context keep running progress and terminal failures
       }
     )?.properties?.view?.enum;
   assert.equal(listed.tools.some((tool) => tool.name === "worker_get"), false);
-  assert.deepEqual(viewEnum("worker_list"), ["compact"]);
+  assert.deepEqual(viewEnum("worker_list"), ["compact", "counts"]);
   assert.equal(
     (await client.callTool({ name: "worker_list", arguments: { view: "status" } })).isError,
     true,
@@ -1051,6 +1075,11 @@ test("worker_list and worker_context keep running progress and terminal failures
   assert.equal(failedWorker?.latestRun?.error?.code, "NATIVE_FAILED");
   const failureNotification = failList.notifications.find((item) => item.workerId === failed.worker.id);
   assert.match(failureNotification?.summary ?? "", /^failing task failed: fixture pi failure/);
+  assert.deepEqual(
+    text(await client.callTool({ name: "worker_list", arguments: { view: "counts" } })),
+    { counts: { completed: 1, failed: 1 } },
+    "unfiltered counts include only nonzero statuses and no notifications",
+  );
 });
 
 test("MCP worker_plan_save supports mutually exclusive task incremental updates and fails safely on legacy schemas", async (t) => {
