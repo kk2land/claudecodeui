@@ -176,9 +176,9 @@ export type SchedulerTaskRow = {
   lastRun: SchedulerRun | null;
 };
 /**
- * Resident session rotation policy. `enabled` is the global master switch; the five numeric
- * thresholds are positive integers, bounded by the host's supported maxima. Per-task switches
- * start from `enabled` at adoption and can override it individually.
+ * Resident session rotation policy. `enabled` is the global master switch; the numeric thresholds
+ * are integers bounded by the host's supported maxima, with `maxAgeHours: 0` disabling the age
+ * threshold. Per-task switches start from `enabled` at adoption and can override it individually.
  */
 export type ResidentRotationSettings = {
   enabled: boolean;
@@ -192,8 +192,8 @@ export type ResidentRotationSettings = {
 /** Default resident rotation policy, also used to fill historical settings rows. */
 export const DEFAULT_RESIDENT_ROTATION: ResidentRotationSettings = {
   enabled: true,
-  maxSizeMB: 50,
-  maxAgeHours: 24,
+  maxSizeMB: 200,
+  maxAgeHours: 0,
   historyDays: 7,
   historyMaxMB: 500,
   memoryKB: 16,

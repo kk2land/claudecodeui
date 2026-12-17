@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
+import Database from "better-sqlite3";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -752,7 +753,114 @@ test("historical settings without residentRotation read back with defaults and p
   }
 });
 
-test("resident rotation settings validate positive integer thresholds and merge partial updates", () => {
+function seedLegacySettings(directory: string, settings: SchedulerSettings): void {
+  fs.mkdirSync(directory, { recursive: true });
+  const db = new Database(path.join(directory, "scheduler.db"));
+  try {
+    db.exec(
+      "CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)",
+    );
+    db.prepare("INSERT INTO settings(id,body) VALUES(1,?)").run(
+      JSON.stringify(settings),
+    );
+  } finally {
+    db.close();
+  }
+}
+
+test("startup upgrades only the old 50/24 persisted default once and keeps other fields", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cron-rotation-migration-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+
+  const custom = {
+    ...defaultSettings(),
+    retentionDays: 12,
+    env: { KEEP: "yes" },
+    residentRotation: {
+      enabled: false,
+      maxSizeMB: 50,
+      maxAgeHours: 24,
+      historyDays: 3,
+      historyMaxMB: 800,
+      memoryKB: 32,
+    },
+  };
+  seedLegacySettings(directory, custom);
+
+  const upgraded = new SchedulerStore(directory);
+  try {
+    const settings = upgraded.settings();
+    assert.equal(settings.retentionDays, 12);
+    assert.deepEqual(settings.env, { KEEP: "yes" });
+    assert.deepEqual(settings.residentRotation, {
+      ...custom.residentRotation,
+      maxSizeMB: 200,
+      maxAgeHours: 0,
+    });
+    // A later explicit 50/24 choice is kept across restart because the migration ran once.
+    upgraded.saveSettings({
+      ...settings,
+      residentRotation: { ...settings.residentRotation!, maxSizeMB: 50, maxAgeHours: 24 },
+    });
+  } finally {
+    upgraded.close();
+  }
+
+  const reopened = new SchedulerStore(directory);
+  try {
+    assert.equal(reopened.settings().residentRotation?.maxSizeMB, 50);
+    assert.equal(reopened.settings().residentRotation?.maxAgeHours, 24);
+  } finally {
+    reopened.close();
+  }
+});
+
+test("startup leaves custom rotation combinations and missing policy untouched", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cron-rotation-custom-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+
+  const combinations = [
+    { maxSizeMB: 50, maxAgeHours: 48 },
+    { maxSizeMB: 80, maxAgeHours: 24 },
+    { maxSizeMB: 50, maxAgeHours: 0 },
+  ];
+  for (const [index, pair] of combinations.entries()) {
+    const data = path.join(directory, String(index));
+    seedLegacySettings(data, {
+      ...defaultSettings(),
+      residentRotation: { ...DEFAULT_RESIDENT_ROTATION, ...pair, enabled: false },
+    });
+    const reopened = new SchedulerStore(data);
+    try {
+      assert.deepEqual(reopened.settings().residentRotation, {
+        ...DEFAULT_RESIDENT_ROTATION,
+        ...pair,
+        enabled: false,
+      });
+    } finally {
+      reopened.close();
+    }
+  }
+
+  const fresh = new SchedulerStore(path.join(directory, "fresh"));
+  try {
+    assert.deepEqual(fresh.settings().residentRotation, DEFAULT_RESIDENT_ROTATION);
+  } finally {
+    fresh.close();
+  }
+
+  const legacy = { ...defaultSettings() } as Partial<SchedulerSettings>;
+  delete legacy.residentRotation;
+  seedLegacySettings(path.join(directory, "legacy"), legacy as SchedulerSettings);
+  const legacyStore = new SchedulerStore(path.join(directory, "legacy"));
+  try {
+    assert.deepEqual(legacyStore.settings().residentRotation, DEFAULT_RESIDENT_ROTATION);
+  } finally {
+    legacyStore.close();
+  }
+});
+
+test("resident rotation settings allow zero age and validate integer thresholds", () => {
   const previous = defaultSettings();
   const maxed = updateSettings(
     {
@@ -783,6 +891,12 @@ test("resident rotation settings validate positive integer thresholds and merge 
   const partial = updateSettings({ residentRotation: { maxSizeMB: 12 } }, maxed);
   assert.equal(partial.residentRotation?.maxSizeMB, 12);
   assert.equal(partial.residentRotation?.memoryKB, 128);
+  const noAgeLimit = updateSettings(
+    { residentRotation: { maxAgeHours: 0 } },
+    maxed,
+  );
+  assert.equal(noAgeLimit.residentRotation?.maxAgeHours, 0);
+  assert.equal(noAgeLimit.residentRotation?.maxSizeMB, 102400);
 
   for (const residentRotation of [
     { enabled: "yes" },
@@ -790,7 +904,8 @@ test("resident rotation settings validate positive integer thresholds and merge 
     { maxSizeMB: 102401 },
     { maxSizeMB: 1.5 },
     { maxSizeMB: "50" },
-    { maxAgeHours: 0 },
+    { maxAgeHours: -1 },
+    { maxAgeHours: 1.5 },
     { maxAgeHours: 8761 },
     { historyDays: 0 },
     { historyDays: 3651 },

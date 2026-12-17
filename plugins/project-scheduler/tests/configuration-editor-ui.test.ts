@@ -1683,18 +1683,50 @@ test("DOM: resident rotation settings default old responses, validate bounds, an
       return row.querySelector("input") as HTMLInputElement;
     };
     // A legacy response omits residentRotation; the UI shows the shared defaults.
-    assert.equal(field("单会话轮换阈值").value, "50");
-    assert.equal(field("轮换时长阈值").value, "24");
+    assert.equal(field("单会话轮换阈值").value, "200");
+    assert.equal(field("轮换时长阈值").value, "0");
+    assert.equal(field("轮换时长阈值").min, "0");
     assert.equal(field("轮换历史保留").value, "7");
     assert.equal(field("轮换历史容量上限").value, "500");
     assert.equal(field("独立记忆上限").value, "16");
     const text = textOf(root);
     assert.match(text, /只有全局开关和任务开关同时开启/);
     assert.match(text, /等待当前任务安全交接再轮换/);
-    assert.match(text, /已退役且未再使用的系统轮换会话/);
-    assert.match(text, /原始前台会话永久排除在本策略之外/);
-    assert.doesNotMatch(text, /尚未轮换的原会话/);
+    assert.match(text, /约每 600 秒检查一次/);
+    assert.match(text, /默认会话文件达到 200 MB/);
+    assert.match(text, /0 = 不限时长/);
+    assert.match(text, /1–8760 小时/);
+    const warning = textOf(root.querySelector(".cron-rotation-warning"));
+    assert.match(warning, /当前会话受保护/);
+    assert.match(warning, /旧会话（包括第一代原会话和已有退役记录）/);
+    assert.match(warning, /每个任务的保留天数和容量上限自动清理/);
+    assert.match(warning, /永久不可恢复/);
+    assert.match(warning, /已复用、仍有活动或队列、被其他任务绑定等受保护的会话会跳过/);
+    assert.doesNotMatch(warning, /原始前台会话永久排除/);
 
+    for (const invalid of ["-1", "8761"]) {
+      await typeInto(field("轮换时长阈值"), invalid);
+      button(root, "保存设置").click();
+      await waitFor(
+        () => textOf(root).includes("轮换时长阈值（小时）必须是 0 到 8760 之间的整数"),
+        "轮换时长边界校验",
+      );
+      assert.equal(callsTo(mounted, "/settings").filter((call) => call.method === "PUT").length, 0);
+    }
+    await typeInto(field("轮换时长阈值"), "0");
+    for (const [label, fullLabel] of [
+      ["单会话轮换阈值", "单会话轮换阈值（MB）"],
+      ["轮换历史保留", "轮换历史保留（天）"],
+      ["轮换历史容量上限", "轮换历史容量上限（MB）"],
+      ["独立记忆上限", "独立记忆上限（KB）"],
+    ]) {
+      const input = field(label);
+      const previous = input.value;
+      await typeInto(input, "0");
+      button(root, "保存设置").click();
+      await waitFor(() => textOf(root).includes(fullLabel + "必须是 1 到"), label + "最小值校验");
+      await typeInto(input, previous);
+    }
     await typeInto(field("独立记忆上限"), "129");
     button(root, "保存设置").click();
     await waitFor(
@@ -1721,11 +1753,47 @@ test("DOM: resident rotation settings default old responses, validate bounds, an
     const saved = callsTo(mounted, "/settings").find((call) => call.method === "PUT")!;
     assert.deepEqual((saved.body as { residentRotation: unknown }).residentRotation, {
       enabled: false,
-      maxSizeMB: 50,
-      maxAgeHours: 24,
+      maxSizeMB: 200,
+      maxAgeHours: 0,
       historyDays: 3,
       historyMaxMB: 500,
       memoryKB: 32,
+    });
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: resident rotation settings preserve explicit values from the host", async () => {
+  const mounted = await mountPlugin({
+    settings: {
+      retentionDays: 30, timeoutSeconds: 3600, maxConcurrentRuns: 4,
+      timezone: "Asia/Shanghai", env: {},
+      residentRotation: {
+        enabled: true, maxSizeMB: 50, maxAgeHours: 24,
+        historyDays: 7, historyMaxMB: 500, memoryKB: 16,
+      },
+      telegram: { enabled: false, chatId: "", proxy: "", botTokenConfigured: false },
+    },
+  });
+  try {
+    const root = mounted.container;
+    await waitFor(() => Boolean(findButton(root, "插件设置")), "任务列表");
+    button(root, "插件设置").click();
+    await waitFor(() => Boolean(findButton(root, "常驻会话")), "设置页");
+    button(root, "常驻会话").click();
+    await waitFor(() => textOf(root).includes("常驻会话轮换"), "常驻会话设置");
+    const fields = [...root.querySelectorAll("label")];
+    const field = (label: string) => fields.find((item) => textOf(item).includes(label))!.querySelector("input")!;
+    assert.equal(field("单会话轮换阈值").value, "50");
+    assert.equal(field("轮换时长阈值").value, "24");
+    await typeInto(field("轮换时长阈值"), "8760");
+    button(root, "保存设置").click();
+    await waitFor(() => callsTo(mounted, "/settings").some((call) => call.method === "PUT"), "保存正时长");
+    const saved = callsTo(mounted, "/settings").find((call) => call.method === "PUT")!;
+    assert.deepEqual((saved.body as { residentRotation: unknown }).residentRotation, {
+      enabled: true, maxSizeMB: 50, maxAgeHours: 8760,
+      historyDays: 7, historyMaxMB: 500, memoryKB: 16,
     });
   } finally {
     mounted.unmount();

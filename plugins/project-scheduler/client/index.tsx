@@ -1478,7 +1478,7 @@ function SettingsPanel({
             只有全局开关和任务开关同时开启时才会自动轮换。关闭全局开关后所有任务暂停轮换，每个任务自己的开关仍会保留，恢复全局后继续生效。
           </p>
           <p className="cron-wide">
-            会话达到大小或时长任一阈值后，会等待当前任务安全交接再轮换。
+            宿主约每 600 秒检查一次，默认会话文件达到 200 MB 后，会等待当前任务安全交接再轮换；也可设置时长阈值，达到任一阈值即可触发。
           </p>
           <label>
             单会话轮换阈值（MB）
@@ -1498,7 +1498,7 @@ function SettingsPanel({
             轮换时长阈值（小时）
             <input
               type="number"
-              min="1"
+              min="0"
               max="8760"
               step="1"
               value={rotation.maxAgeHours}
@@ -1506,7 +1506,7 @@ function SettingsPanel({
                 updateRotation({ maxAgeHours: Number(event.target.value) })
               }
             />
-            <small>达到此会话时长后等待安全交接再轮换，范围 1–8760 小时。</small>
+            <small><strong>0 = 不限时长</strong>；设置 1–8760 小时可启用时长阈值。</small>
           </label>
           <label>
             轮换历史保留（天）
@@ -1551,7 +1551,7 @@ function SettingsPanel({
             <small>轮换时写入的独立记忆上限，范围 1–128 KB。</small>
           </label>
           <p className="cron-wide cron-rotation-warning">
-            缩短轮换历史保留天数或降低容量上限后，超出限制的已退役且未再使用的系统轮换会话会被永久清理且不可恢复。自动清理按各任务的容量/天数执行，只删除系统轮换生成的历史会话；原始前台会话永久排除在本策略之外。
+            当前会话受保护。轮换后，旧会话（包括第一代原会话和已有退役记录）会按每个任务的保留天数和容量上限自动清理，删除后永久不可恢复。已复用、仍有活动或队列、被其他任务绑定等受保护的会话会跳过。缩短保留天数或降低容量上限也会影响已有历史。
           </p>
         </div>
       )}
@@ -1728,16 +1728,16 @@ function SettingsPanel({
 function rotationSettingsError(
   value: ResidentRotationSettings,
 ): string | null {
-  const limits: Array<[number, string, number]> = [
-    [value.maxSizeMB, "单会话轮换阈值（MB）", 102400],
-    [value.maxAgeHours, "轮换时长阈值（小时）", 8760],
-    [value.historyDays, "轮换历史保留（天）", 3650],
-    [value.historyMaxMB, "轮换历史容量上限（MB）", 1048576],
-    [value.memoryKB, "独立记忆上限（KB）", 128],
+  const limits: Array<[number, string, number, number]> = [
+    [value.maxSizeMB, "单会话轮换阈值（MB）", 1, 102400],
+    [value.maxAgeHours, "轮换时长阈值（小时）", 0, 8760],
+    [value.historyDays, "轮换历史保留（天）", 1, 3650],
+    [value.historyMaxMB, "轮换历史容量上限（MB）", 1, 1048576],
+    [value.memoryKB, "独立记忆上限（KB）", 1, 128],
   ];
-  for (const [current, label, max] of limits) {
-    if (!Number.isInteger(current) || current < 1 || current > max)
-      return label + "必须是 1 到 " + max + " 之间的整数";
+  for (const [current, label, min, max] of limits) {
+    if (!Number.isInteger(current) || current < min || current > max)
+      return label + "必须是 " + min + " 到 " + max + " 之间的整数";
   }
   return null;
 }

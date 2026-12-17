@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
 
 import { api } from '@/shared/api';
 import { subscribeToUserPreferences } from '@/shared/userSettings';
+import WebSocketContext from '@/shared/context/WebSocketContext';
 import { usePaletteOps } from '@/modules/command-palette';
 import type { ArchivedProjectListItem, ArchivedSessionListItem, ConversationProjectResult, ConversationSearchResults, LLMProvider, Project, ProjectSession, ProjectSortOrder, RecentConversationListItem, SearchProgress, ActiveSidebarRename, PendingSidebarDeletion, SessionTitleSearchResult, SessionWithProvider, SidebarSearchMode, SidebarSessionSelection } from '@/shared/types';
 import {
@@ -187,6 +188,9 @@ export function useSidebarController({
   const starToggleSequenceByProjectRef = useRef<Map<string, number>>(new Map());
   const migrationStartedRef = useRef(false);
   const onRefreshRef = useRef(onRefresh);
+  // Optional context keeps controller tests and embedded sidebars working
+  // without mounting the chat socket; the app always provides it.
+  const subscribeToServerEvents = useContext(WebSocketContext)?.subscribe;
 
   const isSidebarCollapsed = !isMobile && !sidebarVisible;
   const activeSessionIds = activeSessions;
@@ -343,6 +347,22 @@ export function useSidebarController({
   const reloadRecentConversations = useCallback(() => {
     void fetchRecentConversationsPage(0, false);
   }, [fetchRecentConversationsPage]);
+
+  useEffect(() => {
+    if (!subscribeToServerEvents) {
+      return;
+    }
+    return subscribeToServerEvents((event) => {
+      if (event.kind !== 'session_removed') {
+        return;
+      }
+      // Rotation or hiding changes the visible list and total together; refetch
+      // the authoritative page instead of guessing from loaded projects.
+      if (searchMode === 'conversations' && searchFilter.trim().length < 2) {
+        reloadRecentConversations();
+      }
+    });
+  }, [reloadRecentConversations, searchFilter, searchMode, subscribeToServerEvents]);
 
   const loadMoreRecentConversations = useCallback(() => {
     if (isLoadingMoreRecentConversations || !recentConversationsHasMore) {

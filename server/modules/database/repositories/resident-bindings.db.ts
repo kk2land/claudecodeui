@@ -421,6 +421,12 @@ export const residentBindingsDb = {
         timestamp,
         input.taskId,
       );
+      // The accepted replacement is a fresh hidden candidate, so every user's
+      // pin can move in place without conflicts and keeps its pin_id order.
+      db.prepare('UPDATE session_pins SET session_id = ? WHERE session_id = ?').run(
+        input.next.sessionId,
+        current.sessionId,
+      );
       db.prepare('DELETE FROM resident_rotation_handoffs WHERE task_id = ?').run(input.taskId);
       return residentBindingsDb.getByTaskId(input.taskId);
     })();

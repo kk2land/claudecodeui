@@ -358,11 +358,11 @@ ON resident_rotation_handoffs(candidate_session_id);
 /**
  * Retired resident generations, including the original foreground session.
  *
- * Rows are created only after a successful rotation switch. `original` is
- * permanent protection for the foreground session the user adopted, and
- * `retired` keeps old generations out of foreground lists until they are
- * explicitly reused. History cleanup deletes only rotation-generated,
- * retired, non-reused rows that are no longer bound or active.
+ * Rows are created only after a successful rotation switch. `original` is a
+ * historical label for the foreground session the user adopted, and `retired`
+ * keeps old generations out of foreground lists until they are explicitly
+ * reused. History cleanup deletes retired, non-reused rows (original included)
+ * that are no longer bound or active.
  */
 export const RESIDENT_ROTATION_HISTORY_TABLE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS resident_rotation_history (

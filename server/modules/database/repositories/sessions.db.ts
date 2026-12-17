@@ -1200,9 +1200,10 @@ export const sessionsDb = {
   /**
    * Removes the index row of one rotation-generated generation after the host
    * already deleted its native Codex thread. The rotation history row must
-   * still prove it is retired, non-original and non-reused, and no binding may
-   * have claimed the session meanwhile. The history row is removed in the same
-   * transaction so global retention only resumes once the cleanup succeeded.
+   * still prove it is retired and non-reused, and no binding may have claimed
+   * the session meanwhile. `original` is only a historical label. The history
+   * row is removed in the same transaction so global retention only resumes
+   * once the cleanup succeeded.
    */
   deleteRetiredRotationSession(sessionId: string, providerSessionId: string): boolean {
     const db = getConnection();
@@ -1210,7 +1211,6 @@ export const sessionsDb = {
       const history = residentRotationDb.getHistoryBySession(sessionId);
       if (
         !history
-        || history.original
         || history.reused
         || !history.retired
         || history.providerSessionId !== providerSessionId

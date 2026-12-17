@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -14,7 +14,7 @@ import {
   sessionsDb,
 } from '@/modules/database/index.js';
 import { createProjectSchedulerModule } from '@/modules/project-scheduler/index.js';
-import { chatRunRegistry } from '@/modules/websocket/index.js';
+import { chatRunRegistry, startResidentRotationTurn } from '@/modules/websocket/index.js';
 import { createCompleteMessage } from '@/shared/index.js';
 import type {
   AnyRecord,
@@ -25,6 +25,10 @@ import type {
 import { AppError } from '@/shared/utils.js';
 
 import { createResidentHostService } from '../resident-host.service.js';
+import {
+  DEFAULT_ROTATION_SCAN_INTERVAL_MS,
+  readRotationSettings,
+} from '../resident-rotation.service.js';
 import { createStageLogService } from '../stage-log.service.js';
 
 const DAY = 86_400_000;
@@ -152,12 +156,15 @@ async function withDatabase(run: (root: string) => Promise<void>): Promise<void>
   }
 }
 
-function createOriginalSession(root: string, sessionId = 'rotation-original'): {
+function createOriginalSession(
+  root: string,
+  sessionId = 'rotation-original',
+  nativeId = 'native-original',
+): {
   sessionId: string;
   nativeId: string;
   jsonlPath: string;
 } {
-  const nativeId = 'native-original';
   const jsonlPath = path.join(root, `${sessionId}.jsonl`);
   sessionsDb.createAppSession(sessionId, 'codex', root, 'Rotation Task');
   sessionsDb.assignProviderSessionId(sessionId, nativeId);
@@ -190,6 +197,76 @@ function admitOldRun(sessionId: string, nativeId: string) {
   });
   assert.ok(run);
   return run;
+}
+
+type Announcement = { kind: 'upsert' | 'removed'; sessionId: string };
+
+function createAnnouncingRotationHost(
+  runtime: TestRuntime,
+  announcements: Announcement[],
+  deleteCodexThread?: (threadId: string) => Promise<void>,
+) {
+  const host = createResidentHostService({
+    runtime,
+    isPluginEnabled: () => true,
+    emitEvent: () => undefined,
+    continueTurn: () => ({ accepted: false, reason: 'unavailable', error: 'not used' }),
+    startRotationTurn: (input) => startResidentRotationTurn(
+      input,
+      { runtime, notifyQueueChanged: () => undefined },
+    ),
+    deleteCodexThread,
+    requestQueueDispatch: () => undefined,
+    announceSession: (sessionId) => announcements.push({ kind: 'upsert', sessionId }),
+    announceSessionRemoved: (sessionId) => announcements.push({ kind: 'removed', sessionId }),
+    now: () => NOW,
+    rotationScanIntervalMs: 3_600_000,
+  });
+  host.initialize();
+  return host;
+}
+
+async function completeHostRotation(input: {
+  root: string;
+  host: ReturnType<typeof createResidentHostService>;
+  runtime: TestRuntime;
+  announcements: Announcement[];
+  taskId: string;
+  sessionId: string;
+  nativeId: string;
+  jsonlPath: string;
+  visible: boolean;
+}) {
+  await writeFile(input.jsonlPath, Buffer.alloc(1024 * 1024 + 1, 'a'));
+  await input.host.handleRequest('configureRotation', {
+    settings: { ...SETTINGS, maxSizeMB: 1, memoryKB: 128 },
+  });
+  const oldRun = admitOldRun(input.sessionId, input.nativeId);
+  setSessionState(input.runtime, input.sessionId, { phase: 'running' });
+  await input.host.handleRequest('adopt', { taskId: input.taskId, sessionId: input.sessionId });
+  if (!input.visible) {
+    await input.host.handleRequest('setVisible', { taskId: input.taskId, visible: false });
+  }
+  input.announcements.length = 0;
+  await input.host.runRotationMaintenance();
+  const accepted = input.host.handleRotationStageLog(input.sessionId, {
+    content: 'handoff',
+    status: 'rotation_handoff',
+    data: { goal: 'goal', progress: 'progress', nextStep: 'next', rules: '', processedCursor: '' },
+  });
+  assert.equal(accepted?.accepted, true);
+  oldRun.writer.send(createCompleteMessage({
+    provider: 'codex',
+    sessionId: input.sessionId,
+    exitCode: 0,
+    aborted: false,
+  }));
+  input.host.onSessionSettled(input.sessionId);
+  for (let attempt = 0; attempt < 200
+    && residentBindingsDb.getByTaskId(input.taskId)?.sessionId === input.sessionId; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return residentBindingsDb.getByTaskId(input.taskId)!;
 }
 
 test('rotation steers app-server, requires strict handoff memory, starts a hidden fresh session, and switches both ids', async () => {
@@ -325,6 +402,38 @@ test('rotation steers app-server, requires strict handoff memory, starts a hidde
       await module.shutdown();
     }
   });
+});
+
+test('rotation IPC accepts zero maxAgeHours as unlimited and keeps other thresholds positive', () => {
+  const unlimited = readRotationSettings({
+    settings: { ...SETTINGS, maxAgeHours: 0 },
+  });
+  assert.equal(unlimited.maxAgeHours, 0);
+
+  for (const maxAgeHours of [1, 8_760]) {
+    assert.equal(
+      readRotationSettings({ settings: { ...SETTINGS, maxAgeHours } }).maxAgeHours,
+      maxAgeHours,
+    );
+  }
+
+  for (const settings of [
+    { ...SETTINGS, maxAgeHours: -1 },
+    { ...SETTINGS, maxAgeHours: 1.5 },
+    { ...SETTINGS, maxAgeHours: 8_761 },
+    { ...SETTINGS, maxAgeHours: '0' },
+    { ...SETTINGS, maxSizeMB: 0 },
+    { ...SETTINGS, historyDays: 0 },
+    { ...SETTINGS, historyMaxMB: 0 },
+    { ...SETTINGS, memoryKB: 0 },
+  ]) {
+    assert.throws(
+      () => readRotationSettings({ settings }),
+      (error: unknown) => error instanceof AppError
+        && error.code === 'invalid_request'
+        && error.statusCode === 400,
+    );
+  }
 });
 
 test('rotation and resume use settings tightened before the switch instead of the old binding snapshot', async () => {
@@ -900,7 +1009,137 @@ test('exec rotation uses stage_log without steer and alerts on timeout while pre
   });
 });
 
-test('rotation history cleanup deletes only eligible oldest rows and protects original/reused/bound/active', async () => {
+async function adoptRunningRotationTask(
+  host: ReturnType<typeof createResidentHostService>,
+  runtime: TestRuntime,
+  taskId: string,
+  session: { sessionId: string; nativeId: string },
+  generationStartedAt?: number,
+): Promise<void> {
+  admitOldRun(session.sessionId, session.nativeId);
+  setSessionState(runtime, session.sessionId, { phase: 'running' });
+  await host.handleRequest('adopt', { taskId, sessionId: session.sessionId });
+  if (generationStartedAt !== undefined) {
+    residentBindingsDb.update(taskId, {
+      generationStartedAt: new Date(generationStartedAt).toISOString(),
+    });
+  }
+}
+
+test('rotation scan ignores age at zero hours while exact size and positive hours still trigger', async () => {
+  await withDatabase(async (root) => {
+    const sizeSession = createOriginalSession(root, 'rotation-size', 'native-size');
+    const ageSession = createOriginalSession(root, 'rotation-age', 'native-age');
+    await writeFile(sizeSession.jsonlPath, '');
+    await truncate(sizeSession.jsonlPath, 200 * 1024 * 1024 - 1);
+    await writeFile(ageSession.jsonlPath, '');
+
+    let clock = NOW;
+    const runtime = createRuntime();
+    const host = createResidentHostService({
+      runtime,
+      isPluginEnabled: () => true,
+      emitEvent: () => undefined,
+      continueTurn: () => ({ accepted: false, reason: 'unavailable', error: 'not used' }),
+      requestQueueDispatch: () => undefined,
+      announceSession: () => undefined,
+      announceSessionRemoved: () => undefined,
+      now: () => clock,
+      rotationScanIntervalMs: 3_600_000,
+    });
+    host.initialize();
+    try {
+      await host.handleRequest('configureRotation', {
+        settings: { ...SETTINGS, maxSizeMB: 200, maxAgeHours: 0, memoryKB: 128 },
+      });
+      await adoptRunningRotationTask(
+        host,
+        runtime,
+        'task-size-limit',
+        sizeSession,
+        NOW - 10 * 365 * DAY,
+      );
+      await adoptRunningRotationTask(
+        host,
+        runtime,
+        'task-age-limit',
+        ageSession,
+        NOW - 59 * 60_000,
+      );
+
+      await host.runRotationMaintenance();
+      assert.equal(residentRotationDb.getHandoff('task-size-limit'), null);
+      assert.equal(residentRotationDb.getHandoff('task-age-limit'), null);
+
+      await truncate(sizeSession.jsonlPath, 200 * 1024 * 1024);
+      await host.runRotationMaintenance();
+      assert.ok(residentRotationDb.getHandoff('task-size-limit'));
+      assert.equal(residentRotationDb.getHandoff('task-age-limit'), null);
+
+      await host.handleRequest('configureRotation', {
+        settings: { ...SETTINGS, maxSizeMB: 200, maxAgeHours: 1, memoryKB: 128 },
+      });
+      await host.runRotationMaintenance();
+      assert.equal(residentRotationDb.getHandoff('task-age-limit'), null);
+
+      clock = NOW + 60_000;
+      await host.runRotationMaintenance();
+      assert.ok(residentRotationDb.getHandoff('task-age-limit'));
+      assert.equal(
+        runtime.controls.filter((control) => control.action === 'steer').length,
+        2,
+      );
+    } finally {
+      await host.shutdown();
+    }
+  });
+});
+
+test('rotation maintenance timer uses the ten-minute default interval', async (t) => {
+  await withDatabase(async (root) => {
+    const { sessionId, nativeId, jsonlPath } = createOriginalSession(root, 'rotation-timer');
+    await writeFile(jsonlPath, '');
+    await truncate(jsonlPath, 200 * 1024 * 1024);
+
+    const runtime = createRuntime();
+    const host = createResidentHostService({
+      runtime,
+      isPluginEnabled: () => true,
+      emitEvent: () => undefined,
+      continueTurn: () => ({ accepted: false, reason: 'unavailable', error: 'not used' }),
+      requestQueueDispatch: () => undefined,
+      announceSession: () => undefined,
+      announceSessionRemoved: () => undefined,
+      now: () => NOW,
+    });
+    await host.handleRequest('configureRotation', {
+      settings: { ...SETTINGS, maxSizeMB: 200, maxAgeHours: 0, memoryKB: 128 },
+    });
+    await adoptRunningRotationTask(host, runtime, 'task-timer', { sessionId, nativeId });
+
+    assert.equal(DEFAULT_ROTATION_SCAN_INTERVAL_MS, 600_000);
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    host.initialize();
+    try {
+      t.mock.timers.tick(599_999);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(residentRotationDb.getHandoff('task-timer'), null);
+
+      t.mock.timers.tick(1);
+      for (let attempt = 0;
+        attempt < 100 && !residentRotationDb.getHandoff('task-timer');
+        attempt += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      assert.ok(residentRotationDb.getHandoff('task-timer'));
+    } finally {
+      await host.shutdown();
+      t.mock.timers.reset();
+    }
+  });
+});
+
+test('rotation history cleanup deletes eligible oldest rows including the original and protects reused/bound/active', async () => {
   await withDatabase(async (root) => {
     const runtime = createRuntime();
     const deletedThreads: string[] = [];
@@ -1027,12 +1266,16 @@ test('rotation history cleanup deletes only eligible oldest rows and protects or
         },
       });
       await host.runRotationMaintenance();
-      assert.deepEqual(deletedThreads.sort(), ['native-capacity-old', 'native-expired-old']);
-      assert.deepEqual(invalidated.sort(), ['capacity-old', 'expired-old']);
+      assert.deepEqual(deletedThreads.sort(), [
+        'native-capacity-old',
+        'native-expired-old',
+        'native-original-old',
+      ]);
+      assert.deepEqual(invalidated.sort(), ['capacity-old', 'expired-old', 'original-old']);
       assert.equal(sessionsDb.getSessionById('expired-old'), null);
       assert.equal(sessionsDb.getSessionById('capacity-old'), null);
       assert.ok(sessionsDb.getSessionById('capacity-new'));
-      assert.ok(sessionsDb.getSessionById('original-old'));
+      assert.equal(sessionsDb.getSessionById('original-old'), null);
       assert.ok(sessionsDb.getSessionById('reused-old'));
       assert.ok(sessionsDb.getSessionById('other-bound'));
       assert.ok(sessionsDb.getSessionById('active-old'));
@@ -1054,6 +1297,181 @@ test('rotation history cleanup deletes only eligible oldest rows and protects or
 
       await host.handleRequest('remove', { taskId: 'task-history' });
       assert.equal(sessionsDb.getSessionById('capacity-new')?.isArchived, 0);
+    } finally {
+      await host.shutdown();
+    }
+  });
+});
+
+test('visible rotation announces old removal and new upsert', async () => {
+  await withDatabase(async (root) => {
+    const runtime = createRuntime();
+    const announcements: Announcement[] = [];
+    const host = createAnnouncingRotationHost(runtime, announcements);
+    try {
+      const original = createOriginalSession(root);
+      const binding = await completeHostRotation({
+        root,
+        host,
+        runtime,
+        announcements,
+        taskId: 'task-visible-rotation',
+        sessionId: original.sessionId,
+        nativeId: original.nativeId,
+        jsonlPath: original.jsonlPath,
+        visible: true,
+      });
+      assert.equal(binding.visible, true);
+      assert.deepEqual(announcements, [
+        { kind: 'removed', sessionId: original.sessionId },
+        { kind: 'upsert', sessionId: binding.sessionId },
+      ]);
+    } finally {
+      await host.shutdown();
+    }
+  });
+});
+
+test('hidden rotation sends no extra removal, re-show upserts the new session, and its retired original is cleaned by age', async () => {
+  await withDatabase(async (root) => {
+    const runtime = createRuntime();
+    const announcements: Announcement[] = [];
+    const deletedThreads: string[] = [];
+    const host = createAnnouncingRotationHost(runtime, announcements, async (threadId) => {
+      deletedThreads.push(threadId);
+    });
+    try {
+      const original = createOriginalSession(root);
+      const binding = await completeHostRotation({
+        root,
+        host,
+        runtime,
+        announcements,
+        taskId: 'task-hidden-rotation',
+        sessionId: original.sessionId,
+        nativeId: original.nativeId,
+        jsonlPath: original.jsonlPath,
+        visible: false,
+      });
+      assert.equal(binding.visible, false);
+      assert.deepEqual(announcements, [], 'a never-visible candidate must not be removed again');
+      assert.equal(
+        sessionsDb.isSessionVisibleToUser(sessionsDb.getSessionById(binding.sessionId)!),
+        false,
+      );
+      assert.equal(residentRotationDb.getHistoryBySession(original.sessionId)?.original, true);
+      assert.equal(sessionsDb.deleteSessionById(original.sessionId), false);
+      assert.equal(sessionsDb.isProviderSessionResidentProtected('codex', original.nativeId), true);
+      setSessionState(runtime, original.sessionId, { phase: 'idle' });
+
+      // Before the retention window expires the retired original stays put.
+      await host.runRotationMaintenance();
+      assert.deepEqual(deletedThreads, []);
+      assert.ok(sessionsDb.getSessionById(original.sessionId));
+
+      getConnection().prepare(
+        `UPDATE resident_rotation_history SET rotated_at = ? WHERE session_id = ?`,
+      ).run(new Date(NOW - 10 * DAY).toISOString(), original.sessionId);
+      await host.runRotationMaintenance();
+      assert.deepEqual(deletedThreads, [original.nativeId]);
+      assert.equal(sessionsDb.getSessionById(original.sessionId), null);
+      assert.equal(residentRotationDb.getHistoryBySession(original.sessionId), null);
+      assert.ok(sessionsDb.getSessionById(binding.sessionId));
+      assert.equal(sessionsDb.deleteSessionById(binding.sessionId), false);
+
+      announcements.length = 0;
+      const shown = await host.handleRequest('setVisible', {
+        taskId: 'task-hidden-rotation',
+        visible: true,
+      }) as { binding: { visible: boolean } };
+      assert.equal(shown.binding.visible, true);
+      assert.deepEqual(announcements, [{ kind: 'upsert', sessionId: binding.sessionId }]);
+      assert.equal(
+        sessionsDb.isSessionVisibleToUser(sessionsDb.getSessionById(binding.sessionId)!),
+        true,
+      );
+    } finally {
+      await host.shutdown();
+    }
+  });
+});
+
+test('retired original is protected before retention and deleted by capacity while current stays protected', async () => {
+  await withDatabase(async (root) => {
+    const runtime = createRuntime();
+    const deletedThreads: string[] = [];
+    const logs = createStageLogService();
+    const host = createResidentHostService({
+      runtime,
+      isPluginEnabled: () => true,
+      emitEvent: () => undefined,
+      continueTurn: () => ({ accepted: false, reason: 'unavailable', error: 'not used' }),
+      requestQueueDispatch: () => undefined,
+      announceSession: () => undefined,
+      announceSessionRemoved: () => undefined,
+      logSystem: (input) => { logs.recordSystem(input); },
+      logs: (query) => logs.list(query),
+      deleteCodexThread: async (threadId) => { deletedThreads.push(threadId); },
+      now: () => NOW,
+      rotationScanIntervalMs: 3_600_000,
+    });
+    host.initialize();
+    try {
+      const current = createOriginalSession(root, 'current-session');
+      residentBindingsDb.insert({
+        taskId: 'task-original-capacity',
+        sessionId: current.sessionId,
+        projectId: '',
+        name: 'Current',
+        provider: 'codex',
+        providerSessionId: current.nativeId,
+        enabled: true,
+        visible: true,
+        status: 'stopped',
+        executionId: null,
+        stopCause: null,
+        terminal: null,
+        permissionMode: null,
+        sandboxMode: null,
+        model: null,
+        effort: null,
+        runtime: 'app-server',
+        rotationEnabled: true,
+        rotationCount: 1,
+      });
+      sessionsDb.createAppSession('original-recent', 'codex', root, 'Original');
+      sessionsDb.assignProviderSessionId('original-recent', 'native-original-recent');
+      getConnection().prepare(
+        `INSERT INTO resident_rotation_history (
+           session_id, task_id, provider_session_id, rotated_at, size_bytes,
+           original, retired, reused, updated_at
+         ) VALUES (?, 'task-original-capacity', ?, ?, ?, 1, 1, 0, ?)`,
+      ).run(
+        'original-recent',
+        'native-original-recent',
+        new Date(NOW - DAY).toISOString(),
+        2 * 1024 * 1024,
+        new Date(NOW).toISOString(),
+      );
+
+      await host.handleRequest('configureRotation', {
+        settings: { ...SETTINGS, historyDays: 7, historyMaxMB: 5, memoryKB: 128 },
+      });
+      await host.runRotationMaintenance();
+      assert.deepEqual(deletedThreads, []);
+      assert.ok(sessionsDb.getSessionById('original-recent'));
+      assert.equal(sessionsDb.deleteSessionById('original-recent'), false);
+      assert.equal(sessionsDb.deleteSessionById(current.sessionId), false);
+
+      await host.handleRequest('configureRotation', {
+        settings: { ...SETTINGS, historyDays: 7, historyMaxMB: 1, memoryKB: 128 },
+      });
+      await host.runRotationMaintenance();
+      assert.deepEqual(deletedThreads, ['native-original-recent']);
+      assert.equal(sessionsDb.getSessionById('original-recent'), null);
+      assert.equal(residentRotationDb.getHistoryBySession('original-recent'), null);
+      assert.ok(sessionsDb.getSessionById(current.sessionId));
+      assert.equal(sessionsDb.deleteSessionById(current.sessionId), false);
     } finally {
       await host.shutdown();
     }

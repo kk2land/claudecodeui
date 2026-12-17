@@ -291,3 +291,127 @@ test('list keeps stored pins but hides hidden residents, rotation candidates, re
     else process.env.CLOUDCLI_CODEX_RUNTIME_MODE = previousRuntime;
   }
 });
+
+test('completeRotation moves every user pin in place only after a successful switch', async () => {
+  await withDatabase((userId, otherUserId) => {
+    const db = getConnection();
+    sessionsDb.createAppSession('pinned-other', 'claude', '/workspace/one', 'Pinned other');
+    sessionsDb.createAppSession('pinned-top', 'claude', '/workspace/one', 'Pinned top');
+    sessionsDb.createAppSession('unpinned', 'claude', '/workspace/one', 'Unpinned');
+    sessionPinsDb.setPinned(userId, 'old-session', true);
+    sessionPinsDb.setPinned(userId, 'pinned-other', true);
+    sessionPinsDb.setPinned(userId, 'pinned-top', true);
+    sessionPinsDb.setPinned(otherUserId, 'pinned-other', true);
+    sessionPinsDb.setPinned(otherUserId, 'old-session', true);
+    const before = db
+      .prepare('SELECT pin_id, user_id, session_id FROM session_pins ORDER BY pin_id')
+      .all() as Array<{ pin_id: number; user_id: number; session_id: string }>;
+
+    residentBindingsDb.insert({
+      taskId: 'task-rotate-pins',
+      sessionId: 'old-session',
+      projectId: '',
+      name: 'Old',
+      provider: 'codex',
+      providerSessionId: 'native-old',
+      enabled: true,
+      visible: true,
+      status: 'running',
+      executionId: 'exec-old',
+      stopCause: null,
+      terminal: null,
+      permissionMode: null,
+      sandboxMode: null,
+      model: null,
+      effort: null,
+      runtime: 'app-server',
+      rotationEnabled: true,
+      rotationCount: 0,
+    });
+    const rotation = {
+      taskId: 'task-rotate-pins',
+      expected: {
+        sessionId: 'old-session',
+        providerSessionId: 'native-old',
+        executionId: 'exec-old',
+        generation: 0,
+      },
+      next: {
+        sessionId: 'new-session',
+        providerSessionId: 'native-new',
+        executionId: 'exec-new',
+      },
+      memory: 'memory',
+      rotatedAt: '2026-12-16T12:00:00.000Z',
+      oldSizeBytes: 1024,
+      original: true,
+      snapshot: {
+        permissionMode: null,
+        model: null,
+        effort: null,
+        runtime: null,
+        mode: null,
+        modelProvider: null,
+        cwd: null,
+      },
+    };
+
+    // Stale expectations reject before touching pins.
+    assert.equal(
+      residentBindingsDb.completeRotation({
+        ...rotation,
+        expected: { ...rotation.expected, generation: 1 },
+      }),
+      null,
+    );
+    assert.deepEqual(
+      db.prepare('SELECT pin_id, user_id, session_id FROM session_pins ORDER BY pin_id').all(),
+      before,
+    );
+
+    // A failure inside the transaction rolls the binding, history and pins back.
+    assert.throws(() => residentBindingsDb.completeRotation({
+      ...rotation,
+      next: { ...rotation.next, sessionId: 'missing-session' },
+    }));
+    assert.deepEqual(
+      db.prepare('SELECT pin_id, user_id, session_id FROM session_pins ORDER BY pin_id').all(),
+      before,
+    );
+    assert.equal(residentRotationDb.getHistoryBySession('old-session'), null);
+    assert.equal(residentBindingsDb.getByTaskId('task-rotate-pins')?.sessionId, 'old-session');
+
+    const updated = residentBindingsDb.completeRotation(rotation);
+    assert.equal(updated?.sessionId, 'new-session');
+    const rows = db
+      .prepare('SELECT pin_id, user_id, session_id FROM session_pins ORDER BY pin_id')
+      .all() as Array<{ pin_id: number; user_id: number; session_id: string }>;
+    assert.deepEqual(rows, before.map((row) => ({
+      ...row,
+      session_id: row.session_id === 'old-session' ? 'new-session' : row.session_id,
+    })));
+    assert.equal(
+      (db.prepare("SELECT COUNT(*) AS count FROM session_pins WHERE session_id = 'old-session'")
+        .get() as { count: number }).count,
+      0,
+    );
+    assert.equal(
+      (db.prepare("SELECT COUNT(*) AS count FROM session_pins WHERE session_id = 'unpinned'")
+        .get() as { count: number }).count,
+      0,
+    );
+    assert.deepEqual(
+      sessionPinsDb.list(userId).map((row) => row.session_id),
+      ['pinned-top', 'pinned-other', 'new-session'],
+    );
+    assert.deepEqual(
+      sessionPinsDb.list(otherUserId).map((row) => row.session_id),
+      ['new-session', 'pinned-other'],
+    );
+    const history = residentRotationDb.getHistoryBySession('old-session');
+    assert.equal(history?.original, true);
+    assert.equal(history?.retired, true);
+    assert.equal(sessionsDb.deleteSessionById('new-session'), false, 'current switched session stays protected');
+    assert.equal(sessionsDb.deleteSessionById('old-session'), false, 'retired original stays protected until plugin cleanup');
+  });
+});

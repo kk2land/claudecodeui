@@ -117,8 +117,8 @@ function optionalEffort(value: unknown, label: string): string | undefined {
 }
 /**
  * Validates the global resident rotation policy. Omitted fields inherit the previous policy so a
- * partial save never silently resets thresholds; every numeric threshold is a positive integer
- * within the host-supported maximum.
+ * partial save never silently resets thresholds. `maxAgeHours` may be 0 (no age limit); every
+ * other numeric threshold is a positive integer within the host-supported maximum.
  */
 function residentRotation(
   value: unknown,
@@ -143,7 +143,7 @@ function residentRotation(
       input.maxAgeHours,
       "residentRotation.maxAgeHours",
       fallback.maxAgeHours,
-      1,
+      0,
       8760,
     ),
     historyDays: integer(

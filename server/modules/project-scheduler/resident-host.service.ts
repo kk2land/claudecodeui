@@ -1235,8 +1235,6 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
       }
       if (updated.visible) {
         dependencies.announceSession(updated.sessionId);
-      } else {
-        dependencies.announceSessionRemoved(updated.sessionId, updated.projectId || null);
       }
       logSystem(updated.sessionId, '常驻任务已轮换到新会话', 'rotated', 'rotation');
       emitChanged([taskId]);
@@ -1269,7 +1267,9 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
 
   async function scanActiveRotations(): Promise<void> {
     const maxSizeBytes = rotationSettings.maxSizeMB * 1024 * 1024;
-    const maxAgeMs = rotationSettings.maxAgeHours * 3_600_000;
+    const maxAgeMs = rotationSettings.maxAgeHours > 0
+      ? rotationSettings.maxAgeHours * 3_600_000
+      : null;
     for (const record of residentBindingsDb.list()) {
       if (suspended || rotationInFlight.has(record.taskId)) continue;
       if (!rotationAllowed(record) || record.status !== 'running') continue;
@@ -1294,7 +1294,8 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
         continue;
       }
       const ageMs = Math.max(0, now() - generationStartedAt(current));
-      if (sizeBytes < maxSizeBytes && ageMs < maxAgeMs) continue;
+      const ageReached = maxAgeMs !== null && ageMs >= maxAgeMs;
+      if (sizeBytes < maxSizeBytes && !ageReached) continue;
       const mode = current.runtime ?? sessionRuntimeDb.get(current.sessionId).runtime;
       if (mode === 'app-server' && !rotationStageLogAvailable(current.sessionId, mode)) {
         if (current.rotationEnabled || current.rotationError !== ROTATION_MCP_UNAVAILABLE) {

@@ -38,6 +38,17 @@ export class SchedulerStore {
     this.db.exec(
       "CREATE TABLE IF NOT EXISTS tasks (project_id TEXT NOT NULL, task_id TEXT NOT NULL, definition TEXT NOT NULL, updated_at TEXT NOT NULL, last_run TEXT, PRIMARY KEY(project_id,task_id)); CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, status TEXT NOT NULL, ended_at TEXT, body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS runs_task ON runs(project_id,task_id); CREATE INDEX IF NOT EXISTS runs_expiry ON runs(ended_at); CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)",
     );
+    // One-time upgrade of the old persisted rotation default (50 MB / 24 h) to 200 MB / no age
+    // limit. json_set preserves every other field; user_version keeps a later explicit 50/24.
+    if (Number(this.db.pragma("user_version", { simple: true })) < 1)
+      this.db.transaction(() => {
+        this.db
+          .prepare(
+            "UPDATE settings SET body=json_set(body,'$.residentRotation.maxSizeMB',200,'$.residentRotation.maxAgeHours',0) WHERE id=1 AND json_extract(body,'$.residentRotation.maxSizeMB')=50 AND json_extract(body,'$.residentRotation.maxAgeHours')=24",
+          )
+          .run();
+        this.db.pragma("user_version = 1");
+      })();
     this.resident = new ResidentStore(this.db);
   }
   settings(): SchedulerSettings {

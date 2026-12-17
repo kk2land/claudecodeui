@@ -20,7 +20,7 @@ import type {
 import { AppError } from '@/shared/utils.js';
 
 /** Timing defaults consumed by the resident host's scan and candidate proof waits. */
-export const DEFAULT_ROTATION_SCAN_INTERVAL_MS = 60_000;
+export const DEFAULT_ROTATION_SCAN_INTERVAL_MS = 600_000;
 export const DEFAULT_ROTATION_HANDOFF_TIMEOUT_MS = 10 * 60_000;
 export const DEFAULT_ROTATION_PROOF_TIMEOUT_MS = 30_000;
 export const ROTATION_PROOF_POLL_MS = 25;
@@ -65,9 +65,12 @@ export function readRotationSettings(payload: Record<string, unknown>): Resident
   const settings: ResidentRotationSettings = { ...DEFAULT_RESIDENT_ROTATION, enabled: input.enabled };
   for (const key of Object.keys(ROTATION_LIMITS) as Array<keyof typeof ROTATION_LIMITS>) {
     const value = input[key];
-    if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > ROTATION_LIMITS[key]) {
+    const minimum = key === 'maxAgeHours' ? 0 : 1;
+    if (!Number.isInteger(value) || (value as number) < minimum || (value as number) > ROTATION_LIMITS[key]) {
       throw new AppError(
-        `"settings.${key}" must be a positive integer no greater than ${ROTATION_LIMITS[key]}.`,
+        key === 'maxAgeHours'
+          ? `"settings.maxAgeHours" must be an integer from 0 to ${ROTATION_LIMITS.maxAgeHours}.`
+          : `"settings.${key}" must be a positive integer no greater than ${ROTATION_LIMITS[key]}.`,
         { code: 'invalid_request', statusCode: 400 },
       );
     }
@@ -118,7 +121,8 @@ export function rotationContinuationPrompt(memory: string): string {
 
 /**
  * Cleans withdrawn generation history for the resident host. Only retired,
- * non-original, non-reused rows are eligible, and capacity counts only those rows.
+ * non-reused rows are eligible (the original generation included), and
+ * capacity counts only those rows.
  */
 export async function cleanupRotationHistory(input: {
   settings: ResidentRotationSettings;
@@ -144,8 +148,7 @@ export async function cleanupRotationHistory(input: {
     binding: ResidentBindingRecord | null,
   ) => {
     if (
-      row.original
-      || row.reused
+      row.reused
       || !row.retired
       || (binding && (
         binding.sessionId === row.sessionId

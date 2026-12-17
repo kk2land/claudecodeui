@@ -438,6 +438,17 @@ test(
     assert.equal(ordinarySettings.data.retentionDays, 31);
     assert.deepEqual(ordinarySettings.data.residentRotation, nextPolicy);
     configureMode = "ok";
+    const noAgeLimit = await request("/settings", "PUT", {
+      residentRotation: { ...nextPolicy, maxAgeHours: 0 },
+    });
+    assert.equal(noAgeLimit.status, 200, JSON.stringify(noAgeLimit.data));
+    assert.equal(
+      (noAgeLimit.data as { residentRotation: ResidentRotationSettings })
+        .residentRotation.maxAgeHours,
+      0,
+    );
+    assert.equal(configureRequests.at(-1)!.maxAgeHours, 0);
+    assert.deepEqual(configureRequests.at(-1), { ...nextPolicy, maxAgeHours: 0 });
 
     const stopped = await request("/resident-tasks/" + created.taskId + "/stop", "POST");
     assert.equal(stopped.status, 200);
