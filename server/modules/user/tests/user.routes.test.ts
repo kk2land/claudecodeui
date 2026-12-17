@@ -5,7 +5,12 @@ import test from 'node:test';
 
 import express from 'express';
 
-import { AppError } from '@/shared/index.js';
+import { chatRunRegistry } from '@/modules/websocket/index.js';
+import {
+  AppError,
+  RESIDENT_HISTORY_CLEANING_CODE,
+  RESIDENT_HISTORY_CLEANING_MESSAGE,
+} from '@/shared/index.js';
 
 import { createUserRouter } from '../user.routes.js';
 import { createUserService } from '../user.service.js';
@@ -123,6 +128,46 @@ test('POST /drafts/queued-message returns a readable 409 when ifEmpty finds a wa
       error: { code: 'QUEUE_NOT_EMPTY', message: 'This chat already has a message waiting to send.' },
     });
   });
+});
+
+test('queue HTTP endpoints return 409 with the cleaning code and readable message', async () => {
+  const release = chatRunRegistry.beginHistoryCleanup('cleaning-session');
+  try {
+    await withUserServer(async (baseUrl, calls) => {
+      const expected = {
+        success: false,
+        error: {
+          code: RESIDENT_HISTORY_CLEANING_CODE,
+          message: RESIDENT_HISTORY_CLEANING_MESSAGE,
+        },
+      };
+
+      const append = await send(`${baseUrl}/api/user/drafts/queued-message`, 'POST', {
+        scope: 'cleaning-session',
+        queuedMessage: { content: 'not queued', attachments: [] },
+      });
+      assert.equal(append.status, 409);
+      assert.deepEqual(await append.json(), expected);
+
+      const draft = await send(`${baseUrl}/api/user/drafts`, 'PUT', {
+        scope: 'cleaning-session',
+        queuedMessages: [{ id: 'queued-1', content: 'not queued', attachments: [] }],
+      });
+      assert.equal(draft.status, 409);
+      assert.deepEqual(await draft.json(), expected);
+
+      const idempotent = await send(`${baseUrl}/api/user/drafts/queued-message/idempotent`, 'POST', {
+        scope: 'cleaning-session',
+        clientMessageId: 'ticket-1',
+        queuedMessage: { content: 'not queued', attachments: [] },
+      });
+      assert.equal(idempotent.status, 409);
+      assert.deepEqual(await idempotent.json(), expected);
+      assert.deepEqual(calls, []);
+    });
+  } finally {
+    release();
+  }
 });
 
 test('POST /drafts/queued-message rejects a non-boolean ifEmpty before appending', async () => {

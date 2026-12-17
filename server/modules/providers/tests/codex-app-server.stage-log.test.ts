@@ -137,6 +137,7 @@ test('a new thread carries the stage-log server next to the existing Worker serv
   assert.match(String(h.prepares[0].runtimeInstanceId), /^codex-stage-log:[^:]+$/);
   // Logging never changes what the adapter advertises about Worker tools.
   assert.equal(h.runtime.getState('session-1').workerEnabled, true);
+  assert.equal(h.runtime.getState('session-1').stageLogEnabled, true);
   h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'completed' } } });
   await run;
   await h.runtime.close();
@@ -176,6 +177,7 @@ test('a declined resident config leaves the thread request exactly as before', a
     },
   });
   assert.equal(h.runtime.getState('session-1').workerEnabled, true);
+  assert.equal(h.runtime.getState('session-1').stageLogEnabled, false);
   h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'completed' } } });
   await run;
   await h.runtime.close();
@@ -189,6 +191,7 @@ test('stage logging works while Worker tools are disabled', async () => {
   const start = h.calls.find((call) => call.method === 'thread/start')!;
   assert.deepEqual(Object.keys(start.params.config), ['mcp_servers.cloudcli_scheduler']);
   assert.equal(h.runtime.getState('session-1').workerEnabled, false);
+  assert.equal(h.runtime.getState('session-1').stageLogEnabled, true);
   h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'completed' } } });
   await run;
   await h.runtime.close();
@@ -202,6 +205,7 @@ test('neither bridge leaves the thread request without a config override', async
   await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
   const start = h.calls.find((call) => call.method === 'thread/start')!;
   assert.equal('config' in start.params, false);
+  assert.equal(h.runtime.getState('session-1').stageLogEnabled, false);
   h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'completed' } } });
   await run;
   await h.runtime.close();
@@ -234,5 +238,39 @@ test('a failing resident bridge never blocks the turn', async () => {
   h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'completed' } } });
   await run;
   assert.equal(h.events.some((event) => event.kind === 'error'), false);
+  await h.runtime.close();
+});
+
+test('an already-loaded thread reports stage_log unavailable until it is reloaded', async () => {
+  const h = harness();
+  const loadedContext = { ...h.context, resolveProviderSessionId: () => 'native-thread' };
+  h.setResidentConnection(null);
+  let run = h.runtime.run('first', { ...options, userTurn: true }, h.writer, loadedContext);
+  await eventually(() => h.calls.some((call) => call.method === 'turn/start'));
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-1', status: 'completed' } } });
+  await run;
+  assert.equal(h.runtime.getState('session-1').stageLogEnabled, false);
+
+  h.setResidentConnection({
+    url: 'http://127.0.0.1:3001/api/scheduler-mcp',
+    headers: { Authorization: 'Bearer resident-token' },
+  });
+  run = h.runtime.run('second', { ...options, userTurn: true }, h.writer, loadedContext);
+  await eventually(() => h.calls.filter((call) => call.method === 'turn/start').length === 2);
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-2', status: 'completed' } } });
+  await run;
+  assert.equal(h.runtime.getState('session-1').stageLogEnabled, false);
+  assert.equal(h.calls.filter((call) => call.method === 'thread/start').length, 0);
+  assert.equal(h.calls.filter((call) => call.method === 'thread/resume').length, 1);
+
+  await h.runtime.releaseSession('session-1', 'native-thread');
+  run = h.runtime.run('third', { ...options, userTurn: true }, h.writer, loadedContext);
+  await eventually(() => h.calls.filter((call) => call.method === 'turn/start').length === 3);
+  const resumes = h.calls.filter((call) => call.method === 'thread/resume');
+  assert.equal(resumes.length, 2);
+  assert.equal(h.runtime.getState('session-1').stageLogEnabled, true);
+  assert.ok((resumes[1]!.params.config as AnyRecord)['mcp_servers.cloudcli_scheduler']);
+  h.event({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'turn-3', status: 'completed' } } });
+  await run;
   await h.runtime.close();
 });

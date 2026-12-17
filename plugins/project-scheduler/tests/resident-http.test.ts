@@ -6,9 +6,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_RESIDENT_ROTATION } from "../shared/contracts.js";
 import type {
   ResidentBindingView,
+  ResidentError,
   ResidentIpcRequest,
+  ResidentRotationDetail,
+  ResidentRotationSettings,
   ResidentTaskRow,
   ResidentTerminal,
 } from "../shared/contracts.js";
@@ -92,7 +96,10 @@ test(
     const bindings = new Map<string, ResidentBindingView>();
     const requests: ResidentIpcRequest[] = [];
     let failStop = false;
+    let configureMode: "ok" | "reject" | "silent" = "ok";
     let logPages = 0;
+    let failRotation: string | null = null;
+    const configureRequests: ResidentRotationSettings[] = [];
     const port = await new Promise<number>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error("plugin did not start")), 5000);
       let stderr = "";
@@ -125,7 +132,7 @@ test(
       requests.push(message);
       const reply = (value: unknown) =>
         child!.send({ channel: CHANNEL, id: message.id, kind: "response", ok: true, value });
-      const fail = (code: string, text: string) =>
+      const fail = (code: ResidentError["code"], text: string) =>
         child!.send({
           channel: CHANNEL,
           id: message.id,
@@ -179,6 +186,55 @@ test(
               : { ...found, visible: Boolean(payload.visible) };
           bindings.set(taskId, updated);
           reply({ binding: updated });
+          return;
+        }
+        case "configureRotation": {
+          configureRequests.push(payload.settings as ResidentRotationSettings);
+          if (configureMode === "reject")
+            fail("invalid_request", "宿主拒绝轮换策略");
+          else if (configureMode === "ok") reply({ configured: true });
+          return;
+        }
+        case "setRotation": {
+          if (failRotation) {
+            fail("rotation_mcp_unavailable", failRotation);
+            return;
+          }
+          const found = bindings.get(taskId);
+          if (!found) {
+            fail("not_found", "宿主没有该常驻任务");
+            return;
+          }
+          const enabled = Boolean(payload.enabled);
+          const updated: ResidentBindingView = {
+            ...found,
+            sessionId: enabled ? "session-1-rotated" : found.sessionId,
+            rotationEnabled: enabled,
+            rotationCount: enabled ? (found.rotationCount ?? 0) + 1 : (found.rotationCount ?? 0),
+            rotationError: null,
+          };
+          bindings.set(taskId, updated);
+          reply({ binding: updated });
+          return;
+        }
+        case "rotationDetail": {
+          const found = bindings.get(taskId);
+          if (!found) {
+            fail("not_found", "宿主没有该常驻任务");
+            return;
+          }
+          const detail: ResidentRotationDetail = {
+            memory: "12 MB",
+            history: [
+              {
+                sessionId: "session-1",
+                rotatedAt: "2026-01-01T02:30:00.000Z",
+                sizeBytes: 2048,
+                original: true,
+              },
+            ],
+          };
+          reply(detail);
           return;
         }
         case "stop": {
@@ -277,7 +333,20 @@ test(
       }, 10);
     });
     assert.equal(bootstrapped, undefined);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        clearInterval(interval);
+        reject(new Error("plugin did not sync rotation settings"));
+      }, 2000);
+      const interval = setInterval(() => {
+        if (configureRequests.length > 0) {
+          clearTimeout(timer);
+          clearInterval(interval);
+          resolve();
+        }
+      }, 10);
+    });
+    assert.deepEqual(configureRequests[0], DEFAULT_RESIDENT_ROTATION);
     assert.equal(requests.some((message) => message.action === "continue"), false);
 
     assert.equal((await request("/resident-tasks", "GET", undefined, "wrong")).status, 401);
@@ -317,6 +386,58 @@ test(
     });
     assert.equal((toggled.data as unknown as ResidentTaskRow).visible, false);
     assert.equal((await request("/resident-tasks/" + created.taskId, "PATCH", {})).status, 400);
+
+    // Settings keep the rotation policy in the existing GET/PUT contract and push it to the host.
+    const initialSettings = await request("/settings");
+    assert.deepEqual(initialSettings.data.residentRotation, DEFAULT_RESIDENT_ROTATION);
+    const nextPolicy: ResidentRotationSettings = {
+      enabled: false,
+      maxSizeMB: 100,
+      maxAgeHours: 48,
+      historyDays: 14,
+      historyMaxMB: 1000,
+      memoryKB: 32,
+    };
+    configureMode = "reject";
+    const rejected = await request("/settings", "PUT", {
+      residentRotation: nextPolicy,
+    });
+    assert.equal(rejected.status, 400, JSON.stringify(rejected.data));
+    assert.equal(rejected.data.code, "invalid_request");
+    assert.match(
+      String(rejected.data.error),
+      /轮换策略已保存.*宿主未确认.*重试/,
+    );
+    assert.equal(requests.at(-1)!.action, "configureRotation");
+    assert.deepEqual(requests.at(-1)!.payload, { settings: nextPolicy });
+    // The policy is persisted even though the host rejected it; a same-value retry resyncs.
+    const persistedAfterReject = await request("/settings");
+    assert.deepEqual(persistedAfterReject.data.residentRotation, nextPolicy);
+    configureMode = "ok";
+    const retried = await request("/settings", "PUT", {
+      residentRotation: nextPolicy,
+    });
+    assert.equal(retried.status, 200, JSON.stringify(retried.data));
+    assert.deepEqual(retried.data.residentRotation, nextPolicy);
+    assert.equal(configureRequests.length, 3);
+    assert.deepEqual(configureRequests.at(-1), nextPolicy);
+    const configureCount = configureRequests.length;
+    const badSettings = await request("/settings", "PUT", {
+      residentRotation: { ...nextPolicy, memoryKB: 129 },
+    });
+    assert.equal(badSettings.status, 400);
+    assert.equal(configureRequests.length, configureCount);
+    // Ordinary saves from old clients never wait on host confirmation.
+    configureMode = "silent";
+    const started = Date.now();
+    const ordinarySettings = await request("/settings", "PUT", {
+      retentionDays: 31,
+    });
+    assert.equal(ordinarySettings.status, 200);
+    assert.ok(Date.now() - started < 2000);
+    assert.equal(ordinarySettings.data.retentionDays, 31);
+    assert.deepEqual(ordinarySettings.data.residentRotation, nextPolicy);
+    configureMode = "ok";
 
     const stopped = await request("/resident-tasks/" + created.taskId + "/stop", "POST");
     assert.equal(stopped.status, 200);
@@ -388,6 +509,73 @@ test(
       1,
     );
 
+    // Per-task rotation control, detail and rotated session id stay linked to the old history.
+    const badRotation = await request(
+      "/resident-tasks/" + created.taskId,
+      "PATCH",
+      { rotationEnabled: "yes" },
+    );
+    assert.equal(badRotation.status, 400);
+    assert.equal(requests.some((message) => message.action === "setRotation"), false);
+    const rotationUnavailableMessage =
+      "当前 app-server 会话未加载 stage_log MCP，无法轮换；已保留原会话，请重新加载后再试。";
+    failRotation = rotationUnavailableMessage;
+    const unavailableRotation = await request(
+      "/resident-tasks/" + created.taskId,
+      "PATCH",
+      { rotationEnabled: true },
+    );
+    assert.equal(unavailableRotation.status, 409);
+    assert.equal(unavailableRotation.data.code, "rotation_mcp_unavailable");
+    assert.equal(unavailableRotation.data.error, rotationUnavailableMessage);
+    assert.equal(bindings.get(created.taskId)!.rotationEnabled, undefined);
+    failRotation = null;
+    const rotated = await request(
+      "/resident-tasks/" + created.taskId,
+      "PATCH",
+      { rotationEnabled: true },
+    );
+    assert.equal(rotated.status, 200, JSON.stringify(rotated.data));
+    const rotatedRow = rotated.data as unknown as ResidentTaskRow;
+    assert.equal(rotatedRow.rotationEnabled, true);
+    assert.equal(rotatedRow.rotationCount, 1);
+    assert.equal(rotatedRow.rotationError, null);
+    assert.equal(rotatedRow.sessionId, "session-1-rotated");
+    assert.equal(requests.at(-1)!.action, "setRotation");
+    assert.deepEqual(requests.at(-1)!.payload, {
+      taskId: created.taskId,
+      enabled: true,
+    });
+    const rotation = await request(
+      "/resident-tasks/" + created.taskId + "/rotation",
+    );
+    assert.equal(rotation.status, 200, JSON.stringify(rotation.data));
+    assert.deepEqual(rotation.data, {
+      memory: "12 MB",
+      history: [
+        {
+          sessionId: "session-1",
+          rotatedAt: "2026-01-01T02:30:00.000Z",
+          sizeBytes: 2048,
+          original: true,
+        },
+      ],
+    });
+    assert.equal(requests.at(-1)!.action, "rotationDetail");
+    const missingRotation = await request("/resident-tasks/missing/rotation");
+    assert.equal(missingRotation.status, 404);
+    assert.equal(missingRotation.data.code, "not_found");
+    const afterRotation = await request("/resident-tasks/" + created.taskId);
+    assert.equal(afterRotation.status, 200);
+    const afterBody = afterRotation.data as unknown as {
+      sessionId: string;
+      runs: Array<{ id: string; sessionId?: string }>;
+    };
+    assert.equal(afterBody.sessionId, "session-1-rotated");
+    assert.equal(afterBody.runs.length, 1);
+    assert.equal(afterBody.runs[0].id, "terminal-1");
+    assert.equal(afterBody.runs[0].sessionId, "session-1");
+
     // A failed stop keeps the task, its metadata and the binding.
     const running = bindings.get(created.taskId)!;
     bindings.set(created.taskId, { ...running, status: "running" });
@@ -404,7 +592,10 @@ test(
     const before = requests.length;
     const removed = await request("/resident-tasks/" + created.taskId, "DELETE");
     assert.equal(removed.status, 200, JSON.stringify(removed.data));
-    assert.deepEqual(removed.data, { removed: true, sessionId: "session-1" });
+    assert.deepEqual(removed.data, {
+      removed: true,
+      sessionId: "session-1-rotated",
+    });
     for (const message of requests.slice(before))
       if (message.action === "stop" || message.action === "remove")
         order.push(message.action);

@@ -2,7 +2,15 @@ import { randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 
-import { CODEX_MAGPIE_WORKER_SESSION_SOURCE, isRetiredSessionProvider, projectsDb, sessionDraftsDb, sessionPinsDb, sessionRuntimeDb, sessionsDb } from '@/modules/database/index.js';
+import {
+  CODEX_MAGPIE_WORKER_SESSION_SOURCE,
+  isRetiredSessionProvider,
+  projectsDb,
+  sessionDraftsDb,
+  sessionPinsDb,
+  sessionRuntimeDb,
+  sessionsDb,
+} from '@/modules/database/index.js';
 import { broadcastSessionUpserted, chatRunRegistry } from '@/modules/websocket/index.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
 import { codexAppServerRuntime } from '@/modules/providers/list/codex/codex-app-server.runtime.js';
@@ -423,6 +431,11 @@ export const sessionsService = {
       const isCodexMagpieWorker = session?.provider === 'codex'
         && session.session_source === CODEX_MAGPIE_WORKER_SESSION_SOURCE;
       if (!session || isRetiredSessionProvider(session.provider) || isCodexMagpieWorker) {
+        throw new AppError('Session was not found.', { code: 'SESSION_NOT_FOUND', statusCode: 404 });
+      }
+      // Resident-hidden rows, rotation candidates, and retired generations keep
+      // stored pins but cannot be newly pinned either.
+      if (sessionsDb.isSessionResidentHidden(session.session_id)) {
         throw new AppError('Session was not found.', { code: 'SESSION_NOT_FOUND', statusCode: 404 });
       }
       const project = session.project_path ? projectsDb.getProjectPath(session.project_path) : null;

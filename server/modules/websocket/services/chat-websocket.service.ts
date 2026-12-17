@@ -36,11 +36,18 @@ import type {
   ProviderRuntimeWriter,
   QueuedChatMessage,
   ResidentStopTarget,
+  ResidentRotationAdmission,
   SideQuestion,
   SideQuestionEvent,
   WorkerWakeSource,
 } from '@/shared/index.js';
-import { AppError, parseIncomingJsonObject, SIDE_QUESTION_ID_PATTERN } from '@/shared/index.js';
+import {
+  AppError,
+  parseIncomingJsonObject,
+  RESIDENT_HISTORY_CLEANING_CODE,
+  RESIDENT_HISTORY_CLEANING_MESSAGE,
+  SIDE_QUESTION_ID_PATTERN,
+} from '@/shared/index.js';
 
 /**
  * Trust boundary for client-supplied image attachments: chat.send options come
@@ -171,6 +178,42 @@ function sendProtocolError(
 function readRequiredSessionId(data: AnyRecord): string | null {
   const sessionId = typeof data.sessionId === 'string' ? data.sessionId.trim() : '';
   return sessionId.length > 0 ? sessionId : null;
+}
+
+/**
+ * Refuses a new message for a session whose rotation history is being cleaned.
+ * Echoes the client's send/request identity so the composer keeps its draft.
+ * Consumed by chat.send, chat.edit-send and chat.steer.
+ */
+function rejectIfHistoryCleaning(
+  ws: WebSocket,
+  sessionId: string,
+  data: AnyRecord,
+): boolean {
+  if (!chatRunRegistry.isHistoryCleaning(sessionId)) return false;
+
+  const clientOptions = data.options && typeof data.options === 'object'
+    ? data.options as AnyRecord
+    : null;
+  const extra: AnyRecord = {};
+  if (typeof clientOptions?.clientMessageId === 'string' && clientOptions.clientMessageId.trim()) {
+    extra.clientMessageId = clientOptions.clientMessageId.trim();
+  }
+  if (typeof data.requestId === 'string' && data.requestId) extra.requestId = data.requestId;
+  if (typeof data.messageId === 'string' && data.messageId.trim()) {
+    extra.messageId = data.messageId.trim();
+  }
+  if (typeof data.sideQuestionId === 'string' && data.sideQuestionId) {
+    extra.sideQuestionId = data.sideQuestionId;
+  }
+  sendProtocolError(
+    ws,
+    RESIDENT_HISTORY_CLEANING_CODE,
+    RESIDENT_HISTORY_CLEANING_MESSAGE,
+    sessionId,
+    extra,
+  );
+  return true;
 }
 
 /** True while the server already owns a turn for this session. */
@@ -483,6 +526,9 @@ function resolveSendTarget(
     sendProtocolError(ws, 'UNSUPPORTED_PROVIDER', `Provider "${provider}" is not available.`, sessionId);
     return null;
   }
+  if (rejectIfHistoryCleaning(ws, sessionId, data)) {
+    return null;
+  }
 
   return { sessionId, session, provider };
 }
@@ -543,6 +589,10 @@ async function dispatchRun(
    */
   onInputAccepted?: () => void,
 ): Promise<{ started: boolean; error: string | null; deliveryUnknown?: boolean }> {
+  if (chatRunRegistry.isHistoryCleaning(sessionId)) {
+    if (ws) rejectIfHistoryCleaning(ws, sessionId, data);
+    return { started: false, error: RESIDENT_HISTORY_CLEANING_MESSAGE };
+  }
   const provider = session.provider as LLMProvider;
   const codexSettings = provider === 'codex' ? sessionRuntimeDb.get(sessionId) : null;
   if (codexSettings?.runtime === 'app-server' && codexSettings.modelSelection?.model === null) {
@@ -596,6 +646,9 @@ async function dispatchRun(
   const permissionMode = typeof clientOptions.permissionMode === 'string'
     ? clientOptions.permissionMode
     : null;
+  const dispatchCwd = typeof clientOptions.cwd === 'string' && clientOptions.cwd.trim()
+    ? clientOptions.cwd
+    : session.project_path ?? null;
   const run = chatRunRegistry.startRun({
     appSessionId: sessionId,
     provider,
@@ -614,6 +667,7 @@ async function dispatchRun(
         ?? (typeof clientOptions.model === 'string' ? clientOptions.model : session.model),
       effort: typeof clientOptions.effort === 'string' ? clientOptions.effort : session.effort,
       runtimeMode: codexSettings?.runtime ?? null,
+      cwd: dispatchCwd,
     },
     // A Worker wake-up may still be deferred by the native runtime; its
     // reservation becomes a real resident run only at the native turn boundary.
@@ -836,6 +890,7 @@ function sendSideQuestionError(
   sideQuestionId: string,
   error: string,
   sideQuestion?: SideQuestion,
+  code?: string,
 ): void {
   const event: SideQuestionEvent = {
     kind: 'side_question',
@@ -844,6 +899,7 @@ function sendSideQuestionError(
     phase: 'error',
     error,
     sideQuestion,
+    ...(code ? { code } : {}),
     timestamp: new Date().toISOString(),
   };
   sendJson(ws, event);
@@ -882,7 +938,17 @@ function handleChatSideQuestion(
     // id additionally gets the side-question-shaped refusal the client reads
     // to clear a pending pair it drew optimistically.
     if (idLooksValid) {
-      sendSideQuestionError(ws, rawSessionId, sideQuestionId, 'chat.side_question could not be started for that session.');
+      const cleaning = chatRunRegistry.isHistoryCleaning(rawSessionId);
+      sendSideQuestionError(
+        ws,
+        rawSessionId,
+        sideQuestionId,
+        cleaning
+          ? RESIDENT_HISTORY_CLEANING_MESSAGE
+          : 'chat.side_question could not be started for that session.',
+        undefined,
+        cleaning ? RESIDENT_HISTORY_CLEANING_CODE : undefined,
+      );
     }
     return;
   }
@@ -1474,11 +1540,16 @@ export async function runDetachedChatTurn(
      * These markers are trusted server metadata and never come from chat JSON.
      */
     workerSource?: WorkerWakeSource;
+    /** Trusted resident continuation: starts a fresh resident generation as the user's task turn. */
+    residentContinue?: boolean;
     /** Trusted final gate consulted immediately before native turn/start. */
     finalGuard?: () => boolean;
   },
   dependencies: ChatWebSocketDependencies,
 ): Promise<{ started: boolean; error: string | null; deliveryUnknown?: boolean }> {
+  if (chatRunRegistry.isHistoryCleaning(input.sessionId)) {
+    return { started: false, error: RESIDENT_HISTORY_CLEANING_MESSAGE };
+  }
   // A scheduled, queued or detached turn has no new native thread to hand a
   // plan to. Refused before a due message can abort or reserve anything.
   if (carriesApprovedPlan(input.options)) {
@@ -1545,7 +1616,7 @@ export async function runDetachedChatTurn(
     dependencies,
     input.workerSource
       ? { workerWakeup: true, workerSource: input.workerSource, workerFinalGuard: input.finalGuard }
-      : {},
+      : input.residentContinue ? { residentContinue: true } : {},
     undefined,
     input.onTurnStarting,
     input.onInputAccepted,
@@ -1584,6 +1655,9 @@ export function startResidentContinueTurn(
   const provider = session.provider as LLMProvider;
   if (!dependencies.runtime.hasRuntime(provider)) {
     return { accepted: false, reason: 'unavailable', error: `Provider "${provider}" is not available.` };
+  }
+  if (chatRunRegistry.isHistoryCleaning(input.sessionId)) {
+    return { accepted: false, reason: 'unavailable', error: RESIDENT_HISTORY_CLEANING_MESSAGE };
   }
   // A resident binding must resume the same native conversation; starting a new
   // one would silently lose the context the user adopted.
@@ -1633,6 +1707,63 @@ export function startResidentContinueTurn(
     return { accepted: false, reason: 'already_running', error: 'The resident task is already running.' };
   }
   return { accepted: true, executionId: admittedRun.executionId, settled };
+}
+
+/**
+ * Starts the first turn of a freshly allocated rotation session without
+ * waiting for the whole turn to finish. The run slot is registered
+ * synchronously inside `runDetachedChatTurn`; the caller uses
+ * `onInputAccepted` plus the persisted native id as delivery proof and keeps
+ * observing the returned `settled` promise for failures.
+ */
+export function startResidentRotationTurn(
+  input: {
+    sessionId: string;
+    userId: string | number | null;
+    content: string;
+    options?: AnyRecord;
+    onInputAccepted?: () => void;
+  },
+  dependencies: ChatWebSocketDependencies,
+): ResidentRotationAdmission {
+  const session = sessionsDb.getSessionById(input.sessionId);
+  if (!session) {
+    return { accepted: false, reason: 'unavailable', error: 'The rotation session no longer exists.' };
+  }
+  if (session.provider_session_id) {
+    return {
+      accepted: false,
+      reason: 'unavailable',
+      error: 'A rotation turn must start in a fresh app session.',
+    };
+  }
+  const provider = session.provider as LLMProvider;
+  if (!dependencies.runtime.hasRuntime(provider)) {
+    return {
+      accepted: false,
+      reason: 'unavailable',
+      error: `Provider "${provider}" is not available.`,
+    };
+  }
+  const settled = runDetachedChatTurn({
+    sessionId: input.sessionId,
+    userId: input.userId,
+    content: input.content,
+    options: input.options ?? {},
+    interruptActiveRun: false,
+    residentContinue: true,
+    onInputAccepted: input.onInputAccepted,
+  }, dependencies);
+  const run = chatRunRegistry.getRun(input.sessionId);
+  if (!run || run.status !== 'running') {
+    void settled.catch(() => undefined);
+    return {
+      accepted: false,
+      reason: 'unavailable',
+      error: 'The rotation turn could not be admitted.',
+    };
+  }
+  return { accepted: true, executionId: run.executionId, settled };
 }
 
 export function handleChatConnection(

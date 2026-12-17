@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Play, ScrollText, Square, Trash2 } from "lucide-react";
+import { History, Play, ScrollText, Square, Trash2 } from "lucide-react";
 
 import type { schedulerApi, SchedulerHost } from "./api.js";
 import {
@@ -9,6 +9,7 @@ import {
   residentTaskActions,
 } from "./residentTaskView.js";
 import { StageLogTable } from "./StageLogTable.js";
+import { ResidentRotationPanel } from "./ResidentRotationPanel.js";
 import type { ResidentTaskRow } from "../shared/contracts.js";
 
 type ResidentApi = ReturnType<typeof schedulerApi>;
@@ -18,6 +19,8 @@ type ResidentTasksProps = {
   host: SchedulerHost;
   /** Restricts the list to this project; omitted shows all projects. */
   projectId?: string;
+  /** Global rotation master switch; false pauses rotation while each task remembers its switch. */
+  rotationGloballyEnabled?: boolean;
   /** The plugin's single status area, so resident operations report failures like every other one. */
   onMessage: (message: string) => void;
 };
@@ -27,7 +30,13 @@ type ResidentTasksProps = {
  * session, beside the cron tasks. Creation happens only from the session menu, so there is no
  * create form, no prompt editor and no project JSON involvement here.
  */
-export function ResidentTasks({ api, host, projectId, onMessage }: ResidentTasksProps) {
+export function ResidentTasks({
+  api,
+  host,
+  projectId,
+  rotationGloballyEnabled = true,
+  onMessage,
+}: ResidentTasksProps) {
   const [tasks, setTasks] = useState<ResidentTaskRow[]>([]);
   const visibleTasks = projectId ? tasks.filter((task) => task.projectId === projectId) : tasks;
   // Per-binding lock while an operation is in flight, so a double click cannot send it twice.
@@ -35,6 +44,8 @@ export function ResidentTasks({ api, host, projectId, onMessage }: ResidentTasks
   // The one task whose stage log is expanded; opening another replaces it, so at most one log
   // panel exists and its request/timer are cleaned up when it closes or switches.
   const [logTaskId, setLogTaskId] = useState<string | null>(null);
+  // Rotation memory/history is fetched only for the one task whose panel the user opened.
+  const [rotationTaskId, setRotationTaskId] = useState<string | null>(null);
   // Opening the original conversation is an optional host capability; without it the name is a
   // disabled label rather than a button that silently does nothing.
   const canOpenSession = typeof host.openSession === "function";
@@ -102,6 +113,7 @@ export function ResidentTasks({ api, host, projectId, onMessage }: ResidentTasks
             // never relabelled as Codex and never offered a stop or continue this host refuses.
             const retired = isRetiredResidentProvider(task);
             const busy = pending.has(task.taskId);
+            const rotationEnabled = task.rotationEnabled === true;
             return (
               <li key={task.taskId} className="cron-resident-row">
                 {/* The name opens the original conversation — the same session id, never the
@@ -151,6 +163,21 @@ export function ResidentTasks({ api, host, projectId, onMessage }: ResidentTasks
                       }
                     />
                     前台可见
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={!retired && rotationEnabled}
+                      disabled={busy || retired}
+                      onChange={(event) =>
+                        void operate(
+                          task,
+                          () => api.setResidentRotation(task.taskId, event.target.checked),
+                          event.target.checked ? "已开启自动轮换" : "已关闭自动轮换",
+                        )
+                      }
+                    />
+                    自动轮换
                   </label>
                   {actions.canStop && (
                     <button
@@ -206,7 +233,38 @@ export function ResidentTasks({ api, host, projectId, onMessage }: ResidentTasks
                     <ScrollText size={13} />
                     阶段日志
                   </button>
+                  <button
+                    type="button"
+                    aria-expanded={rotationTaskId === task.taskId}
+                    onClick={() =>
+                      setRotationTaskId((current) =>
+                        current === task.taskId ? null : task.taskId,
+                      )
+                    }
+                  >
+                    <History size={13} />
+                    记忆与历史
+                  </button>
                 </div>
+                <small className="cron-resident-note">
+                  {retired
+                    ? "该 Agent 已停用，不能开启自动轮换"
+                    : !rotationGloballyEnabled
+                      ? rotationEnabled
+                        ? "全局自动轮换已暂停 · 此任务开关已记住，恢复全局后生效"
+                        : "自动轮换已关闭 · 全局自动轮换已暂停"
+                      : rotationEnabled
+                        ? "自动轮换已开启" +
+                          (typeof task.rotationCount === "number"
+                            ? " · 已轮换 " + task.rotationCount + " 次"
+                            : "")
+                        : "自动轮换已关闭"}
+                </small>
+                {task.rotationError && (
+                  <p className="cron-resident-error" role="alert">
+                    轮换错误：{task.rotationError}
+                  </p>
+                )}
                 {actions.note && <small className="cron-resident-note">{actions.note}</small>}
                 {logTaskId === task.taskId && (
                   <StageLogTable
@@ -214,6 +272,15 @@ export function ResidentTasks({ api, host, projectId, onMessage }: ResidentTasks
                     api={api}
                     taskId={task.taskId}
                     onClose={() => setLogTaskId(null)}
+                  />
+                )}
+                {rotationTaskId === task.taskId && (
+                  <ResidentRotationPanel
+                    key={task.taskId}
+                    api={api}
+                    host={host}
+                    taskId={task.taskId}
+                    onClose={() => setRotationTaskId(null)}
                   />
                 )}
               </li>

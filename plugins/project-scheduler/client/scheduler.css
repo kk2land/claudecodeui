@@ -546,6 +546,14 @@
 .cron-wide {
   grid-column: 1/-1;
 }
+.cron-rotation-warning {
+  padding: 10px 12px;
+  border: 1px solid var(--cron-border);
+  border-radius: 7px;
+  background: var(--cron-soft);
+  font-size: 12px;
+  line-height: 1.6;
+}
 .cron-env-form {
   max-width: 760px;
 }
@@ -675,6 +683,10 @@
   }
   .cron-form-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .cron-settings-tabs {
+    flex-wrap: wrap;
+    gap: 14px 20px;
   }
   .cron-env-row {
     grid-template-columns: minmax(0, 1fr);
@@ -1301,7 +1313,7 @@
   padding: 12px 14px;
   border: 1px solid var(--cron-border, #d8dbe0);
   border-radius: 11px;
-  background: var(--cron-surface, #fff);
+  background: var(--cron-bg);
 }
 .cron-resident-note {
   margin: 4px 0;
@@ -1343,6 +1355,91 @@
   display: inline-flex;
   gap: 4px;
   align-items: center;
+}
+.cron-resident-error {
+  margin: 4px 0;
+  color: var(--cron-red);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.cron-rotation-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  min-width: 0;
+  border: 1px solid var(--cron-border);
+  border-radius: 9px;
+  background: var(--cron-bg);
+  color: var(--cron-ink);
+}
+.cron-rotation-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  align-items: flex-start;
+  margin-bottom: 8px;
+}
+.cron-rotation-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.cron-rotation-panel h4 {
+  margin: 10px 0 6px;
+  font-size: 12px;
+}
+.cron-resident-memory {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid var(--cron-border);
+  border-radius: 7px;
+  background: var(--cron-soft);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font:
+    12px/1.6 ui-monospace,
+    SFMono-Regular,
+    Consolas,
+    monospace;
+}
+.cron-rotation-scroll {
+  max-width: 100%;
+  max-height: 300px;
+  overflow: auto;
+  border: 1px solid var(--cron-border);
+  border-radius: 7px;
+}
+.cron-rotation-table {
+  width: 100%;
+  min-width: 620px;
+  margin: 0;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.cron-rotation-table th,
+.cron-rotation-table td {
+  padding: 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--cron-border);
+  vertical-align: top;
+}
+.cron-rotation-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--cron-soft);
+  color: var(--cron-muted);
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+.cron-rotation-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.cron-rotation-session code {
+  white-space: nowrap;
 }
 
 .cron-stage-log {

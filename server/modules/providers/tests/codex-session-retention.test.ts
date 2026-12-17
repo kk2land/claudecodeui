@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { afterEach, beforeEach } from 'node:test';
 
-import { CODEX_MAGPIE_WORKER_SESSION_SOURCE, closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { CODEX_MAGPIE_WORKER_SESSION_SOURCE, closeConnection, getConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { codexAppServer } from '@/modules/providers/list/codex/codex-app-server.client.js';
 import { CodexAppServerTransport, codexAppServerTransport } from '@/modules/providers/list/codex/codex-app-server.transport.js';
 import { cleanupExpiredCodexSessions } from '@/modules/providers/list/codex/codex-session-retention.provider.js';
@@ -278,6 +278,43 @@ test('retention keeps unknown rollouts on the ordinary window when the header is
     exec: { deleted: 0, skipped: 0, failed: 0 },
     other: { deleted: 1, skipped: 0, failed: 0 },
   });
+});
+
+test('global exec retention skips the original resident session and rotation-managed history', async (t) => {
+  const pages = [[
+    thread('native-original-resident', 'exec', 4),
+    thread('native-rotated-resident', 'exec', 4),
+    thread('native-ordinary-exec', 'exec', 4),
+  ]];
+  sessionsDb.createAppSession('app-original-resident', 'codex', root, 'Original');
+  sessionsDb.assignProviderSessionId('app-original-resident', 'native-original-resident');
+  sessionsDb.createAppSession('app-rotated-resident', 'codex', root, 'Rotated');
+  sessionsDb.assignProviderSessionId('app-rotated-resident', 'native-rotated-resident');
+  const insertHistory = getConnection().prepare(
+    `INSERT INTO resident_rotation_history (
+       session_id, task_id, provider_session_id, rotated_at, size_bytes,
+       original, retired, reused, updated_at
+     ) VALUES (?, 'resident-rotation-task', ?, ?, 1024, ?, 1, 0, ?)`,
+  );
+  const timestamp = new Date(NOW).toISOString();
+  insertHistory.run('app-original-resident', 'native-original-resident', timestamp, 1, timestamp);
+  insertHistory.run('app-rotated-resident', 'native-rotated-resident', timestamp, 0, timestamp);
+
+  const deleted: string[] = [];
+  t.mock.method(codexAppServerTransport, 'request', async (method: string, params: Record<string, unknown>) => {
+    if (method === 'thread/list') {
+      return { data: params.archived ? [] : pages[0], nextCursor: null };
+    }
+    assert.equal(method, 'thread/delete');
+    deleted.push(String(params.threadId));
+    return {};
+  });
+
+  const result = await cleanupExpiredCodexSessions(NOW, new Set());
+  assert.deepEqual(deleted, ['native-ordinary-exec']);
+  assert.deepEqual(result.exec, { deleted: 1, skipped: 2, failed: 0 });
+  assert.ok(sessionsDb.getSessionById('app-original-resident'));
+  assert.ok(sessionsDb.getSessionById('app-rotated-resident'));
 });
 
 test('a failed or malformed native list never starts a partially collected deletion sweep', async (t) => {

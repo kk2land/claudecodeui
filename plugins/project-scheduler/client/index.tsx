@@ -17,8 +17,10 @@ import { ConfigurationEditor } from "./ConfigurationEditor.js";
 import { ResidentTasks } from "./ResidentTasks.js";
 import { COMMON_TIMEZONES } from "./configurationDraft.js";
 import {
+  DEFAULT_RESIDENT_ROTATION,
   environmentRowsToMap,
   type PublicSchedulerSettings,
+  type ResidentRotationSettings,
   type SchedulerImport,
   type SchedulerProject,
   type SchedulerRun,
@@ -91,8 +93,8 @@ function TokenUsage({ run }: { run: SchedulerRun }) {
 // Stable row identity keeps the focused input mounted while its name changes.
 let envRowSequence = 0;
 type EnvRow = { id: number; name: string; value: string };
-// Settings panes: alert delivery, the shared execution environment, and runtime/log policy.
-type SettingsTab = "alerts" | "environment" | "runtime";
+// Settings panes: alert delivery, resident rotation, shared execution environment, and runtime/log policy.
+type SettingsTab = "alerts" | "resident" | "environment" | "runtime";
 const envRow = (name = "", value = ""): EnvRow => ({
   id: ++envRowSequence,
   name,
@@ -451,6 +453,9 @@ function Scheduler({ host }: { host: SchedulerHost }) {
             api={api}
             host={host}
             projectId={effectiveScope === "current" ? context.project?.name : undefined}
+            rotationGloballyEnabled={
+              (settings?.residentRotation ?? DEFAULT_RESIDENT_ROTATION).enabled
+            }
             onMessage={setMessage}
           />
           <ProjectAlertWarning tasks={visible} onEdit={editProjectAlerts} />
@@ -1290,7 +1295,10 @@ function SettingsPanel({
   onError(message: string): void;
 }) {
   // Settings editing is kept local until save; no stored token is fetched back into an input.
-  const [draft, setDraft] = useState(settings);
+  const [draft, setDraft] = useState<PublicSchedulerSettings>(() => ({
+    ...settings,
+    residentRotation: settings.residentRotation ?? DEFAULT_RESIDENT_ROTATION,
+  }));
   // The execution-environment tab edits the global env map; alerts and runtime keep their forms.
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   // Env rows carry stable ids so renaming a variable does not remount or blur its input.
@@ -1305,6 +1313,12 @@ function SettingsPanel({
     setEnvRows((rows) =>
       rows.map((row) => (row.id === id ? { ...row, ...change } : row)),
     );
+  const rotation = draft.residentRotation ?? DEFAULT_RESIDENT_ROTATION;
+  const updateRotation = (patch: Partial<ResidentRotationSettings>) =>
+    setDraft({
+      ...draft,
+      residentRotation: { ...rotation, ...patch },
+    });
   const save = async (test: boolean) => {
     // Duplicate or invalid names fail here; never let the map silently collapse rows.
     const environment = environmentRowsToMap(envRows);
@@ -1313,14 +1327,24 @@ function SettingsPanel({
       setTab("environment");
       return;
     }
+    const rotationError = rotationSettingsError(rotation);
+    if (rotationError) {
+      onError(rotationError);
+      setTab("resident");
+      return;
+    }
     setBusy(true);
     try {
       const value = await api.saveSettings({
         ...draft,
         env: environment.env,
         telegram: { ...draft.telegram, botToken: token },
+        residentRotation: rotation,
       });
-      setDraft(value);
+      setDraft({
+        ...value,
+        residentRotation: value.residentRotation ?? rotation,
+      });
       setEnvRows(envRowsFrom(value.env));
       setToken("");
       onSave(value);
@@ -1352,6 +1376,12 @@ function SettingsPanel({
           onClick={() => setTab("alerts")}
         >
           告警渠道
+        </button>
+        <button
+          aria-pressed={tab === "resident"}
+          onClick={() => setTab("resident")}
+        >
+          常驻会话
         </button>
         <button
           aria-pressed={tab === "environment"}
@@ -1431,6 +1461,100 @@ function SettingsPanel({
           </p>
         </div>
       ) : null}
+      {tab === "resident" && (
+        <div className="cron-form cron-form-grid">
+          <h3 className="cron-wide">常驻会话轮换</h3>
+          <label className="cron-checkbox cron-wide">
+            <input
+              type="checkbox"
+              checked={rotation.enabled}
+              onChange={(event) =>
+                updateRotation({ enabled: event.target.checked })
+              }
+            />
+            启用常驻会话自动轮换
+          </label>
+          <p className="cron-wide">
+            只有全局开关和任务开关同时开启时才会自动轮换。关闭全局开关后所有任务暂停轮换，每个任务自己的开关仍会保留，恢复全局后继续生效。
+          </p>
+          <p className="cron-wide">
+            会话达到大小或时长任一阈值后，会等待当前任务安全交接再轮换。
+          </p>
+          <label>
+            单会话轮换阈值（MB）
+            <input
+              type="number"
+              min="1"
+              max="102400"
+              step="1"
+              value={rotation.maxSizeMB}
+              onChange={(event) =>
+                updateRotation({ maxSizeMB: Number(event.target.value) })
+              }
+            />
+            <small>达到此大小后等待安全交接再轮换，范围 1–102400 MB。</small>
+          </label>
+          <label>
+            轮换时长阈值（小时）
+            <input
+              type="number"
+              min="1"
+              max="8760"
+              step="1"
+              value={rotation.maxAgeHours}
+              onChange={(event) =>
+                updateRotation({ maxAgeHours: Number(event.target.value) })
+              }
+            />
+            <small>达到此会话时长后等待安全交接再轮换，范围 1–8760 小时。</small>
+          </label>
+          <label>
+            轮换历史保留（天）
+            <input
+              type="number"
+              min="1"
+              max="3650"
+              step="1"
+              value={rotation.historyDays}
+              onChange={(event) =>
+                updateRotation({ historyDays: Number(event.target.value) })
+              }
+            />
+            <small>范围 1–3650 天。</small>
+          </label>
+          <label>
+            轮换历史容量上限（MB）
+            <input
+              type="number"
+              min="1"
+              max="1048576"
+              step="1"
+              value={rotation.historyMaxMB}
+              onChange={(event) =>
+                updateRotation({ historyMaxMB: Number(event.target.value) })
+              }
+            />
+            <small>范围 1–1048576 MB。</small>
+          </label>
+          <label>
+            独立记忆上限（KB）
+            <input
+              type="number"
+              min="1"
+              max="128"
+              step="1"
+              value={rotation.memoryKB}
+              onChange={(event) =>
+                updateRotation({ memoryKB: Number(event.target.value) })
+              }
+            />
+            <small>轮换时写入的独立记忆上限，范围 1–128 KB。</small>
+          </label>
+          <p className="cron-wide cron-rotation-warning">
+            缩短轮换历史保留天数或降低容量上限后，超出限制的已退役且未再使用的系统轮换会话会被永久清理且不可恢复。自动清理按各任务的容量/天数执行，只删除系统轮换生成的历史会话；原始前台会话永久排除在本策略之外。
+          </p>
+        </div>
+      )}
       {tab === "runtime" && (
         <div className="cron-form cron-form-grid">
           <label>
@@ -1598,6 +1722,24 @@ function SettingsPanel({
       </footer>
     </>
   );
+}
+
+/** Returns the first invalid resident-rotation value in user-facing language. */
+function rotationSettingsError(
+  value: ResidentRotationSettings,
+): string | null {
+  const limits: Array<[number, string, number]> = [
+    [value.maxSizeMB, "单会话轮换阈值（MB）", 102400],
+    [value.maxAgeHours, "轮换时长阈值（小时）", 8760],
+    [value.historyDays, "轮换历史保留（天）", 3650],
+    [value.historyMaxMB, "轮换历史容量上限（MB）", 1048576],
+    [value.memoryKB, "独立记忆上限（KB）", 128],
+  ];
+  for (const [current, label, max] of limits) {
+    if (!Number.isInteger(current) || current < 1 || current > max)
+      return label + "必须是 1 到 " + max + " 之间的整数";
+  }
+  return null;
 }
 
 /** CloudCLI loads this module through the standard plugin mount contract. */

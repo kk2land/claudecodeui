@@ -30,6 +30,14 @@ export { isRetiredSessionProvider } from '@/modules/database/repositories/sessio
 // rows; the sessions repository reads the same table for deletion protection
 // and list visibility.
 export { residentBindingsDb } from '@/modules/database/repositories/resident-bindings.db.js';
+// residentRotationDb: used by the project-scheduler host for persisted rotation
+// handoffs/history and by the sessions repository for protection and visibility.
+export { residentRotationDb } from '@/modules/database/repositories/resident-rotation.db.js';
+export type {
+  ResidentRotationHandoffRecord,
+  ResidentRotationHandoffStatus,
+  ResidentRotationHistoryRecord,
+} from '@/modules/database/repositories/resident-rotation.db.js';
 // stageLogsDb: used only by the project-scheduler host module's stage log service.
 export { stageLogsDb } from '@/modules/database/repositories/stage-logs.db.js';
 // scheduledTaskSessionsDb: the project-scheduler host module binds scheduled prompt-task

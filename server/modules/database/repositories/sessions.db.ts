@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { getConnection } from '@/modules/database/connection.js';
 import { projectsDb } from '@/modules/database/repositories/projects.db.js';
 import { residentBindingsDb } from '@/modules/database/repositories/resident-bindings.db.js';
+import { residentRotationDb } from '@/modules/database/repositories/resident-rotation.db.js';
 import { scheduledTaskSessionsDb } from '@/modules/database/repositories/scheduled-task-sessions.db.js';
 import { sessionRuntimeDb } from '@/modules/database/repositories/session-runtime.db.js';
 import { normalizeProjectPath } from '@/shared/index.js';
@@ -119,8 +120,27 @@ function visibleSessionsSql(alias: string = 'sessions'): string {
     .map((source) => `'${source}'`)
     .join(', ');
   const codexSourceVisibility = ` AND NOT (${alias}.provider = 'codex'
-        AND COALESCE(${alias}.session_source, '') IN (${hiddenSources}))`;
+        AND COALESCE(${alias}.session_source, '') IN (${hiddenSources})
+        AND NOT (
+          ${alias}.session_source = '${CODEX_EXEC_SESSION_SOURCE}'
+          AND EXISTS (
+            SELECT 1 FROM resident_bindings resident_sdk
+            WHERE resident_sdk.session_id = ${alias}.session_id
+              AND resident_sdk.provider = 'codex'
+              AND resident_sdk.visible = 1
+              AND resident_sdk.runtime = 'sdk'
+          )
+        ))`;
 
+  return `${retiredProviderSql(alias)}${codexSourceVisibility}${residentVisibilitySql(alias)}`;
+}
+
+/**
+ * SQL predicate for sessions hidden by resident bindings or rotation state.
+ * Exported for `session-pins.db.ts`, which reuses the resident rules while
+ * preserving its existing Codex exec pin behavior.
+ */
+export function residentVisibilitySql(alias: string = 'sessions'): string {
   // A resident task may be hidden from the foreground lists without being
   // archived: the binding's own `visible` flag is the only source of that
   // state, and it applies to every list, count and search candidate. Looking a
@@ -130,7 +150,23 @@ function visibleSessionsSql(alias: string = 'sessions'): string {
       WHERE resident.session_id = ${alias}.session_id AND resident.visible = 0
     )`;
 
-  return `${retiredProviderSql(alias)}${codexSourceVisibility}${residentVisibility}`;
+  // A rotation candidate is not user-facing until its switch commits, and a
+  // retired generation is reachable through task history instead of the
+  // sidebar. Reusing a retired session clears `retired`, restoring visibility.
+  const rotationVisibility = ` AND NOT EXISTS (
+      SELECT 1 FROM resident_rotation_handoffs handoff
+      WHERE handoff.candidate_session_id = ${alias}.session_id
+    ) AND NOT EXISTS (
+      SELECT 1 FROM resident_rotation_handoffs handoff
+      JOIN sessions candidate ON candidate.session_id = handoff.candidate_session_id
+      WHERE candidate.provider_session_id IS NOT NULL
+        AND candidate.provider_session_id = ${alias}.provider_session_id
+    ) AND NOT EXISTS (
+      SELECT 1 FROM resident_rotation_history history
+      WHERE history.session_id = ${alias}.session_id AND history.retired = 1
+    )`;
+
+  return `${residentVisibility}${rotationVisibility}`;
 }
 
 const SQLITE_UTC_TIMESTAMP_REGEX = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
@@ -185,12 +221,14 @@ function normalizeProjectPathForProvider(provider: string, projectPath: string):
  */
 function isSessionOwned(sessionId: string): boolean {
   return residentBindingsDb.isSessionProtected(sessionId)
+    || residentRotationDb.isSessionProtected(sessionId)
     || scheduledTaskSessionsDb.isSessionProtected(sessionId);
 }
 
 /** Native-id form of `isSessionOwned`, for retention walking provider ids. */
 function isProviderSessionOwned(provider: string, providerSessionId: string): boolean {
   return residentBindingsDb.isProviderSessionProtected(provider, providerSessionId)
+    || residentRotationDb.isProviderSessionProtected(provider, providerSessionId)
     || scheduledTaskSessionsDb.isProviderSessionProtected(provider, providerSessionId);
 }
 
@@ -365,7 +403,8 @@ export const sessionsDb = {
     db.transaction(() => preservePinsOnReplacement(input.providerSessionId, input.sessionId, () => {
       db.prepare(`DELETE FROM sessions WHERE (session_id = ? OR provider_session_id = ?) AND session_id <> ? AND provider = ?
         AND session_id NOT IN (SELECT session_id FROM resident_bindings)
-        AND session_id NOT IN (SELECT session_id FROM scheduled_task_sessions)`)
+        AND session_id NOT IN (SELECT session_id FROM scheduled_task_sessions)
+        AND session_id NOT IN (SELECT session_id FROM resident_rotation_history)`)
         .run(input.providerSessionId, input.providerSessionId, input.sessionId, input.provider);
       db.prepare(
         `INSERT INTO sessions (session_id, provider, provider_session_id, custom_name, project_path, jsonl_path, model, effort, permission_mode, forked_from_session_id, isArchived, created_at, updated_at)
@@ -468,7 +507,8 @@ export const sessionsDb = {
       db.prepare(`DELETE FROM sessions WHERE (session_id = ? OR provider_session_id = ?) AND session_id <> ?
         AND provider = (SELECT provider FROM sessions WHERE session_id = ?)
         AND session_id NOT IN (SELECT session_id FROM resident_bindings)
-        AND session_id NOT IN (SELECT session_id FROM scheduled_task_sessions)`)
+        AND session_id NOT IN (SELECT session_id FROM scheduled_task_sessions)
+        AND session_id NOT IN (SELECT session_id FROM resident_rotation_history)`)
         .run(input.providerSessionId, input.providerSessionId, sessionId, sessionId);
       db.prepare(
         `UPDATE sessions SET
@@ -810,14 +850,34 @@ export const sessionsDb = {
     if (RETIRED_SESSION_PROVIDERS.includes(row.provider)) {
       return false;
     }
-    if (residentBindingsDb.isSessionHidden(row.session_id)) {
+    const resident = residentBindingsDb.getBySessionId(row.session_id);
+    if (resident && !resident.visible) {
       return false;
     }
-    return !(
-      row.provider === 'codex'
+    if (residentRotationDb.isSessionHidden(row.session_id)) {
+      return false;
+    }
+    const hiddenCodexSource = row.provider === 'codex'
       && row.session_source !== null
-      && hiddenCodexSessionSources().includes(row.session_source)
-    );
+      && hiddenCodexSessionSources().includes(row.session_source);
+    if (!hiddenCodexSource) {
+      return true;
+    }
+    return row.provider === 'codex'
+      && row.session_source === CODEX_EXEC_SESSION_SOURCE
+      && resident?.provider === 'codex'
+      && resident.visible
+      && resident.runtime === 'sdk';
+  },
+
+  /**
+   * True when a resident binding or rotation state hides the session.
+   * Providers uses this to extend pin rules without changing ordinary exec
+   * visibility.
+   */
+  isSessionResidentHidden(sessionId: string): boolean {
+    return residentBindingsDb.isSessionHidden(sessionId)
+      || residentRotationDb.isSessionHidden(sessionId);
   },
 
   /**
@@ -1098,7 +1158,8 @@ export const sessionsDb = {
     db.prepare(
       `DELETE FROM sessions WHERE project_path = ?
          AND session_id NOT IN (SELECT session_id FROM resident_bindings)
-         AND session_id NOT IN (SELECT session_id FROM scheduled_task_sessions)`
+         AND session_id NOT IN (SELECT session_id FROM scheduled_task_sessions)
+         AND session_id NOT IN (SELECT session_id FROM resident_rotation_history)`
     ).run(normalizedProjectPath);
   },
 
@@ -1134,6 +1195,46 @@ export const sessionsDb = {
     }
     const db = getConnection();
     return db.prepare('DELETE FROM sessions WHERE session_id = ?').run(sessionId).changes > 0;
+  },
+
+  /**
+   * Removes the index row of one rotation-generated generation after the host
+   * already deleted its native Codex thread. The rotation history row must
+   * still prove it is retired, non-original and non-reused, and no binding may
+   * have claimed the session meanwhile. The history row is removed in the same
+   * transaction so global retention only resumes once the cleanup succeeded.
+   */
+  deleteRetiredRotationSession(sessionId: string, providerSessionId: string): boolean {
+    const db = getConnection();
+    return db.transaction(() => {
+      const history = residentRotationDb.getHistoryBySession(sessionId);
+      if (
+        !history
+        || history.original
+        || history.reused
+        || !history.retired
+        || history.providerSessionId !== providerSessionId
+      ) {
+        return false;
+      }
+      if (
+        residentBindingsDb.isSessionProtected(sessionId)
+        || residentBindingsDb.isProviderSessionProtected('codex', providerSessionId)
+        || scheduledTaskSessionsDb.isSessionProtected(sessionId)
+        || scheduledTaskSessionsDb.isProviderSessionProtected('codex', providerSessionId)
+      ) {
+        return false;
+      }
+      const row = db
+        .prepare('SELECT provider_session_id FROM sessions WHERE session_id = ?')
+        .get(sessionId) as { provider_session_id: string | null } | undefined;
+      if (row && row.provider_session_id !== providerSessionId) {
+        return false;
+      }
+      if (row) db.prepare('DELETE FROM sessions WHERE session_id = ?').run(sessionId);
+      db.prepare('DELETE FROM resident_rotation_history WHERE session_id = ?').run(sessionId);
+      return true;
+    })();
   },
 
   /** Used by the OpenCode synchronizer to remove indexed child sessions by their native id. */

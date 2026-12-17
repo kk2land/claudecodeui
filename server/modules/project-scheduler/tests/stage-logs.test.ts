@@ -207,6 +207,62 @@ test('MCP tokens bind the real session/provider/project and are reused per runti
   });
 });
 
+test('rotation handoff memory never enters generic stage logs, including rejected submissions', async () => {
+  await withDatabase(async (root) => {
+    bind();
+    const logs = createStageLogService();
+    const seen: Array<Record<string, unknown> | undefined> = [];
+    const mcp = createStageLogMcpService({
+      logs,
+      resolveMcpUrl: () => 'http://127.0.0.1:9/api/scheduler-mcp',
+      isEnabled: () => true,
+      onStageLog: (_sessionId, input) => {
+        seen.push(input.data);
+        return { pending: true, accepted: false, error: 'oversized' };
+      },
+    });
+    const prepared = await mcp.prepareSession({
+      sessionId: SESSION,
+      projectPath: root,
+      provider: 'codex',
+    });
+    assert.ok(prepared);
+    const owner = mcp.authorize(prepared!.headers.Authorization);
+    assert.ok(owner);
+
+    const secret = 'private-handoff-memory';
+    const handoffData = {
+      goal: secret,
+      progress: 'p',
+      nextStep: 'n',
+      rules: '',
+      processedCursor: '',
+    };
+    const rejected = mcp.record(owner!, {
+      content: 'handoff rejected as oversized',
+      status: 'rotation_handoff',
+      phase: 'rotation',
+      data: handoffData,
+    });
+    assert.deepEqual(seen, [handoffData], 'rotation handler still receives the payload');
+    assert.equal(rejected.recorded, true);
+    if (rejected.recorded) {
+      assert.equal(rejected.log.content, 'handoff rejected as oversized');
+      assert.equal(rejected.log.status, 'rotation_handoff');
+      assert.equal(rejected.log.phase, 'rotation');
+      assert.equal(rejected.log.data, undefined);
+    }
+    const listed = logs.list({ taskId: TASK }).logs;
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].data, undefined);
+    assert.equal(JSON.stringify(listed).includes(secret), false);
+
+    // Non-handoff logs keep their structured data unchanged.
+    mcp.record(owner!, { content: 'ordinary', status: 'ok', data: { step: 1 } });
+    assert.deepEqual(logs.list({ taskId: TASK }).logs[0].data, { step: 1 });
+  });
+});
+
 test('a real MCP client lists the default rules, records only after adoption, and cannot forge identity', async () => {
   await withDatabase(async (root) => {
     // A second resident task exists to prove a forged taskId cannot redirect a write.
@@ -281,6 +337,10 @@ test('a real MCP client lists the default rules, records only after adoption, an
       const description = tools.tools[0]?.description ?? '';
       assert.match(description, /not_resident/);
       assert.match(description, /阶段/);
+      assert.match(
+        description,
+        /rotation_handoff.*\{goal, progress, nextStep, rules, processedCursor\}.*goal、progress、nextStep 非空.*rules 与 processedCursor 可为空字符串/,
+      );
 
       const call = async (args: Record<string, unknown>) => {
         const result = await client.callTool({ name: 'stage_log', arguments: args }) as {

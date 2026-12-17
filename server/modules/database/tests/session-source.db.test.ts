@@ -9,6 +9,8 @@ import {
   closeConnection,
   getConnection,
   initializeDatabase,
+  residentBindingsDb,
+  residentRotationDb,
   sessionRuntimeDb,
   sessionsDb,
 } from '@/modules/database/index.js';
@@ -251,6 +253,108 @@ test('Magpie Worker source stays hidden in every SQL list across runtime modes w
       assert.deepEqual(sessionsDb.getArchivedSessions(), []);
       assert.equal(sessionsDb.isSessionVisibleToUser(sessionsDb.getSessionById('codex-worker')!), false);
       assert.equal(sessionsDb.isSessionVisibleToUser(sessionsDb.getSessionById('codex-exec')!), true);
+    });
+  } finally {
+    if (previousRuntime === undefined) delete process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+    else process.env.CLOUDCLI_CODEX_RUNTIME_MODE = previousRuntime;
+  }
+});
+
+test('default app-server mode exposes only explicitly visible SDK resident exec sessions', { concurrency: false }, async () => {
+  const previousRuntime = process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+  delete process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+  const root = '/workspace/sdk-resident-source';
+
+  const bindResident = (
+    taskId: string,
+    sessionId: string,
+    options: { provider?: string; visible: boolean; runtime: 'app-server' | 'sdk' },
+  ): void => {
+    residentBindingsDb.insert({
+      taskId,
+      sessionId,
+      projectId: '',
+      name: sessionId,
+      provider: options.provider ?? 'codex',
+      providerSessionId: `native-${sessionId}`,
+      enabled: true,
+      visible: options.visible,
+      status: 'stopped',
+      executionId: null,
+      stopCause: null,
+      terminal: null,
+      permissionMode: null,
+      sandboxMode: null,
+      model: null,
+      effort: null,
+      runtime: options.runtime,
+    });
+  };
+
+  try {
+    await withIsolatedDatabase(() => {
+      sessionsDb.createSession('ordinary-app-server', 'codex', root, 'Ordinary', undefined, '2026-07-01T16:00:00Z', '/tmp/ordinary.jsonl', 'vscode');
+      sessionsDb.createSession('sdk-visible', 'codex', root, 'SDK visible', undefined, '2026-07-01T15:00:00Z', '/tmp/sdk-visible.jsonl', 'exec');
+      sessionsDb.createSession('sdk-hidden', 'codex', root, 'SDK hidden', undefined, '2026-07-01T14:00:00Z', '/tmp/sdk-hidden.jsonl', 'exec');
+      sessionsDb.createSession('app-server-visible', 'codex', root, 'App server exec', undefined, '2026-07-01T13:00:00Z', '/tmp/app-server-exec.jsonl', 'exec');
+      sessionsDb.createSession('plain-exec', 'codex', root, 'Plain exec', undefined, '2026-07-01T12:00:00Z', '/tmp/plain-exec.jsonl', 'exec');
+      sessionsDb.createSession('worker-bound', 'codex', root, 'Worker bound', undefined, '2026-07-01T11:00:00Z', '/tmp/worker-bound.jsonl', CODEX_MAGPIE_WORKER_SESSION_SOURCE);
+      sessionsDb.createSession('dsh-sdk', 'dsh', root, 'DSH SDK', undefined, '2026-07-01T10:00:00Z', '/tmp/dsh-sdk.jsonl', 'exec');
+      sessionsDb.createSession('rotation-candidate', 'codex', root, 'Candidate', undefined, '2026-07-01T09:00:00Z', '/tmp/candidate.jsonl', 'exec');
+
+      bindResident('task-sdk-visible', 'sdk-visible', { visible: true, runtime: 'sdk' });
+      bindResident('task-sdk-hidden', 'sdk-hidden', { visible: false, runtime: 'sdk' });
+      bindResident('task-app-server', 'app-server-visible', { visible: true, runtime: 'app-server' });
+      bindResident('task-worker', 'worker-bound', { visible: true, runtime: 'sdk' });
+      bindResident('task-dsh', 'dsh-sdk', { provider: 'dsh', visible: true, runtime: 'sdk' });
+      bindResident('task-candidate', 'rotation-candidate', { visible: true, runtime: 'sdk' });
+      residentRotationDb.createHandoff({
+        taskId: 'task-candidate',
+        generation: 0,
+        sessionId: 'ordinary-app-server',
+        providerSessionId: 'native-origin',
+        executionId: 'exec-origin',
+        requestedAt: '2026-07-01T08:00:00Z',
+      });
+      residentRotationDb.updateHandoff('task-candidate', {
+        candidateSessionId: 'rotation-candidate',
+        candidateExecutionId: 'exec-candidate',
+      });
+
+      const visibleIds = ['ordinary-app-server', 'sdk-visible'];
+      const expectedVisibility = new Map([
+        ['ordinary-app-server', true],
+        ['sdk-visible', true],
+        ['sdk-hidden', false],
+        ['app-server-visible', false],
+        ['plain-exec', false],
+        ['worker-bound', false],
+        ['dsh-sdk', false],
+        ['rotation-candidate', false],
+      ]);
+      assert.deepEqual(sessionsDb.getAllSessions().map((row) => row.session_id).sort(), visibleIds);
+      assert.equal(sessionsDb.getRecentSessionsPage(10, 0).total, visibleIds.length);
+      assert.equal(sessionsDb.countSessionsByProjectPath(root), visibleIds.length);
+      for (const [sessionId, expected] of expectedVisibility) {
+        assert.equal(
+          sessionsDb.isSessionVisibleToUser(sessionsDb.getSessionById(sessionId)!),
+          expected,
+          sessionId,
+        );
+      }
+
+      process.env.CLOUDCLI_CODEX_RUNTIME_MODE = 'sdk';
+      assert.deepEqual(
+        sessionsDb.getAllSessions().map((row) => row.session_id).sort(),
+        ['app-server-visible', 'ordinary-app-server', 'plain-exec', 'sdk-visible'],
+      );
+      for (const sessionId of ['sdk-hidden', 'worker-bound', 'dsh-sdk', 'rotation-candidate']) {
+        assert.equal(
+          sessionsDb.isSessionVisibleToUser(sessionsDb.getSessionById(sessionId)!),
+          false,
+          sessionId,
+        );
+      }
     });
   } finally {
     if (previousRuntime === undefined) delete process.env.CLOUDCLI_CODEX_RUNTIME_MODE;

@@ -13,9 +13,11 @@ import { ResidentTasks } from "../server/resident.js";
 import { SchedulerStore } from "../server/store.js";
 import { TelegramNotifier } from "../server/telegram.js";
 import { defaultSettings } from "../server/configuration.js";
+import { DEFAULT_RESIDENT_ROTATION } from "../shared/contracts.js";
 import type {
   ResidentBindingView,
   ResidentIpcRequest,
+  ResidentRotationDetail,
   StageLogEntry,
   ResidentTerminal,
   SchedulerRun,
@@ -69,12 +71,34 @@ function terminal(overrides: Partial<ResidentTerminal> = {}): ResidentTerminal {
 }
 
 /** Real client over a scripted in-process host, so correlation bugs are exercised for real. */
-function fakeHost(t: TestContext) {
+function fakeHost(
+  t: TestContext,
+  options: { configureFailure?: boolean } = {},
+) {
   const sent: ResidentIpcRequest[] = [];
   let listener: ((message: unknown) => void) | undefined;
   const transport: ResidentHostTransport = {
     send(message) {
       sent.push(message);
+      if (message.action === "configureRotation") {
+        listener?.(
+          options.configureFailure
+            ? {
+                channel: CHANNEL,
+                id: message.id,
+                kind: "response",
+                ok: false,
+                error: { code: "invalid_request", message: "宿主暂不支持轮换设置" },
+              }
+            : {
+                channel: CHANNEL,
+                id: message.id,
+                kind: "response",
+                ok: true,
+                value: { configured: true },
+              },
+        );
+      }
       return true;
     },
     subscribe(next) {
@@ -260,7 +284,7 @@ test("IPC boundary accepts only well-formed resident envelopes", () => {
 
 function service(
   t: TestContext,
-  options: { telegram?: boolean } = {},
+  options: { telegram?: boolean; configureFailure?: boolean } = {},
 ) {
   const { store } = fixture(t);
   if (options.telegram) {
@@ -270,7 +294,7 @@ function service(
     };
     store.saveSettings(settings);
   }
-  const host = fakeHost(t);
+  const host = fakeHost(t, { configureFailure: options.configureFailure });
   let flushes = 0;
   const resident = new ResidentTasks(
     store,
@@ -525,6 +549,130 @@ test("silent terminals never queue an alert and not materialised bindings are ig
   host.fail(host.sent.at(-1)!, "not_found", "任务不存在");
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(store.resident.task("task-9")?.lastProcessedTerminalId, "terminal-9");
+});
+
+test("rotation policy is pushed on ready, reconnect sync and settings saves without blocking on host failure", async (t) => {
+  const { store, host, resident } = service(t, { configureFailure: true });
+  const policy = { ...DEFAULT_RESIDENT_ROTATION, maxSizeMB: 80, memoryKB: 32 };
+  store.saveSettings({ ...store.settings(), residentRotation: policy });
+  const ready = resident.ready();
+  const status = host.sent.at(-1)!;
+  assert.equal(status.action, "status");
+  host.respond(status, { bindings: [] });
+  // A refusing host is logged, not fatal: startup reconciliation still completes.
+  await ready;
+  const configure = host.sent.at(-1)!;
+  assert.equal(configure.action, "configureRotation");
+  assert.deepEqual(configure.payload, { settings: policy });
+
+  // Host reconnects resend the stored policy.
+  host.emit("sync", { bindings: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(host.sent.at(-1)!.action, "configureRotation");
+
+  // Saving settings sends the updated policy immediately; a success resolves cleanly.
+  const { store: okStore, host: okHost, resident: okResident } = service(t);
+  const updated = { ...DEFAULT_RESIDENT_ROTATION, enabled: false, historyDays: 14 };
+  okStore.saveSettings({ ...okStore.settings(), residentRotation: updated });
+  await okResident.syncRotationSettings();
+  assert.equal(okHost.sent.at(-1)!.action, "configureRotation");
+  assert.deepEqual(okHost.sent.at(-1)!.payload, { settings: updated });
+  assert.deepEqual(okStore.settings().residentRotation, updated);
+});
+
+test("rotation controls update metadata sessionId while preserving terminal history", async (t) => {
+  const { store, host, resident } = service(t);
+  store.resident.ensureTask({
+    taskId: "task-1",
+    sessionId: "session-1",
+    notify: false,
+    lastProcessedTerminalId: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+  const oldRun: SchedulerRun = {
+    id: "terminal-old",
+    projectId: "p1",
+    projectName: "project",
+    taskId: "task-1",
+    taskName: "原会话标题",
+    status: "success",
+    trigger: "resident",
+    scheduledAt: "2026-01-01T01:00:00.000Z",
+    startedAt: "2026-01-01T01:00:00.000Z",
+    endedAt: "2026-01-01T01:00:00.000Z",
+    exitCode: null,
+    reason: null,
+    workerPid: null,
+    alertStatus: "none",
+    alertError: null,
+    alertAttempts: 0,
+    source: "resident",
+    residentTaskId: "task-1",
+    sessionId: "session-1",
+    executionId: "exec-old",
+  };
+  store.resident.recordTerminal(oldRun);
+
+  const updating = resident.update("task-1", { rotationEnabled: true });
+  const request = host.sent.at(-1)!;
+  assert.equal(request.action, "setRotation");
+  assert.deepEqual(request.payload, { taskId: "task-1", enabled: true });
+  host.respond(request, {
+    binding: binding({
+      sessionId: "session-2",
+      rotationEnabled: true,
+      rotationCount: 1,
+      rotationError: null,
+    }),
+  });
+  const row = await updating;
+  assert.equal(row.rotationEnabled, true);
+  assert.equal(row.rotationCount, 1);
+  assert.equal(row.rotationError, null);
+  assert.equal(row.sessionId, "session-2");
+  const meta = store.resident.task("task-1")!;
+  assert.equal(meta.sessionId, "session-2");
+  assert.equal(meta.notify, false);
+  assert.equal(meta.lastProcessedTerminalId, "terminal-old");
+  const runs = store.resident.runs("task-1");
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].id, "terminal-old");
+  assert.equal(runs[0].sessionId, "session-1");
+
+  const detailRequest = resident.rotationDetail("task-1");
+  const forwarded = host.sent.at(-1)!;
+  assert.equal(forwarded.action, "rotationDetail");
+  assert.deepEqual(forwarded.payload, { taskId: "task-1" });
+  const detail: ResidentRotationDetail = {
+    memory: "12 MB",
+    history: [
+      {
+        sessionId: "session-1",
+        rotatedAt: "2026-01-01T02:00:00.000Z",
+        sizeBytes: 4096,
+        original: true,
+      },
+    ],
+  };
+  host.respond(forwarded, detail);
+  assert.deepEqual(await detailRequest, detail);
+
+  // A reconnect snapshot carrying an already-recorded old terminal must not revert the new id.
+  host.emit("sync", {
+    bindings: [
+      binding({
+        sessionId: "session-3",
+        rotationEnabled: true,
+        rotationCount: 2,
+        rotationError: "上次轮换失败",
+        terminal: terminal({ id: "terminal-old", sessionId: "session-1" }),
+      }),
+    ],
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(store.resident.task("task-1")?.sessionId, "session-3");
+  assert.equal(store.resident.runs("task-1").length, 1);
+  assert.equal(store.resident.runs("task-1")[0].sessionId, "session-1");
 });
 
 test("Telegram text distinguishes resident finishes from scheduled failures", async () => {

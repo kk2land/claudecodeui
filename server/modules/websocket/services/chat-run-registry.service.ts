@@ -122,6 +122,15 @@ function snapshotReplayKey(message: NormalizedMessage): string | null {
 const runs = new Map<string, ChatRun>();
 
 /**
+ * Sessions whose rotation history is being deleted right now. The cleanup
+ * holds one token per session from its final eligibility check through the
+ * native delete and index-row cleanup; every send entry consults it so no new
+ * turn or queue entry can win that window. Process-local by design: a restart
+ * abandons the cleanup too.
+ */
+const historyCleanups = new Map<string, symbol>();
+
+/**
  * Listeners notified once when a run receives its terminal `complete`.
  *
  * The only consumer is the composition-injected scheduled-messages dispatcher,
@@ -503,6 +512,28 @@ export const chatRunRegistry = {
   },
 
   /**
+   * Marks one session as owned by rotation-history cleanup and returns the
+   * idempotent release the cleanup runs in its `finally`. Used only by the
+   * project-scheduler module's rotation history cleanup.
+   */
+  beginHistoryCleanup(appSessionId: string): () => void {
+    const token = Symbol(appSessionId);
+    historyCleanups.set(appSessionId, token);
+    return () => {
+      if (historyCleanups.get(appSessionId) === token) historyCleanups.delete(appSessionId);
+    };
+  },
+
+  /**
+   * True while a rotation-history cleanup owns this session's delete window.
+   * Consulted by the WebSocket, Codex control, detached-turn and queue entry
+   * points before they reserve a run or persist a queued message.
+   */
+  isHistoryCleaning(appSessionId: string): boolean {
+    return historyCleanups.has(appSessionId);
+  },
+
+  /**
    * True while the session's current run belongs to a scheduled prompt CLI process.
    * Generic write paths consult it so a scheduled message cannot interrupt a run
    * the host does not own, and generic completion skips it below.
@@ -628,5 +659,6 @@ export const chatRunRegistry = {
    */
   clearAll(): void {
     runs.clear();
+    historyCleanups.clear();
   },
 };

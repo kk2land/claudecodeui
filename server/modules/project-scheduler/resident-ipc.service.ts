@@ -24,6 +24,9 @@ const ACTIONS = new Set([
   'status',
   'setEnabled',
   'setVisible',
+  'configureRotation',
+  'setRotation',
+  'rotationDetail',
   'stop',
   'continue',
   'remove',
@@ -41,6 +44,7 @@ const ERROR_CODES = new Set<ResidentError['code']>([
   'not_running',
   'session_unavailable',
   'active_execution',
+  'rotation_mcp_unavailable',
   'stop_failed',
   'continue_failed',
 ]);

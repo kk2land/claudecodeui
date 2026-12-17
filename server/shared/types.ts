@@ -418,6 +418,7 @@ export type SideQuestionEvent = {
   phase: 'started' | 'delta' | 'done' | 'error' | 'dismissed';
   text?: string;                // delta only: the next piece of the answer
   error?: string;               // error only
+  code?: string;                // error only, when the server has a typed refusal
   sideQuestion?: SideQuestion;  // started, done, and error when a row exists: the whole row
   timestamp: string;            // ISO, when the server sent it
 };
@@ -1217,6 +1218,11 @@ export type CodexSessionState = {
    * that have no Worker tools.
    */
   workerEnabled?: boolean;
+  /**
+   * Whether the loaded app-server thread accepted the temporary
+   * `cloudcli_scheduler` MCP config that exposes `stage_log`.
+   */
+  stageLogEnabled?: boolean;
   /** Explicit selection for this session's next turn, including already queued input. */
   modelSelection?: CodexModelSelection;
   /** Actual loaded thread configuration; absent until start/resume succeeds. */
@@ -2496,6 +2502,8 @@ export type ChatRunDispatch = {
   model: string | null;
   effort: string | null;
   runtimeMode: string | null;
+  /** Effective dispatch directory when it differs from the session's project path. */
+  cwd?: string | null;
 };
 
 /**
@@ -2552,6 +2560,34 @@ export type ResidentContinueAdmission =
       settled: Promise<{ started: boolean; error: string | null }>;
     }
   | { accepted: false; reason: 'already_running' | 'unavailable'; error: string };
+
+/**
+ * Admission of one trusted rotation turn in a freshly allocated app session.
+ * The run slot is reserved before the first await; the host observes native
+ * input acceptance through its callback and never waits for `settled` before
+ * switching the binding.
+ */
+export type ResidentRotationAdmission =
+  | {
+      accepted: true;
+      executionId: string;
+      settled: Promise<{ started: boolean; error: string | null; deliveryUnknown?: boolean }>;
+    }
+  | { accepted: false; reason: 'unavailable'; error: string };
+
+/**
+ * Fixed rejection code for sending new input to a session whose rotation
+ * history cleanup owns the delete window. Shared by the WebSocket protocol,
+ * Codex controls and the User queue endpoints so clients can key on one code.
+ */
+export const RESIDENT_HISTORY_CLEANING_CODE = 'RESIDENT_HISTORY_CLEANING';
+
+/**
+ * Fixed user-facing refusal for a message sent while its history session is
+ * being cleaned. The history cleanup and every send entry use this exact text
+ * so the UI never has to guess whether a draft should be kept.
+ */
+export const RESIDENT_HISTORY_CLEANING_MESSAGE = '这条历史会话正在清理，消息未发送。请切换到当前会话，或稍后重试。';
 
 // ---------------------------
 
@@ -2811,6 +2847,8 @@ export type {
   ResidentIpcSuccessResponse,
   ResidentProvider,
   ResidentRemoveResult,
+  ResidentRotationDetail,
+  ResidentRotationSettings,
   ResidentRuntimeSnapshot,
   ResidentSessionInfo,
   ResidentStopCause,
@@ -2820,6 +2858,7 @@ export type {
 } from '../../plugins/project-scheduler/shared/contracts.js';
 
 export {
+  DEFAULT_RESIDENT_ROTATION,
   STAGE_LOG_DEFAULT_LIMIT,
   STAGE_LOG_MAX_LIMIT,
 } from '../../plugins/project-scheduler/shared/contracts.js';

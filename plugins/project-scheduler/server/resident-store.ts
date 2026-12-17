@@ -75,6 +75,15 @@ export class ResidentStore {
   deleteTask(taskId: string): void {
     this.db.prepare("DELETE FROM resident_tasks WHERE task_id=?").run(taskId);
   }
+  /**
+   * Follows the host's current session after rotation without touching notify or the terminal
+   * cursor; terminal run rows keep the session id they were recorded with.
+   */
+  syncSession(taskId: string, sessionId: string): void {
+    this.db
+      .prepare("UPDATE resident_tasks SET session_id=? WHERE task_id=?")
+      .run(sessionId, taskId);
+  }
   /** Resident terminal rows for one task, newest first; ordinary run lists never include them. */
   runs(taskId: string, limit = 100): SchedulerRun[] {
     return (

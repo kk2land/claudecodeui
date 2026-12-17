@@ -1,11 +1,16 @@
 import type { ProviderRuntimeGateway, ResidentIpcEvent } from '@/shared/index.js';
 import { isPluginEnabled } from '@/modules/plugins/index.js';
+import {
+  deleteCodexNativeThread,
+  invalidateSessionHistoryCache,
+} from '@/modules/providers/index.js';
 import { requestQueuedMessageDispatch } from '@/modules/scheduled-messages/index.js';
 import {
   broadcastSessionRemoved,
   broadcastSessionUpserted,
   setResidentProjectionReader,
   startResidentContinueTurn,
+  startResidentRotationTurn,
 } from '@/modules/websocket/index.js';
 
 import { createStageLogMcpService } from './stage-log-mcp.service.js';
@@ -33,22 +38,23 @@ export function createProjectSchedulerModule(options: {
 }) {
   const pluginEnabled = options.isPluginEnabled ?? (() => isPluginEnabled('project-scheduler'));
   const logs = createStageLogService();
-  const logMcp = createStageLogMcpService({
-    logs,
-    resolveMcpUrl: () => options.mcpUrl ?? '',
-    isEnabled: pluginEnabled,
-  });
   let logReady = true;
   // Late bound so the host can emit through the IPC service created from it.
   let emitEvent: (event: ResidentIpcEvent) => void = () => undefined;
   const host = createResidentHostService({
     runtime: options.runtime,
-    isPluginEnabled: () => isPluginEnabled('project-scheduler'),
+    isPluginEnabled: pluginEnabled,
     emitEvent: (event) => emitEvent(event),
     continueTurn: (input) => startResidentContinueTurn(
       { ...input, userId: null },
       { runtime: options.runtime, notifyQueueChanged: requestQueuedMessageDispatch },
     ),
+    startRotationTurn: (input) => startResidentRotationTurn(
+      input,
+      { runtime: options.runtime, notifyQueueChanged: requestQueuedMessageDispatch },
+    ),
+    deleteCodexThread: deleteCodexNativeThread,
+    invalidateSessionHistory: invalidateSessionHistoryCache,
     requestQueueDispatch: (sessionId) => requestQueuedMessageDispatch(sessionId),
     // Only a re-shown session is announced; a hidden one has no removal frame.
     announceSession: (sessionId) => {
@@ -57,6 +63,12 @@ export function createProjectSchedulerModule(options: {
     announceSessionRemoved: (sessionId, projectId) => broadcastSessionRemoved(sessionId, projectId),
     logSystem: (input) => { logs.recordSystem(input); },
     logs: (query) => logs.list(query),
+  });
+  const logMcp = createStageLogMcpService({
+    logs,
+    resolveMcpUrl: () => options.mcpUrl ?? '',
+    isEnabled: pluginEnabled,
+    onStageLog: (sessionId, input) => host.handleRotationStageLog(sessionId, input),
   });
   const scheduled = createScheduledRunHostService({
     requestQueueDispatch: (sessionId) => requestQueuedMessageDispatch(sessionId),

@@ -6,7 +6,11 @@ import test from 'node:test';
 
 import { closeConnection, getConnection, initializeDatabase, scheduledMessagesDb, sessionDraftsDb, sessionRuntimeDb, sessionsDb, userDb } from '@/modules/database/index.js';
 import { providerModelsService, providerRuntimeService } from '@/modules/providers/index.js';
-import { AppError } from '@/shared/index.js';
+import {
+  AppError,
+  RESIDENT_HISTORY_CLEANING_CODE,
+  RESIDENT_HISTORY_CLEANING_MESSAGE,
+} from '@/shared/index.js';
 import type { ProviderRuntimeGateway } from '@/shared/index.js';
 import {
   closeScheduledMessageDispatcher,
@@ -1314,6 +1318,43 @@ test('scheduling validates its input', async () => {
       () => scheduledMessagesService.schedule({ ...base, sessionId: 'nope', content: 'hi' }),
       (error: Error & { code?: string }) => error.code === 'SESSION_NOT_FOUND',
     );
+  });
+});
+
+test('scheduling rejects a session whose history is being cleaned and leaves other sessions available', async () => {
+  await withIsolatedDatabase(async (userId) => {
+    sessionsDb.createAppSession('other-session', 'claude', '/tmp', 'Other session');
+    const release = chatRunRegistry.beginHistoryCleanup(SESSION_ID);
+    try {
+      const scheduledFor = new Date(Date.now() + 60_000).toISOString();
+      assert.throws(
+        () => scheduledMessagesService.schedule({
+          userId,
+          sessionId: SESSION_ID,
+          content: 'not while cleaning',
+          scheduledFor,
+        }),
+        (error: unknown) => {
+          const appError = error as { code?: string; statusCode?: number; message?: string };
+          assert.equal(appError.code, RESIDENT_HISTORY_CLEANING_CODE);
+          assert.equal(appError.statusCode, 409);
+          assert.equal(appError.message, RESIDENT_HISTORY_CLEANING_MESSAGE);
+          return true;
+        },
+      );
+      assert.deepEqual(scheduledMessagesDb.listForSession(userId, SESSION_ID), []);
+
+      const other = scheduledMessagesService.schedule({
+        userId,
+        sessionId: 'other-session',
+        content: 'other session still schedulable',
+        scheduledFor,
+      });
+      assert.equal(other.sessionId, 'other-session');
+      assert.equal(scheduledMessagesDb.listForSession(userId, 'other-session')[0]?.status, 'pending');
+    } finally {
+      release();
+    }
   });
 });
 

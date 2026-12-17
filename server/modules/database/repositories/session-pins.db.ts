@@ -1,5 +1,9 @@
 import { getConnection } from '@/modules/database/connection.js';
-import { CODEX_MAGPIE_WORKER_SESSION_SOURCE, retiredProviderSql } from '@/modules/database/repositories/sessions.db.js';
+import {
+  CODEX_MAGPIE_WORKER_SESSION_SOURCE,
+  residentVisibilitySql,
+  retiredProviderSql,
+} from '@/modules/database/repositories/sessions.db.js';
 import type { SessionPinRecord } from '@/shared/index.js';
 
 /** Providers uses this repository to persist each authenticated user's session pins. */
@@ -17,6 +21,7 @@ export const sessionPinsDb = {
         AND COALESCE(projects.isArchived, 0) = 0
         AND ${retiredProviderSql('sessions')}
         AND NOT (sessions.provider = 'codex' AND COALESCE(sessions.session_source, '') = ?)
+        ${residentVisibilitySql('sessions')}
       ORDER BY session_pins.pin_id DESC
     `).all(userId, CODEX_MAGPIE_WORKER_SESSION_SOURCE) as SessionPinRecord[];
   },

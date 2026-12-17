@@ -417,6 +417,8 @@ type RpcMode = {
   runs?: Array<Record<string, unknown>>;
   /** Resident bindings returned by GET /resident-tasks; omitted means none. */
   residentTasks?: Array<Record<string, unknown>>;
+  /** Custom GET/PUT /settings response; omitted keeps the legacy shape without rotation. */
+  settings?: Record<string, unknown>;
 };
 
 async function mountPlugin(mode: RpcMode = {}) {
@@ -457,7 +459,7 @@ async function mountPlugin(mode: RpcMode = {}) {
     async rpc(method: string, path: string, body?: unknown) {
       calls.push({ method, path, body });
       if (path === "/settings")
-        return {
+        return mode.settings ?? {
           retentionDays: 30,
           timeoutSeconds: 3600,
           maxConcurrentRuns: 4,
@@ -1658,6 +1660,129 @@ test("DOM: disabled project alerts stay visible across scope, settings and task 
     await waitFor(() => Boolean(byLabel(root, "项目 Telegram 失败告警")), "项目告警编辑器");
     assert.equal(callsToPrefix(mounted, "/configuration?").at(-1)!.path, "/configuration?projectId=project-b");
     assert.equal(callsTo(mounted, "/configuration/save").length, 0);
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: resident rotation settings default old responses, validate bounds, and save units", async () => {
+  const mounted = await mountPlugin();
+  try {
+    const root = mounted.container;
+    await waitFor(() => Boolean(findButton(root, "插件设置")), "任务列表");
+    button(root, "插件设置").click();
+    await waitFor(() => Boolean(findButton(root, "常驻会话")), "设置页");
+    button(root, "常驻会话").click();
+    await waitFor(() => textOf(root).includes("常驻会话轮换"), "常驻会话设置");
+
+    const field = (label: string) => {
+      const row = [...root.querySelectorAll("label")].find((item) =>
+        textOf(item).includes(label),
+      );
+      assert.ok(row, "找不到字段：" + label);
+      return row.querySelector("input") as HTMLInputElement;
+    };
+    // A legacy response omits residentRotation; the UI shows the shared defaults.
+    assert.equal(field("单会话轮换阈值").value, "50");
+    assert.equal(field("轮换时长阈值").value, "24");
+    assert.equal(field("轮换历史保留").value, "7");
+    assert.equal(field("轮换历史容量上限").value, "500");
+    assert.equal(field("独立记忆上限").value, "16");
+    const text = textOf(root);
+    assert.match(text, /只有全局开关和任务开关同时开启/);
+    assert.match(text, /等待当前任务安全交接再轮换/);
+    assert.match(text, /已退役且未再使用的系统轮换会话/);
+    assert.match(text, /原始前台会话永久排除在本策略之外/);
+    assert.doesNotMatch(text, /尚未轮换的原会话/);
+
+    await typeInto(field("独立记忆上限"), "129");
+    button(root, "保存设置").click();
+    await waitFor(
+      () => textOf(root).includes("独立记忆上限（KB）必须是 1 到 128 之间的整数"),
+      "轮换设置边界校验",
+    );
+    assert.equal(
+      callsTo(mounted, "/settings").filter((call) => call.method === "PUT").length,
+      0,
+    );
+
+    await typeInto(field("独立记忆上限"), "32");
+    await typeInto(field("轮换历史保留"), "3");
+    const enabled = [...root.querySelectorAll("label")]
+      .find((item) => textOf(item).includes("启用常驻会话自动轮换"))!
+      .querySelector("input") as HTMLInputElement;
+    enabled.click();
+    await waitFor(() => enabled.checked === false, "关闭全局轮换");
+    button(root, "保存设置").click();
+    await waitFor(
+      () => callsTo(mounted, "/settings").some((call) => call.method === "PUT"),
+      "保存轮换设置",
+    );
+    const saved = callsTo(mounted, "/settings").find((call) => call.method === "PUT")!;
+    assert.deepEqual((saved.body as { residentRotation: unknown }).residentRotation, {
+      enabled: false,
+      maxSizeMB: 50,
+      maxAgeHours: 24,
+      historyDays: 3,
+      historyMaxMB: 500,
+      memoryKB: 32,
+    });
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: resident list receives the saved global switch and marks task rotation paused", async () => {
+  const mounted = await mountPlugin({
+    settings: {
+      retentionDays: 30,
+      timeoutSeconds: 3600,
+      maxConcurrentRuns: 4,
+      timezone: "Asia/Shanghai",
+      env: {},
+      residentRotation: {
+        enabled: false,
+        maxSizeMB: 50,
+        maxAgeHours: 24,
+        historyDays: 7,
+        historyMaxMB: 500,
+        memoryKB: 16,
+      },
+      telegram: { enabled: false, chatId: "", proxy: "", botTokenConfigured: false },
+    },
+    residentTasks: [
+      {
+        taskId: "resident-1",
+        name: "会话 A",
+        sessionId: "session-1",
+        projectId: "project-a",
+        enabled: true,
+        visible: true,
+        status: "running",
+        executionId: "exec-1",
+        stopCause: null,
+        runtime: { provider: "codex", permissionMode: "default", sandboxMode: null },
+        terminal: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        notify: true,
+        rotationEnabled: true,
+        rotationCount: 2,
+      },
+    ],
+  });
+  try {
+    const root = mounted.container;
+    await waitFor(() => Boolean(findButton(root, "会话 A")), "常驻列表");
+    await waitFor(
+      () => textOf(root).includes("全局自动轮换已暂停"),
+      "全局暂停状态",
+    );
+    const text = textOf(root);
+    assert.match(text, /任务开关已记住/);
+    assert.doesNotMatch(text, /自动轮换已开启/);
+    const boxes = [...root.querySelectorAll('input[type="checkbox"]')] as HTMLInputElement[];
+    assert.equal(boxes[2]!.checked, true);
   } finally {
     mounted.unmount();
   }

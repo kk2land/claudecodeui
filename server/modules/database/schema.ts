@@ -307,6 +307,15 @@ CREATE TABLE IF NOT EXISTS resident_bindings (
     model TEXT,
     effort TEXT,
     runtime TEXT,
+    rotation_enabled INTEGER NOT NULL DEFAULT 0,
+    rotation_count INTEGER NOT NULL DEFAULT 0,
+    rotation_error TEXT,
+    rotation_memory TEXT,
+    rotation_memory_at TEXT,
+    generation_started_at TEXT,
+    cwd TEXT,
+    mode TEXT,
+    model_provider TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -314,6 +323,63 @@ CREATE INDEX IF NOT EXISTS idx_resident_bindings_provider_session
 ON resident_bindings(provider, provider_session_id);
 CREATE INDEX IF NOT EXISTS idx_resident_bindings_status
 ON resident_bindings(status);
+`;
+
+/**
+ * One in-flight resident rotation handoff.
+ *
+ * The row is keyed by task so a task can never request two competing
+ * generations. `generation` and `execution_id` pin the handoff to the exact
+ * run that produced the memory; a newer run invalidates it. Candidate ids
+ * stay on the row until the atomic binding switch, which is also what hides
+ * the candidate from foreground lists while its native session is starting.
+ */
+export const RESIDENT_ROTATION_HANDOFFS_TABLE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS resident_rotation_handoffs (
+    task_id TEXT PRIMARY KEY NOT NULL,
+    generation INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    provider_session_id TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    memory TEXT,
+    candidate_session_id TEXT,
+    candidate_execution_id TEXT,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_resident_rotation_handoffs_session
+ON resident_rotation_handoffs(session_id);
+CREATE INDEX IF NOT EXISTS idx_resident_rotation_handoffs_candidate
+ON resident_rotation_handoffs(candidate_session_id);
+`;
+
+/**
+ * Retired resident generations, including the original foreground session.
+ *
+ * Rows are created only after a successful rotation switch. `original` is
+ * permanent protection for the foreground session the user adopted, and
+ * `retired` keeps old generations out of foreground lists until they are
+ * explicitly reused. History cleanup deletes only rotation-generated,
+ * retired, non-reused rows that are no longer bound or active.
+ */
+export const RESIDENT_ROTATION_HISTORY_TABLE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS resident_rotation_history (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    task_id TEXT NOT NULL,
+    provider_session_id TEXT NOT NULL,
+    rotated_at TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    original INTEGER NOT NULL DEFAULT 0,
+    retired INTEGER NOT NULL DEFAULT 1,
+    reused INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_resident_rotation_history_task
+ON resident_rotation_history(task_id, rotated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_resident_rotation_history_provider
+ON resident_rotation_history(provider_session_id);
 `;
 
 /**

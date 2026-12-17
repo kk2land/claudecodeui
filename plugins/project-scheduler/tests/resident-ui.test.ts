@@ -111,6 +111,8 @@ async function mountResidentTasks(options: {
   rpc?: (method: string, path: string, body?: unknown) => Promise<unknown>;
   /** Which optional host capabilities the fixture exposes, to pin the documented degradation. */
   hostCapabilities?: "both" | "open-only" | "none";
+  /** Global rotation master switch; omitted keeps rotation enabled. */
+  rotationGloballyEnabled?: boolean;
 }) {
   const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>");
   const { window } = dom;
@@ -177,6 +179,7 @@ async function mountResidentTasks(options: {
       React.createElement(ResidentTasks, {
         api,
         host,
+        rotationGloballyEnabled: options.rotationGloballyEnabled ?? true,
         onMessage: (message: string) => messages.push(message),
       }),
     );
@@ -355,9 +358,13 @@ test("a retired provider row hides stop and continue, disables enable and keeps 
   const visibleBox = doc.querySelectorAll("input[type=checkbox]")[1] as HTMLInputElement;
   assert.equal(visibleBox.checked, true);
   assert.equal(visibleBox.disabled, false);
+  const rotationBox = doc.querySelectorAll("input[type=checkbox]")[2] as HTMLInputElement;
+  assert.equal(rotationBox.checked, false);
+  assert.equal(rotationBox.disabled, true);
   const text = doc.body.textContent ?? "";
   assert.match(text, /dsh/);
   assert.match(text, /Agent 已停用/);
+  assert.match(text, /不能开启自动轮换/);
   assert.match(text, /可删除常驻任务以清理/);
 
   // Cleanup still works through the ordinary remove flow.
@@ -396,8 +403,14 @@ test("the enabled and visible checkboxes PATCH their own field and keep state on
   });
 
   const checkboxes = Array.from(mountedHost.window.document.querySelectorAll("input[type=checkbox]")) as HTMLInputElement[];
-  assert.equal(checkboxes.length, 2);
-  const [enabledBox, visibleBox] = checkboxes as [HTMLInputElement, HTMLInputElement];
+  assert.equal(checkboxes.length, 3);
+  const [enabledBox, visibleBox, rotationBox] = checkboxes as [
+    HTMLInputElement,
+    HTMLInputElement,
+    HTMLInputElement,
+  ];
+  assert.equal(rotationBox.checked, false);
+  assert.equal(rotationBox.disabled, false);
 
   // Enabled is refused: the error is reported and the checkbox is not left looking disabled.
   enabledBox.click();
@@ -420,6 +433,168 @@ test("the enabled and visible checkboxes PATCH their own field and keep state on
   assert.deepEqual(patches[patches.length - 1]!.body, { visible: false });
   // Toggling a control is not a navigation.
   assert.deepEqual(mountedHost.opened, []);
+  await mountedHost.close();
+});
+
+test("rotation switch PATCHes its own field, shows count/error, and defaults old rows off", async () => {
+  let current = residentRow();
+  const mountedHost = await mountResidentTasks({
+    tasks: [current],
+    rpc: async (method, path, body) => {
+      if (method === "GET" && path === "/resident-tasks") return { tasks: [current] };
+      if (method === "PATCH" && path === "/resident-tasks/resident-1") {
+        const patch = body as { rotationEnabled?: boolean };
+        current = {
+          ...current,
+          rotationEnabled: patch.rotationEnabled,
+          rotationCount: patch.rotationEnabled ? 1 : current.rotationCount,
+        };
+        return current;
+      }
+      return { ...current, runs: [] };
+    },
+  });
+
+  const boxes = () =>
+    Array.from(mountedHost.window.document.querySelectorAll("input[type=checkbox]")) as HTMLInputElement[];
+  assert.equal(boxes()[2]!.checked, false);
+  assert.match(mountedHost.window.document.body.textContent ?? "", /自动轮换已关闭/);
+
+  await mountedHost.act(async () => {
+    boxes()[2]!.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const patch = mountedHost.calls.find((call) => call.method === "PATCH");
+  assert.deepEqual(patch?.body, { rotationEnabled: true });
+  assert.equal(boxes()[2]!.checked, true);
+  const text = mountedHost.window.document.body.textContent ?? "";
+  assert.match(text, /自动轮换已开启/);
+  assert.match(text, /已轮换 1 次/);
+  assert.ok(mountedHost.messages.includes("已开启自动轮换"));
+
+  current = { ...current, rotationError: "历史目录不可写" };
+  await mountedHost.runIntervals();
+  assert.match(mountedHost.window.document.body.textContent ?? "", /轮换错误：历史目录不可写/);
+  await mountedHost.close();
+});
+
+test("a remembered task rotation switch is shown as globally paused, not enabled", async () => {
+  const mountedHost = await mountResidentTasks({
+    tasks: [residentRow({ rotationEnabled: true, rotationCount: 2 })],
+    rotationGloballyEnabled: false,
+  });
+
+  const text = mountedHost.window.document.body.textContent ?? "";
+  assert.match(text, /全局自动轮换已暂停/);
+  assert.match(text, /任务开关已记住/);
+  assert.doesNotMatch(text, /自动轮换已开启/);
+  const boxes = Array.from(
+    mountedHost.window.document.querySelectorAll("input[type=checkbox]"),
+  ) as HTMLInputElement[];
+  assert.equal(boxes[2]!.checked, true);
+  await mountedHost.close();
+});
+
+// --------------------------- resident rotation detail ---------------------------
+
+const rotationDetail = {
+  memory: "偏好：简洁回复\n最近任务：部署",
+  history: [
+    {
+      sessionId: "rotated-2",
+      rotatedAt: "2026-03-02T04:05:06.000Z",
+      sizeBytes: 2048,
+      original: false,
+    },
+    {
+      sessionId: "original-1",
+      rotatedAt: "2026-03-01T04:05:06.000Z",
+      sizeBytes: 1048576,
+      original: true,
+    },
+  ],
+};
+
+test("memory and history load on demand, keep newest order, and open both session kinds", async () => {
+  const mountedHost = await mountResidentTasks({
+    tasks: [residentRow({ rotationEnabled: true, rotationCount: 2 })],
+    rpc: async (method, path) => {
+      if (method === "GET" && path === "/resident-tasks") {
+        return { tasks: [residentRow({ rotationEnabled: true, rotationCount: 2 })] };
+      }
+      if (method === "GET" && path === "/resident-tasks/resident-1/rotation") {
+        return rotationDetail;
+      }
+      return residentRow();
+    },
+  });
+
+  assert.equal(
+    mountedHost.calls.some((call) => call.path.endsWith("/rotation")),
+    false,
+    "collapsed rows do not request rotation details",
+  );
+  await mountedHost.click("记忆与历史");
+  const requests = mountedHost.calls.filter((call) => call.path.endsWith("/rotation"));
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]!.method, "GET");
+  assert.equal(requests[0]!.path, "/resident-tasks/resident-1/rotation");
+
+  const panel = mountedHost.window.document.querySelector('[aria-label^="记忆与历史"]');
+  assert.ok(panel);
+  const panelText = (panel!.textContent ?? "").replace(/\s+/g, " ");
+  assert.match(panelText, /偏好：简洁回复/);
+  assert.match(panelText, /最近任务：部署/);
+  const rows = Array.from(panel!.querySelectorAll("[data-rotation-history-row]"));
+  assert.equal(rows.length, 2);
+  assert.match(rows[0]!.textContent ?? "", /rotated-2/);
+  assert.match(rows[1]!.textContent ?? "", /original-1/);
+  assert.match(rows[0]!.textContent ?? "", /2.00 KB/);
+  assert.match(rows[1]!.textContent ?? "", /1.00 MB/);
+  assert.match(rows[0]!.textContent ?? "", /轮换会话/);
+  assert.match(rows[1]!.textContent ?? "", /原会话/);
+  const times = Array.from(panel!.querySelectorAll("time")).map((time) => time.getAttribute("datetime"));
+  assert.deepEqual(times, [rotationDetail.history[0]!.rotatedAt, rotationDetail.history[1]!.rotatedAt]);
+
+  const buttons = Array.from(panel!.querySelectorAll("[data-rotation-history-row] button")) as HTMLButtonElement[];
+  await mountedHost.act(async () => {
+    buttons[0]!.click();
+    buttons[1]!.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  assert.deepEqual(mountedHost.opened, ["rotated-2", "original-1"]);
+
+  await mountedHost.click("关闭记忆与历史");
+  assert.equal(mountedHost.window.document.querySelector('[aria-label^="记忆与历史"]'), null);
+  await mountedHost.close();
+});
+
+test("rotation detail failures offer retry, and hosts without openSession keep history readable", async () => {
+  let fail = true;
+  const mountedHost = await mountResidentTasks({
+    tasks: [residentRow()],
+    hostCapabilities: "none",
+    rpc: async (method, path) => {
+      if (method === "GET" && path === "/resident-tasks") return { tasks: [residentRow()] };
+      if (path.endsWith("/rotation")) {
+        if (fail) throw new Error("RPC error 503");
+        return rotationDetail;
+      }
+      return residentRow();
+    },
+  });
+
+  await mountedHost.click("记忆与历史");
+  assert.match(mountedHost.window.document.body.textContent ?? "", /RPC error 503/);
+  fail = false;
+  await mountedHost.click("重试");
+  const panel = mountedHost.window.document.querySelector('[aria-label^="记忆与历史"]');
+  assert.ok(panel);
+  assert.match(panel!.textContent ?? "", /偏好：简洁回复/);
+  assert.match(panel!.textContent ?? "", /不提供打开会话能力/);
+  const buttons = Array.from(panel!.querySelectorAll("[data-rotation-history-row] button")) as HTMLButtonElement[];
+  assert.ok(buttons.length > 0);
+  assert.ok(buttons.every((item) => item.disabled));
   await mountedHost.close();
 });
 

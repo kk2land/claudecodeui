@@ -90,6 +90,7 @@ export type {
   ResidentContinueAdmission,
   ResidentContinueBlockReason,
   ResidentContinueResult,
+  ResidentRotationAdmission,
   ResidentError,
   ResidentIpcAction,
   ResidentIpcChannel,
@@ -111,6 +112,8 @@ export type {
   ResidentBindingRecord,
   ResidentProvider,
   ResidentRemoveResult,
+  ResidentRotationDetail,
+  ResidentRotationSettings,
   ResidentRuntimeSnapshot,
   ResidentSessionInfo,
   ResidentStopCause,
@@ -157,6 +160,9 @@ export type {
 } from './types.js';
 
 export {
+  DEFAULT_RESIDENT_ROTATION,
+  RESIDENT_HISTORY_CLEANING_CODE,
+  RESIDENT_HISTORY_CLEANING_MESSAGE,
   STAGE_LOG_DEFAULT_LIMIT,
   STAGE_LOG_MAX_LIMIT,
 } from './types.js';

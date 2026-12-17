@@ -13,7 +13,10 @@ import {
   defaultSettings,
   updateSettings,
 } from "../server/configuration.js";
-import { environmentRowsToMap } from "../shared/contracts.js";
+import {
+  DEFAULT_RESIDENT_ROTATION,
+  environmentRowsToMap,
+} from "../shared/contracts.js";
 import type { SchedulerRun, SchedulerSettings } from "../shared/contracts.js";
 
 function fixture(t: TestContext) {
@@ -719,6 +722,90 @@ test("historical settings without env read back as an empty map and saveSettings
   } finally {
     store.close();
   }
+});
+
+test("historical settings without residentRotation read back with defaults and preserve saved policy", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cron-rotation-store-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const store = new SchedulerStore(directory);
+  try {
+    const legacy = { ...defaultSettings() } as Partial<SchedulerSettings>;
+    delete legacy.residentRotation;
+    store.saveSettings(legacy as SchedulerSettings);
+    assert.deepEqual(store.settings().residentRotation, DEFAULT_RESIDENT_ROTATION);
+
+    // A partial historical object fills missing thresholds without losing stored values.
+    store.saveSettings({
+      ...(legacy as SchedulerSettings),
+      residentRotation: { enabled: false } as SchedulerSettings["residentRotation"],
+    });
+    assert.deepEqual(store.settings().residentRotation, {
+      ...DEFAULT_RESIDENT_ROTATION,
+      enabled: false,
+    });
+
+    const saved = { ...DEFAULT_RESIDENT_ROTATION, maxSizeMB: 100 };
+    store.saveSettings({ ...store.settings(), residentRotation: saved });
+    assert.deepEqual(store.settings().residentRotation, saved);
+  } finally {
+    store.close();
+  }
+});
+
+test("resident rotation settings validate positive integer thresholds and merge partial updates", () => {
+  const previous = defaultSettings();
+  const maxed = updateSettings(
+    {
+      residentRotation: {
+        maxSizeMB: 102400,
+        maxAgeHours: 8760,
+        historyDays: 3650,
+        historyMaxMB: 1048576,
+        memoryKB: 128,
+      },
+    },
+    previous,
+  );
+  assert.deepEqual(maxed.residentRotation, {
+    enabled: true,
+    maxSizeMB: 102400,
+    maxAgeHours: 8760,
+    historyDays: 3650,
+    historyMaxMB: 1048576,
+    memoryKB: 128,
+  });
+  // Omitting the policy or individual fields preserves the stored policy.
+  assert.deepEqual(
+    updateSettings({}, { ...maxed, residentRotation: { ...maxed.residentRotation!, enabled: false } })
+      .residentRotation,
+    { ...maxed.residentRotation!, enabled: false },
+  );
+  const partial = updateSettings({ residentRotation: { maxSizeMB: 12 } }, maxed);
+  assert.equal(partial.residentRotation?.maxSizeMB, 12);
+  assert.equal(partial.residentRotation?.memoryKB, 128);
+
+  for (const residentRotation of [
+    { enabled: "yes" },
+    { maxSizeMB: 0 },
+    { maxSizeMB: 102401 },
+    { maxSizeMB: 1.5 },
+    { maxSizeMB: "50" },
+    { maxAgeHours: 0 },
+    { maxAgeHours: 8761 },
+    { historyDays: 0 },
+    { historyDays: 3651 },
+    { historyMaxMB: 0 },
+    { historyMaxMB: 1048577 },
+    { memoryKB: 0 },
+    { memoryKB: 129 },
+    null,
+    [],
+    "invalid",
+  ])
+    assert.throws(
+      () => updateSettings({ residentRotation }, previous),
+      /residentRotation/,
+    );
 });
 
 test("settings env validation rejects arrays, non-strings, NUL, reserved names and duplicate editor rows", () => {

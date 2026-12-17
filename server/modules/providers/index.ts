@@ -1,9 +1,11 @@
 import type { CodexWorkerBridge, StageLogBridge } from '@/shared/index.js';
 
 import { codexAuthCoordinator } from './list/codex/codex-auth-coordinator.js';
+import { codexAppServer } from './list/codex/codex-app-server.client.js';
 import { codexAppServerRuntime } from './list/codex/codex-app-server.runtime.js';
 import { codexAppServerTransport } from './list/codex/codex-app-server.transport.js';
 import { codexRuntime } from './list/codex/codex-runtime.provider.js';
+import { sessionHistoryCache } from './services/session-history-cache.service.js';
 
 export { sessionSynchronizerService } from './services/session-synchronizer.service.js';
 export { providerSkillsService } from './services/skills.service.js';
@@ -14,6 +16,19 @@ export { providerRuntimeService } from './services/provider-runtime.service.js';
 // codexAppServerRuntime: used by the workers composition root to capture the exact native
 // Codex turn an explicit `worker_yield` may end. The host proxy never guesses a turn id.
 export { codexAppServerRuntime };
+
+// deleteCodexNativeThread: used by the resident host's rotation history cleanup
+// so Codex owns the native thread/delete and its on-disk JSONL never gets unlinked
+// directly by the scheduler.
+export async function deleteCodexNativeThread(threadId: string): Promise<void> {
+  await codexAppServer.deleteThread(threadId);
+}
+
+// invalidateSessionHistoryCache: used after a retired rotation session's index
+// row is removed so no cached history survives the cleanup.
+export function invalidateSessionHistoryCache(sessionId: string): void {
+  sessionHistoryCache.invalidate(sessionId);
+}
 
 // sessionRetentionService: server bootstrap owns daily cleanup and shutdown ordering.
 export { sessionRetentionService } from './services/session-retention.service.js';

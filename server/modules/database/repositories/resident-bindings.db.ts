@@ -23,6 +23,15 @@ export type ResidentBindingRecord = {
   model: string | null;
   effort: string | null;
   runtime: string | null;
+  rotationEnabled?: boolean;
+  rotationCount?: number;
+  rotationError?: string | null;
+  rotationMemory?: string | null;
+  rotationMemoryAt?: string | null;
+  generationStartedAt?: string | null;
+  cwd?: string | null;
+  mode?: string | null;
+  modelProvider?: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -45,13 +54,24 @@ type ResidentBindingRow = {
   model: string | null;
   effort: string | null;
   runtime: string | null;
+  rotation_enabled: number;
+  rotation_count: number;
+  rotation_error: string | null;
+  rotation_memory: string | null;
+  rotation_memory_at: string | null;
+  generation_started_at: string | null;
+  cwd: string | null;
+  mode: string | null;
+  model_provider: string | null;
   created_at: string;
   updated_at: string;
 };
 
 const COLUMNS = `task_id, session_id, project_id, name, provider, provider_session_id,
   enabled, visible, status, execution_id, stop_cause, terminal_json, permission_mode,
-  sandbox_mode, model, effort, runtime, created_at, updated_at`;
+  sandbox_mode, model, effort, runtime, rotation_enabled, rotation_count, rotation_error,
+  rotation_memory, rotation_memory_at, generation_started_at, cwd, mode, model_provider,
+  created_at, updated_at`;
 
 function toRecord(row: ResidentBindingRow): ResidentBindingRecord {
   return {
@@ -72,6 +92,15 @@ function toRecord(row: ResidentBindingRow): ResidentBindingRecord {
     model: row.model,
     effort: row.effort,
     runtime: row.runtime,
+    rotationEnabled: Boolean(row.rotation_enabled),
+    rotationCount: Number(row.rotation_count ?? 0),
+    rotationError: row.rotation_error,
+    rotationMemory: row.rotation_memory,
+    rotationMemoryAt: row.rotation_memory_at,
+    generationStartedAt: row.generation_started_at ?? row.created_at,
+    cwd: row.cwd,
+    mode: row.mode,
+    modelProvider: row.model_provider,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -90,12 +119,38 @@ function nowIso(): string {
  * never becomes a second run lifecycle.
  */
 export const residentBindingsDb = {
-  insert(record: Omit<ResidentBindingRecord, 'createdAt' | 'updatedAt'>): ResidentBindingRecord {
+  insert(
+    record: Omit<
+      ResidentBindingRecord,
+      | 'createdAt'
+      | 'updatedAt'
+      | 'rotationEnabled'
+      | 'rotationCount'
+      | 'rotationError'
+      | 'rotationMemory'
+      | 'rotationMemoryAt'
+      | 'generationStartedAt'
+      | 'cwd'
+      | 'mode'
+      | 'modelProvider'
+    > & Partial<Pick<
+      ResidentBindingRecord,
+      | 'rotationEnabled'
+      | 'rotationCount'
+      | 'rotationError'
+      | 'rotationMemory'
+      | 'rotationMemoryAt'
+      | 'generationStartedAt'
+      | 'cwd'
+      | 'mode'
+      | 'modelProvider'
+    >>,
+  ): ResidentBindingRecord {
     const db = getConnection();
     const timestamp = nowIso();
     db.prepare(
       `INSERT INTO resident_bindings (${COLUMNS})
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       record.taskId,
       record.sessionId,
@@ -114,6 +169,15 @@ export const residentBindingsDb = {
       record.model,
       record.effort,
       record.runtime,
+      Number(record.rotationEnabled ?? false),
+      record.rotationCount ?? 0,
+      record.rotationError ?? null,
+      record.rotationMemory ?? null,
+      record.rotationMemoryAt ?? null,
+      record.generationStartedAt ?? timestamp,
+      record.cwd ?? null,
+      record.mode ?? null,
+      record.modelProvider ?? null,
       timestamp,
       timestamp,
     );
@@ -194,6 +258,15 @@ export const residentBindingsDb = {
         | 'effort'
         | 'runtime'
         | 'name'
+        | 'rotationEnabled'
+        | 'rotationCount'
+        | 'rotationError'
+        | 'rotationMemory'
+        | 'rotationMemoryAt'
+        | 'generationStartedAt'
+        | 'cwd'
+        | 'mode'
+        | 'modelProvider'
       >
     >,
   ): ResidentBindingRecord | null {
@@ -212,13 +285,22 @@ export const residentBindingsDb = {
       ['effort', 'effort'],
       ['runtime', 'runtime'],
       ['name', 'name'],
+      ['rotationEnabled', 'rotation_enabled'],
+      ['rotationCount', 'rotation_count'],
+      ['rotationError', 'rotation_error'],
+      ['rotationMemory', 'rotation_memory'],
+      ['rotationMemoryAt', 'rotation_memory_at'],
+      ['generationStartedAt', 'generation_started_at'],
+      ['cwd', 'cwd'],
+      ['mode', 'mode'],
+      ['modelProvider', 'model_provider'],
     ];
     for (const [key, column] of columns) {
       if (!(key in patch)) continue;
       const value = patch[key];
       assignments.push(`${column} = ?`);
       values.push(
-        key === 'enabled' || key === 'visible'
+        key === 'enabled' || key === 'visible' || key === 'rotationEnabled'
           ? Number(value)
           : key === 'terminal'
             ? value ? JSON.stringify(value) : null
@@ -233,6 +315,115 @@ export const residentBindingsDb = {
       ...values,
     );
     return residentBindingsDb.getByTaskId(taskId);
+  },
+
+  /**
+   * Atomically retires one generation and points the task at the accepted
+   * replacement. The expected identity is checked in the same transaction, so
+   * a manual stop, disable, or newer execution can never be overwritten by a
+   * late candidate acceptance. The handoff row is removed only after the
+   * history insert and binding update succeed.
+   */
+  completeRotation(input: {
+    taskId: string;
+    expected: {
+      sessionId: string;
+      providerSessionId: string;
+      executionId: string | null;
+      generation: number;
+    };
+    next: {
+      sessionId: string;
+      providerSessionId: string;
+      executionId: string;
+    };
+    memory: string;
+    rotatedAt: string;
+    oldSizeBytes: number;
+    original: boolean;
+    snapshot: {
+      permissionMode: string | null;
+      model: string | null;
+      effort: string | null;
+      runtime: string | null;
+      mode: string | null;
+      modelProvider: string | null;
+      cwd: string | null;
+    };
+  }): ResidentBindingRecord | null {
+    const db = getConnection();
+    return db.transaction(() => {
+      const current = residentBindingsDb.getByTaskId(input.taskId);
+      if (
+        !current
+        || current.sessionId !== input.expected.sessionId
+        || current.providerSessionId !== input.expected.providerSessionId
+        || current.executionId !== input.expected.executionId
+        || (current.rotationCount ?? 0) !== input.expected.generation
+        || !current.enabled
+        || !current.rotationEnabled
+        || current.status !== 'running'
+        || current.stopCause
+      ) {
+        return null;
+      }
+      const timestamp = nowIso();
+      db.prepare(
+        `INSERT OR REPLACE INTO resident_rotation_history (
+           session_id, task_id, provider_session_id, rotated_at, size_bytes,
+           original, retired, reused, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?)`,
+      ).run(
+        current.sessionId,
+        input.taskId,
+        current.providerSessionId,
+        input.rotatedAt,
+        Math.max(0, Math.trunc(input.oldSizeBytes)),
+        Number(input.original),
+        timestamp,
+      );
+      db.prepare(
+        `UPDATE resident_bindings SET
+           session_id = ?,
+           provider_session_id = ?,
+           execution_id = ?,
+           status = 'running',
+           stop_cause = NULL,
+           rotation_count = ?,
+           rotation_error = NULL,
+           rotation_memory = ?,
+           rotation_memory_at = ?,
+           generation_started_at = ?,
+           permission_mode = ?,
+           model = ?,
+           effort = ?,
+           runtime = ?,
+           mode = ?,
+           model_provider = ?,
+           cwd = ?,
+           updated_at = ?
+         WHERE task_id = ?`,
+      ).run(
+        input.next.sessionId,
+        input.next.providerSessionId,
+        input.next.executionId,
+        input.expected.generation + 1,
+        input.memory,
+        input.rotatedAt,
+        timestamp,
+        input.snapshot.permissionMode,
+        input.snapshot.model,
+        input.snapshot.effort,
+        input.snapshot.runtime,
+        input.snapshot.mode,
+        input.snapshot.modelProvider,
+        input.snapshot.cwd,
+        timestamp,
+        input.taskId,
+      );
+      db.prepare('DELETE FROM resident_rotation_handoffs WHERE task_id = ?').run(input.taskId);
+      return residentBindingsDb.getByTaskId(input.taskId);
+    })();
   },
 
   remove(taskId: string): boolean {

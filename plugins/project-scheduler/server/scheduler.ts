@@ -116,7 +116,7 @@ export class ProjectScheduler {
       throw new Error("宿主项目目录不可用或已过期，调度已暂停");
     return content.projects;
   }
-  recover(): void {
+  recover(options: { syncHost?: boolean } = {}): void {
     for (const run of this.store.unfinished()) {
       if (alive(run.workerPid)) {
         run.reason = "等待上次中断的 worker 退出";
@@ -124,8 +124,8 @@ export class ProjectScheduler {
       } else this.finishInterrupted(run);
     }
     this.refresh();
-    // Startup reconciliation: bindings follow the committed task set of every loaded project.
-    this.trackSync(this.syncHost());
+    // Standalone recovery reconciles immediately; production startup waits for the host channel.
+    if (options.syncHost !== false) this.trackSync(this.syncHost());
   }
   private finishInterrupted(run: SchedulerRun): void {
     run.status = "interrupted";

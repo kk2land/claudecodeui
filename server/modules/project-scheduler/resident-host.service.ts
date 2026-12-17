@@ -1,27 +1,56 @@
+import { randomUUID } from 'node:crypto';
+import { stat } from 'node:fs/promises';
 import path from 'node:path';
 
 import {
   projectsDb,
   residentBindingsDb,
+  residentRotationDb,
+  scheduledTaskSessionsDb,
+  sessionDraftsDb,
   sessionRuntimeDb,
   sessionsDb,
 } from '@/modules/database/index.js';
-import type { ResidentBindingRecord } from '@/modules/database/index.js';
-import { chatRunRegistry, onChatRunCompleted, onChatRunStarted } from '@/modules/websocket/index.js';
-import type { ChatRunSnapshot, ResidentContinueAdmission } from '@/modules/websocket/index.js';
-import { AppError } from '@/shared/utils.js';
 import type {
+  ResidentBindingRecord,
+  ResidentRotationHandoffRecord,
+} from '@/modules/database/index.js';
+import { chatRunRegistry, onChatRunCompleted, onChatRunStarted } from '@/modules/websocket/index.js';
+import type {
+  ChatRunSnapshot,
+  ResidentContinueAdmission,
+  ResidentRotationAdmission,
+} from '@/modules/websocket/index.js';
+import { AppError } from '@/shared/utils.js';
+import { DEFAULT_RESIDENT_ROTATION } from '@/shared/index.js';
+import type {
+  AnyRecord,
   LLMProvider,
   ProviderRuntimeGateway,
   StageLogPage,
   StageLogQuery,
+  StageLogInput,
   ResidentBindingView,
   ResidentContinueResult,
   ResidentIpcEvent,
+  ResidentRotationDetail,
+  ResidentRotationSettings,
   ResidentStopCause,
   ResidentStopTarget,
   ResidentTerminal,
 } from '@/shared/index.js';
+
+import {
+  cleanupRotationHistory,
+  DEFAULT_ROTATION_HANDOFF_TIMEOUT_MS,
+  DEFAULT_ROTATION_PROOF_TIMEOUT_MS,
+  DEFAULT_ROTATION_SCAN_INTERVAL_MS,
+  readRotationMemory,
+  readRotationSettings,
+  ROTATION_PROOF_POLL_MS,
+  rotationContinuationPrompt,
+  rotationInstruction,
+} from './resident-rotation.service.js';
 
 /**
  * Dependencies the composition root injects into the resident host.
@@ -43,6 +72,18 @@ export type ResidentHostDependencies = {
     model?: string | null;
     effort?: string | null;
   }): ResidentContinueAdmission;
+  /** Starts the first turn of a freshly allocated rotation session without awaiting it. */
+  startRotationTurn?(input: {
+    sessionId: string;
+    userId: string | number | null;
+    content: string;
+    options?: AnyRecord;
+    onInputAccepted?: () => void;
+  }): ResidentRotationAdmission;
+  /** Deletes one native Codex thread through the provider owner, never by unlinking JSONL. */
+  deleteCodexThread?(threadId: string): Promise<void>;
+  /** Clears a provider history cache after a retired rotation session's index row is removed. */
+  invalidateSessionHistory?(sessionId: string): void;
   /** Asks the scheduled-messages dispatcher to try this session's queue now. */
   requestQueueDispatch(sessionId: string): void;
   /** Announces a session delta after it becomes visible again. */
@@ -53,6 +94,14 @@ export type ResidentHostDependencies = {
   logSystem?(input: { sessionId: string; content: string; status: string; phase?: string }): void;
   /** Reads one newest-first log page for a task (7-day window, opaque cursor). */
   logs?(query: StageLogQuery): StageLogPage;
+  /** Injectable clock for rotation age/history tests. */
+  now?(): number;
+  /** Rotation scan cadence; tests drive `runRotationMaintenance` directly. */
+  rotationScanIntervalMs?: number;
+  /** How long a pending handoff may wait before alerting without interrupting the run. */
+  rotationHandoffTimeoutMs?: number;
+  /** How long to wait for a native id after input acceptance before treating the result as unknown. */
+  rotationProofTimeoutMs?: number;
 };
 
 /** The single host-side authority for resident bindings; consumed by the IPC service and bootstrap. */
@@ -79,6 +128,8 @@ function isWaitingForWorkerHandoff(run: ChatRunSnapshot | null | undefined): boo
 function causeAlerts(cause: ResidentStopCause): boolean {
   return cause === 'completed' || cause === 'failed' || cause === 'recovery_failed';
 }
+
+const ROTATION_MCP_UNAVAILABLE = '当前 app-server 会话未加载 stage_log MCP，无法轮换；已保留原会话，请重新加载后再试。';
 
 function terminalStatus(
   cause: ResidentStopCause,
@@ -131,6 +182,12 @@ function readBoolean(payload: Record<string, unknown>, key: string): boolean {
  */
 export function createResidentHostService(dependencies: ResidentHostDependencies) {
   const { runtime } = dependencies;
+  const now = dependencies.now ?? (() => Date.now());
+  let rotationSettings: ResidentRotationSettings = { ...DEFAULT_RESIDENT_ROTATION };
+  /** Automatic rotation and cleanup wait for the plugin's `configureRotation` sync. */
+  let rotationPolicySynced = false;
+  let rotationTimer: ReturnType<typeof setInterval> | null = null;
+  const rotationInFlight = new Set<string>();
 
   /** Lifecycle logging is best-effort and must never change a state transition. */
   function logSystem(sessionId: string, content: string, status: string, phase?: string): void {
@@ -183,6 +240,9 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
         sandboxMode: record.sandboxMode,
       },
       terminal: record.terminal,
+      rotationEnabled: record.rotationEnabled ?? false,
+      rotationCount: record.rotationCount ?? 0,
+      rotationError: record.rotationError ?? null,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     };
@@ -198,6 +258,220 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
 
   function emitChanged(taskIds: string[]): void {
     dependencies.emitEvent({ channel: 'cloudcli-scheduler-resident', kind: 'event', event: 'changed', value: { taskIds } });
+  }
+
+  function generationOf(record: ResidentBindingRecord): number {
+    return record.rotationCount ?? 0;
+  }
+
+  function generationStartedAt(record: ResidentBindingRecord): number {
+    const raw = record.generationStartedAt ?? record.createdAt;
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : now();
+  }
+
+  async function sessionSizeBytes(sessionId: string): Promise<number> {
+    const session = sessionsDb.getSessionById(sessionId);
+    if (!session?.jsonl_path) return 0;
+    try {
+      return (await stat(session.jsonl_path)).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  function hasOwedWork(record: ResidentBindingRecord): boolean {
+    if (workerHandoffWait.has(record.taskId)) return true;
+    if (sessionDraftsDb.hasQueuedMessages(record.sessionId)) return true;
+    const settings = sessionRuntimeDb.get(record.sessionId);
+    const state = runtime.getState?.('codex', record.sessionId);
+    return Boolean(
+      settings.queueHeld
+      || state?.queueHeld
+      || state?.goal?.status === 'active'
+      || ['starting', 'stopping', 'stopFailed'].includes(state?.phase ?? ''),
+    );
+  }
+
+  function rotationAllowed(record: ResidentBindingRecord): boolean {
+    return dependencies.isPluginEnabled()
+      && rotationPolicySynced
+      && rotationSettings.enabled
+      && record.enabled
+      && Boolean(record.rotationEnabled)
+      && !record.stopCause;
+  }
+
+  function rotationStageLogAvailable(
+    sessionId: string,
+    runtimeMode?: string | null,
+    allowStarting = false,
+  ): boolean {
+    const mode = runtimeMode ?? sessionRuntimeDb.get(sessionId).runtime;
+    if (mode !== 'app-server') return true;
+    const state = runtime.getState?.('codex', sessionId);
+    return state?.stageLogEnabled === true
+      || (allowStarting && state?.phase === 'starting');
+  }
+
+  function handoffMatches(record: ResidentBindingRecord, handoff: ResidentRotationHandoffRecord | null): boolean {
+    return Boolean(
+      handoff
+      && handoff.sessionId === record.sessionId
+      && handoff.providerSessionId === record.providerSessionId
+      && handoff.executionId === (record.executionId ?? '')
+      && handoff.generation === generationOf(record),
+    );
+  }
+
+  function announceCandidateRemoved(handoff: ResidentRotationHandoffRecord): void {
+    if (!handoff.candidateSessionId) return;
+    const binding = residentBindingsDb.getByTaskId(handoff.taskId);
+    sessionsDb.updateSessionIsArchived(handoff.candidateSessionId, true);
+    dependencies.announceSessionRemoved(handoff.candidateSessionId, binding?.projectId || null);
+  }
+
+  function abandonRotationHandoffSync(taskId: string): void {
+    const handoff = residentRotationDb.getHandoff(taskId);
+    if (!handoff) return;
+    if (handoff.candidateSessionId) announceCandidateRemoved(handoff);
+    residentRotationDb.deleteHandoff(taskId);
+  }
+
+  async function stopRotationCandidate(taskId: string): Promise<boolean> {
+    const handoff = residentRotationDb.getHandoff(taskId);
+    if (!handoff || !handoff.candidateSessionId) return true;
+    const candidateSessionId = handoff.candidateSessionId;
+    const run = chatRunRegistry.getRun(candidateSessionId);
+    const nativeState = runtime.getState?.('codex', candidateSessionId);
+    const active = run?.status === 'running'
+      || runtime.hasBackgroundWork(candidateSessionId)
+      || ['starting', 'running', 'stopping', 'stopFailed'].includes(nativeState?.phase ?? '');
+    if (!active) return true;
+    let stopped = false;
+    try {
+      stopped = await runtime.abort('codex', candidateSessionId);
+    } catch (error) {
+      console.error('[ProjectScheduler] Rotation candidate abort failed', {
+        taskId,
+        sessionId: candidateSessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (!stopped) {
+      const reason = '轮换候选未能确认停止；候选保留并继续隐藏。';
+      residentRotationDb.updateHandoff(taskId, { error: reason });
+      residentBindingsDb.update(taskId, { rotationError: reason });
+      emitChanged([taskId]);
+      return false;
+    }
+    if (run?.status === 'running') {
+      chatRunRegistry.completeRunIfCurrent(run, { exitCode: 0, aborted: true });
+    }
+    return true;
+  }
+
+  async function cancelRotationHandoff(
+    taskId: string,
+    options: { stopCandidate?: boolean; error?: string | null } = {},
+  ): Promise<boolean> {
+    const handoff = residentRotationDb.getHandoff(taskId);
+    if (!handoff) return true;
+    if (options.stopCandidate !== false && !(await stopRotationCandidate(taskId))) {
+      return false;
+    }
+    const latest = residentRotationDb.getHandoff(taskId);
+    if (!latest) return true;
+    if (latest.candidateSessionId) announceCandidateRemoved(latest);
+    residentRotationDb.deleteHandoff(taskId);
+    if (options.error !== undefined && residentBindingsDb.getByTaskId(taskId)) {
+      residentBindingsDb.update(taskId, { rotationError: options.error });
+    }
+    return true;
+  }
+
+  function recordRotationError(record: ResidentBindingRecord, message: string): void {
+    const current = residentBindingsDb.getByTaskId(record.taskId);
+    if (!current) return;
+    residentBindingsDb.update(record.taskId, { rotationError: message });
+    logSystem(current.sessionId, `轮换失败：${message}`, 'rotation_failed', 'rotation');
+    emitChanged([record.taskId]);
+  }
+
+  function commitRotationFailure(record: ResidentBindingRecord, reason: string): void {
+    const current = residentBindingsDb.getByTaskId(record.taskId);
+    if (!current) return;
+    residentBindingsDb.update(current.taskId, { rotationError: reason });
+    if (current.status === 'running' || current.status === 'stopping') {
+      commitTerminal(current, 'failed', {
+        reason,
+        executionId: current.executionId,
+        failed: true,
+      });
+    } else {
+      logSystem(current.sessionId, `轮换失败：${reason}`, 'rotation_failed', 'rotation');
+      emitChanged([current.taskId]);
+    }
+  }
+
+  async function markRotationUnknown(
+    record: ResidentBindingRecord,
+    reason: string,
+  ): Promise<void> {
+    const stopped = await stopRotationCandidate(record.taskId);
+    const latest = residentRotationDb.getHandoff(record.taskId);
+    if (stopped && latest?.candidateSessionId) {
+      sessionsDb.updateSessionIsArchived(latest.candidateSessionId, true);
+      dependencies.announceSessionRemoved(latest.candidateSessionId, record.projectId || null);
+    }
+    residentRotationDb.updateHandoff(record.taskId, { status: 'unknown', error: reason });
+    recordRotationError(record, reason);
+    commitRotationFailure(record, reason);
+  }
+
+  async function waitForRotationAcceptance(
+    accepted: Promise<void>,
+    settled: Promise<{ started: boolean; error: string | null; deliveryUnknown?: boolean }>,
+    timeoutMs: number,
+  ): Promise<
+    | { kind: 'accepted' }
+    | { kind: 'failed'; error: string }
+    | { kind: 'timeout' }
+  > {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<{ kind: 'timeout' }>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([
+        accepted.then(() => ({ kind: 'accepted' as const })),
+        settled.then((result) => (
+          result.started
+            ? { kind: 'accepted' as const }
+            : { kind: 'failed' as const, error: result.error ?? 'The rotation turn could not start.' }
+        )),
+        timeout,
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function waitForCandidateNativeId(
+    sessionId: string,
+    timeoutMs: number,
+  ): Promise<string | null> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() <= deadline) {
+      const session = sessionsDb.getSessionById(sessionId);
+      if (session?.provider_session_id) return session.provider_session_id;
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, ROTATION_PROOF_POLL_MS);
+        timer.unref?.();
+      });
+    }
+    return null;
   }
 
   /**
@@ -273,8 +547,20 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
    */
   function trackRunStarted(run: ChatRunSnapshot & { sessionId: string }): void {
     if (run.dispatch.origin === 'control') return;
+    // A run in a retired generation is explicit reuse, not mere history viewing.
+    if (residentRotationDb.markHistoryReused(run.sessionId)) {
+      dependencies.announceSession(run.sessionId);
+    }
+    const candidateHandoff = residentRotationDb.getHandoffByCandidateSession(run.sessionId);
+    if (candidateHandoff) {
+      residentRotationDb.updateHandoff(candidateHandoff.taskId, {
+        candidateExecutionId: run.executionId,
+      });
+      return;
+    }
     const record = residentBindingsDb.getBySessionId(run.sessionId);
     if (!record) return;
+    const settings = sessionRuntimeDb.get(run.sessionId);
     // Every real run in the bound session is tracked, whoever asked for it: the
     // user continues the same conversation from the foreground, so a new turn
     // must show as running and be able to recover after a restart. A disabled
@@ -288,7 +574,14 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
       model: run.dispatch.model,
       effort: run.dispatch.effort,
       runtime: run.dispatch.runtimeMode,
+      cwd: run.dispatch.cwd ?? record.cwd ?? sessionsDb.getSessionById(run.sessionId)?.project_path ?? null,
+      mode: settings.mode,
+      modelProvider: settings.modelSelection?.modelProvider ?? record.modelProvider ?? null,
     });
+    const handoff = residentRotationDb.getHandoff(record.taskId);
+    if (handoff && handoff.executionId !== run.executionId) {
+      void cancelRotationHandoff(record.taskId, { stopCandidate: true });
+    }
     // An ordinary new turn — the Worker wake included — supersedes the handoff wait;
     // a control turn never reaches here, which is what keeps that episode open.
     workerHandoffWait.delete(record.taskId);
@@ -320,6 +613,26 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
     record: ResidentBindingRecord,
     cause: ResidentStopCause,
   ): Promise<ResidentBindingRecord> {
+    // A candidate may have started while the old turn was ending. Stopping or
+    // disabling the task must stop that hidden candidate too, never leave it
+    // running after the binding is marked stopped.
+    const handoff = residentRotationDb.getHandoff(record.taskId);
+    const rotating = rotationInFlight.has(record.taskId) || Boolean(handoff);
+    if (handoff) {
+      if (!(await cancelRotationHandoff(record.taskId, { stopCandidate: true }))) {
+        throw new AppError('The rotation candidate did not confirm its stop.', {
+          code: 'stop_failed',
+          statusCode: 409,
+        });
+      }
+    }
+    if (
+      rotating
+      && (record.status === 'running' || record.status === 'stopping')
+      && !hasActiveRun(record.sessionId)
+    ) {
+      return commitTerminal(record, cause, { failed: false });
+    }
     // The database can say `stopped` while the user is chatting in the original
     // session; a stop must still reach that real run. Without an actual run (and
     // without an open binding episode) there is nothing to stop.
@@ -396,6 +709,8 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
 
     const project = session.project_path ? projectsDb.getProjectPath(session.project_path) : null;
     const settings = provider === 'codex' ? sessionRuntimeDb.get(sessionId) : null;
+    const runtimeMode = run?.dispatch.runtimeMode ?? settings?.runtime ?? null;
+    const stageLogReady = rotationStageLogAvailable(sessionId, runtimeMode, true);
     const record = residentBindingsDb.insert({
       taskId,
       sessionId,
@@ -415,7 +730,18 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
       sandboxMode: run?.dispatch.sandboxMode ?? null,
       model: run?.dispatch.model ?? session.model,
       effort: run?.dispatch.effort ?? session.effort,
-      runtime: run?.dispatch.runtimeMode ?? settings?.runtime ?? null,
+      runtime: runtimeMode,
+      rotationEnabled: rotationSettings.enabled && stageLogReady,
+      rotationCount: 0,
+      rotationError: rotationSettings.enabled && !stageLogReady
+        ? ROTATION_MCP_UNAVAILABLE
+        : null,
+      rotationMemory: null,
+      rotationMemoryAt: null,
+      generationStartedAt: new Date(run?.startedAt ?? now()).toISOString(),
+      cwd: run?.dispatch.cwd ?? session.project_path ?? null,
+      mode: settings?.mode ?? null,
+      modelProvider: settings?.modelSelection?.modelProvider ?? null,
     });
     logSystem(sessionId, '已设为常驻任务', 'adopted', 'adopt');
     emitChanged([taskId]);
@@ -443,6 +769,13 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
       // `disabled`, so the episode never alerts and the binding stays protected.
       if (record.status === 'running' || record.status === 'stopping') {
         await stopBinding(record, 'disabled');
+      } else if (residentRotationDb.getHandoff(taskId)) {
+        if (!(await cancelRotationHandoff(taskId, { stopCandidate: true }))) {
+          throw new AppError('The rotation candidate did not confirm its stop.', {
+            code: 'stop_failed',
+            statusCode: 409,
+          });
+        }
       } else {
         emitChanged([taskId]);
       }
@@ -491,6 +824,26 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
     return { binding: toView(stopped) };
   }
 
+  /**
+   * Reads the session's current dispatch settings so rotation and resume never
+   * reuse a stale binding snapshot after the user tightened or changed them.
+   * The binding is only the fallback for fields the session row cannot supply;
+   * runtime and mode use the runtime settings' own deployment defaults.
+   */
+  function currentBindingSelection(record: ResidentBindingRecord) {
+    const session = sessionsDb.getSessionById(record.sessionId);
+    const settings = sessionRuntimeDb.get(record.sessionId);
+    return {
+      permissionMode: session?.permission_mode ?? record.permissionMode ?? null,
+      model: session?.model ?? record.model ?? null,
+      effort: session?.effort ?? record.effort ?? null,
+      runtime: settings.runtime,
+      mode: settings.mode,
+      modelProvider: settings.modelSelection?.modelProvider ?? record.modelProvider ?? null,
+      cwd: record.cwd ?? session?.project_path ?? null,
+    };
+  }
+
   /** Sends one trusted continue turn in the original native session, then releases the held queue. */
   async function resume(record: ResidentBindingRecord): Promise<ResidentContinueResult> {
     // A retired provider cannot be continued here; report it instead of asking a
@@ -508,13 +861,14 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
     ) {
       return { accepted: false, executionId: null, reason: 'already_running' };
     }
+    const selection = currentBindingSelection(record);
     const admission = dependencies.continueTurn({
       sessionId: record.sessionId,
-      // Keep the permission/model the binding actually dispatch-recorded; a
-      // resume must not silently fall back to provider defaults.
-      permissionMode: record.permissionMode,
-      model: record.model,
-      effort: record.effort,
+      // Resume with the session's current settings; the binding snapshot is
+      // only a fallback for fields the session row does not carry.
+      permissionMode: selection.permissionMode,
+      model: selection.model,
+      effort: selection.effort,
     });
     if (!admission.accepted) {
       if (admission.reason === 'already_running') {
@@ -567,17 +921,513 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
     return { result, binding: toView(residentBindingsDb.getByTaskId(record.taskId)!) };
   }
 
+  function rotationDetail(payload: Record<string, unknown>): ResidentRotationDetail {
+    const record = requireBinding(readString(payload, 'taskId'));
+    return {
+      memory: record.rotationMemory ?? '',
+      history: residentRotationDb.listHistoryForTask(record.taskId).map((row) => ({
+        sessionId: row.sessionId,
+        rotatedAt: row.rotatedAt,
+        sizeBytes: row.sizeBytes,
+        original: row.original,
+      })),
+    };
+  }
+
+  async function configureRotation(payload: Record<string, unknown>): Promise<{ configured: true }> {
+    const settings = readRotationSettings(payload);
+    rotationSettings = settings;
+    rotationPolicySynced = true;
+    if (!settings.enabled) {
+      let failed = false;
+      for (const handoff of residentRotationDb.listHandoffs()) {
+        if (!(await cancelRotationHandoff(handoff.taskId, { stopCandidate: true }))) {
+          failed = true;
+        }
+      }
+      if (failed) {
+        throw new AppError('A rotation candidate did not confirm its stop.', {
+          code: 'stop_failed',
+          statusCode: 409,
+        });
+      }
+    }
+    return { configured: true };
+  }
+
+  async function setRotation(payload: Record<string, unknown>): Promise<{ binding: ResidentBindingView }> {
+    const taskId = readString(payload, 'taskId');
+    const enabled = readBoolean(payload, 'enabled');
+    const existing = requireBinding(taskId);
+    if (enabled && !isSupportedResidentProvider(existing.provider)) {
+      throw retiredProviderError();
+    }
+    if (enabled && rotationSettings.enabled) {
+      const mode = existing.runtime ?? sessionRuntimeDb.get(existing.sessionId).runtime;
+      const active = existing.status === 'running'
+        || existing.status === 'stopping'
+        || hasActiveRun(existing.sessionId);
+      if (active && !rotationStageLogAvailable(existing.sessionId, mode)) {
+        residentBindingsDb.update(taskId, {
+          rotationEnabled: false,
+          rotationError: ROTATION_MCP_UNAVAILABLE,
+        });
+        emitChanged([taskId]);
+        throw new AppError(ROTATION_MCP_UNAVAILABLE, {
+          code: 'rotation_mcp_unavailable',
+          statusCode: 409,
+        });
+      }
+    }
+    if (!enabled && residentRotationDb.getHandoff(taskId)) {
+      if (!(await cancelRotationHandoff(taskId, { stopCandidate: true }))) {
+        throw new AppError('The rotation candidate did not confirm its stop.', {
+          code: 'stop_failed',
+          statusCode: 409,
+        });
+      }
+    }
+    const record = residentBindingsDb.update(taskId, {
+      rotationEnabled: enabled,
+      rotationError: null,
+    })!;
+    emitChanged([taskId]);
+    return { binding: toView(record) };
+  }
+
+  function handleRotationStageLog(
+    sessionId: string,
+    input: StageLogInput,
+  ): Record<string, unknown> | null {
+    const record = residentBindingsDb.getBySessionId(sessionId);
+    if (!record) return null;
+    const handoff = residentRotationDb.getHandoff(record.taskId);
+    if (!handoffMatches(record, handoff)) return null;
+    if (
+      handoff!.status === 'requested'
+      || handoff!.status === 'timed_out'
+      || handoff!.status === 'memory_received'
+    ) {
+      const fields = readRotationMemory(input);
+      if (fields) {
+        const memory = JSON.stringify(fields, null, 2);
+        const maxBytes = rotationSettings.memoryKB * 1024;
+        if (Buffer.byteLength(memory, 'utf8') > maxBytes) {
+          return {
+            pending: true,
+            accepted: false,
+            error: `交接记忆超过 ${rotationSettings.memoryKB} KB，请缩减后重新提交。`,
+            maxMemoryKB: rotationSettings.memoryKB,
+            instruction: rotationInstruction(rotationSettings.memoryKB),
+          };
+        }
+        residentRotationDb.updateHandoff(record.taskId, {
+          status: 'memory_received',
+          memory,
+          error: null,
+        });
+        residentBindingsDb.update(record.taskId, { rotationError: null });
+        logSystem(sessionId, '已接收轮换交接记忆', 'rotation_memory', 'rotation');
+        emitChanged([record.taskId]);
+        return {
+          pending: false,
+          accepted: true,
+          instruction: '交接记忆已接收，请结束当前轮次。',
+        };
+      }
+      if (handoff!.status !== 'memory_received') {
+        return {
+          pending: true,
+          status: handoff!.status,
+          maxMemoryKB: rotationSettings.memoryKB,
+          instruction: rotationInstruction(rotationSettings.memoryKB),
+        };
+      }
+    }
+    if (handoff!.status === 'memory_received') {
+      return {
+        pending: false,
+        accepted: true,
+        instruction: '交接记忆已接收，请结束当前轮次。',
+      };
+    }
+    return {
+      pending: false,
+      status: handoff!.status,
+      instruction: '轮换已进入切换阶段，请勿重复提交。',
+    };
+  }
+
+  /**
+   * Completes one rotation after the old turn has genuinely settled. The old
+   * run is never interrupted; the candidate starts in a fresh app session,
+   * proves native input acceptance and a persisted native id, and only then
+   * replaces both binding ids in one transaction.
+   */
+  async function rotateAfterSettle(
+    record: ResidentBindingRecord,
+    handoff: ResidentRotationHandoffRecord,
+  ): Promise<string | null> {
+    const taskId = record.taskId;
+    const memory = handoff.memory;
+    const oldSession = sessionsDb.getSessionById(record.sessionId);
+    const projectPath = oldSession?.project_path ?? '';
+    const candidateName = oldSession?.custom_name?.trim() || record.name;
+    const candidateSessionId = randomUUID();
+
+    if (!memory || !rotationAllowed(record) || !handoffMatches(record, handoff) || !dependencies.startRotationTurn) {
+      const reason = !dependencies.startRotationTurn
+        ? '轮换入口不可用，已保留原绑定。'
+        : '轮换条件已变化，已保留原绑定。';
+      residentRotationDb.deleteHandoff(taskId);
+      commitRotationFailure(record, reason);
+      return null;
+    }
+
+    try {
+      sessionsDb.createAppSession(candidateSessionId, record.provider, projectPath, candidateName);
+      const selection = currentBindingSelection(record);
+      const {
+        runtime: runtimeMode,
+        mode,
+        model,
+        effort,
+        permissionMode,
+        modelProvider,
+      } = selection;
+      const candidateCwd = selection.cwd ?? projectPath ?? null;
+      if (model) sessionsDb.setSessionModel(candidateSessionId, model);
+      if (effort) sessionsDb.setSessionEffort(candidateSessionId, effort);
+      if (permissionMode) sessionsDb.setSessionPermissionMode(candidateSessionId, permissionMode);
+      sessionRuntimeDb.update(candidateSessionId, {
+        runtime: runtimeMode,
+        mode,
+        queueHeld: false,
+        ...(modelProvider ? { modelSelection: { modelProvider, model } } : {}),
+      });
+
+      // Persist the candidate before starting its run: visibility queries and
+      // the run-start listener both need to recognize it as hidden work.
+      residentRotationDb.updateHandoff(taskId, {
+        status: 'candidate_starting',
+        candidateSessionId,
+        candidateExecutionId: null,
+        error: null,
+      });
+
+      let resolveAccepted: (() => void) | null = null;
+      const acceptedPromise = new Promise<void>((resolve) => { resolveAccepted = resolve; });
+      const admission = dependencies.startRotationTurn({
+        sessionId: candidateSessionId,
+        userId: null,
+        content: rotationContinuationPrompt(memory),
+        options: {
+          ...(permissionMode ? { permissionMode } : {}),
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+          cwd: candidateCwd ?? undefined,
+          projectPath: projectPath || undefined,
+        },
+        onInputAccepted: () => {
+          resolveAccepted?.();
+        },
+      });
+      if (!admission.accepted) {
+        await cancelRotationHandoff(taskId, { stopCandidate: true });
+        commitRotationFailure(record, admission.error);
+        return null;
+      }
+      residentRotationDb.updateHandoff(taskId, {
+        candidateExecutionId: admission.executionId,
+      });
+
+      const timeoutMs = dependencies.rotationHandoffTimeoutMs ?? DEFAULT_ROTATION_HANDOFF_TIMEOUT_MS;
+      const outcome = await waitForRotationAcceptance(acceptedPromise, admission.settled, timeoutMs);
+      if (outcome.kind !== 'accepted') {
+        if (outcome.kind === 'timeout') {
+          const reason = '轮换候选启动结果不明；已保留原绑定并停止重派。';
+          await markRotationUnknown(record, reason);
+          return null;
+        }
+        await cancelRotationHandoff(taskId, { stopCandidate: true });
+        commitRotationFailure(record, outcome.error);
+        return null;
+      }
+
+      const proofTimeout = dependencies.rotationProofTimeoutMs ?? DEFAULT_ROTATION_PROOF_TIMEOUT_MS;
+      const nativeId = await waitForCandidateNativeId(candidateSessionId, proofTimeout);
+      if (!nativeId) {
+        const reason = '轮换候选未确认原生会话 id；已保留原绑定并停止重派。';
+        await markRotationUnknown(record, reason);
+        return null;
+      }
+
+      const oldSizeBytes = await sessionSizeBytes(record.sessionId);
+      const current = residentBindingsDb.getByTaskId(taskId);
+      const latestHandoff = residentRotationDb.getHandoff(taskId);
+      if (
+        !current
+        || !latestHandoff
+        || !handoffMatches(current, latestHandoff)
+        || latestHandoff.candidateSessionId !== candidateSessionId
+        || latestHandoff.candidateExecutionId !== admission.executionId
+        || !rotationAllowed(current)
+        || current.status !== 'running'
+      ) {
+        const cancelled = await cancelRotationHandoff(taskId, { stopCandidate: true });
+        if (
+          current?.status === 'running'
+          && !current.stopCause
+          && current.executionId === handoff.executionId
+          && !chatRunRegistry.isProcessing(current.sessionId)
+        ) {
+          commitRotationFailure(
+            current,
+            cancelled
+              ? '轮换切换时条件已变化；已保留原绑定。'
+              : '轮换候选未能确认停止；候选保留并继续隐藏。',
+          );
+        }
+        return null;
+      }
+
+      const rotatedAt = new Date(now()).toISOString();
+      const updated = residentBindingsDb.completeRotation({
+        taskId,
+        expected: {
+          sessionId: current.sessionId,
+          providerSessionId: current.providerSessionId,
+          executionId: current.executionId,
+          generation: generationOf(current),
+        },
+        next: {
+          sessionId: candidateSessionId,
+          providerSessionId: nativeId,
+          executionId: admission.executionId,
+        },
+        memory,
+        rotatedAt,
+        oldSizeBytes,
+        original: generationOf(current) === 0,
+        snapshot: {
+          permissionMode,
+          model,
+          effort,
+          runtime: runtimeMode,
+          mode,
+          modelProvider,
+          cwd: candidateCwd,
+        },
+      });
+      if (!updated) {
+        const cancelled = await cancelRotationHandoff(taskId, { stopCandidate: true });
+        commitRotationFailure(
+          current,
+          cancelled
+            ? '轮换切换时绑定已变化；已保留原绑定。'
+            : '轮换候选未能确认停止；候选保留并继续隐藏。',
+        );
+        return null;
+      }
+
+      if (current.visible) {
+        dependencies.announceSessionRemoved(current.sessionId, current.projectId || null);
+      }
+      if (updated.visible) {
+        dependencies.announceSession(updated.sessionId);
+      } else {
+        dependencies.announceSessionRemoved(updated.sessionId, updated.projectId || null);
+      }
+      logSystem(updated.sessionId, '常驻任务已轮换到新会话', 'rotated', 'rotation');
+      emitChanged([taskId]);
+      return candidateSessionId;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      const cancelled = await cancelRotationHandoff(taskId, { stopCandidate: true });
+      commitRotationFailure(
+        record,
+        cancelled
+          ? `轮换失败：${reason}`
+          : '轮换候选未能确认停止；候选保留并继续隐藏。',
+      );
+      return null;
+    }
+  }
+
+  async function checkRotationTimeouts(): Promise<void> {
+    const timeoutMs = dependencies.rotationHandoffTimeoutMs ?? DEFAULT_ROTATION_HANDOFF_TIMEOUT_MS;
+    for (const handoff of residentRotationDb.listHandoffs()) {
+      if (handoff.status !== 'requested' && handoff.status !== 'memory_received') continue;
+      const requestedAt = Date.parse(handoff.requestedAt);
+      if (!Number.isFinite(requestedAt) || now() - requestedAt < timeoutMs) continue;
+      const reason = '轮换交接超时，当前运行保留且不会强制中断。';
+      residentRotationDb.updateHandoff(handoff.taskId, { status: 'timed_out', error: reason });
+      const record = residentBindingsDb.getByTaskId(handoff.taskId);
+      if (record) recordRotationError(record, reason);
+    }
+  }
+
+  async function scanActiveRotations(): Promise<void> {
+    const maxSizeBytes = rotationSettings.maxSizeMB * 1024 * 1024;
+    const maxAgeMs = rotationSettings.maxAgeHours * 3_600_000;
+    for (const record of residentBindingsDb.list()) {
+      if (suspended || rotationInFlight.has(record.taskId)) continue;
+      if (!rotationAllowed(record) || record.status !== 'running') continue;
+      if (!chatRunRegistry.isProcessing(record.sessionId)) continue;
+      if (hasOwedWork(record)) continue;
+      const existing = residentRotationDb.getHandoff(record.taskId);
+      if (existing) {
+        if (handoffMatches(record, existing)) continue;
+        await cancelRotationHandoff(record.taskId, { stopCandidate: true });
+        continue;
+      }
+      const sizeBytes = await sessionSizeBytes(record.sessionId);
+      const current = residentBindingsDb.getByTaskId(record.taskId);
+      if (
+        !current
+        || !rotationAllowed(current)
+        || current.status !== 'running'
+        || !chatRunRegistry.isProcessing(current.sessionId)
+        || hasOwedWork(current)
+        || residentRotationDb.getHandoff(current.taskId)
+      ) {
+        continue;
+      }
+      const ageMs = Math.max(0, now() - generationStartedAt(current));
+      if (sizeBytes < maxSizeBytes && ageMs < maxAgeMs) continue;
+      const mode = current.runtime ?? sessionRuntimeDb.get(current.sessionId).runtime;
+      if (mode === 'app-server' && !rotationStageLogAvailable(current.sessionId, mode)) {
+        if (current.rotationEnabled || current.rotationError !== ROTATION_MCP_UNAVAILABLE) {
+          residentBindingsDb.update(current.taskId, {
+            rotationEnabled: false,
+            rotationError: ROTATION_MCP_UNAVAILABLE,
+          });
+          logSystem(current.sessionId, ROTATION_MCP_UNAVAILABLE, 'rotation_unavailable', 'rotation');
+          emitChanged([current.taskId]);
+        }
+        continue;
+      }
+      const snapshot = chatRunRegistry.getSnapshot(current.sessionId);
+      const executionId = snapshot?.executionId ?? current.executionId;
+      if (!executionId) continue;
+
+      residentRotationDb.createHandoff({
+        taskId: current.taskId,
+        generation: generationOf(current),
+        sessionId: current.sessionId,
+        providerSessionId: current.providerSessionId,
+        executionId,
+        requestedAt: new Date(now()).toISOString(),
+      });
+      logSystem(
+        current.sessionId,
+        `达到轮换阈值（${sizeBytes} 字节 / ${Math.floor(ageMs / 60_000)} 分钟），已请求交接记忆`,
+        'rotation_requested',
+        'rotation',
+      );
+      emitChanged([current.taskId]);
+
+      const session = sessionsDb.getSessionById(current.sessionId);
+      const state = runtime.getState?.('codex', current.sessionId);
+      const run = chatRunRegistry.getRun(current.sessionId);
+      if (
+        mode === 'app-server'
+        && state?.turnId
+        && run?.writer
+        && runtime.control
+      ) {
+        void runtime.control(
+          'codex',
+          current.sessionId,
+          {
+            action: 'steer',
+            expectedTurnId: state.turnId,
+            requestId: randomUUID(),
+            content: rotationInstruction(rotationSettings.memoryKB),
+            attachments: [],
+          },
+          {
+            sessionId: current.sessionId,
+            cwd: current.cwd ?? session?.project_path ?? undefined,
+            projectPath: session?.project_path ?? undefined,
+          },
+          run.writer,
+        ).catch((error: unknown) => {
+          logSystem(
+            current.sessionId,
+            `轮换 steer 未送达：${error instanceof Error ? error.message : String(error)}`,
+            'rotation_steer_failed',
+            'rotation',
+          );
+        });
+      }
+    }
+  }
+
+  let maintenanceInFlight: Promise<void> | null = null;
+  async function runRotationMaintenance(): Promise<void> {
+    if (
+      suspended
+      || !dependencies.isPluginEnabled()
+      || !rotationPolicySynced
+    ) {
+      return;
+    }
+    if (maintenanceInFlight) return maintenanceInFlight;
+    maintenanceInFlight = (async () => {
+      if (!rotationSettings.enabled) {
+        for (const handoff of residentRotationDb.listHandoffs()) {
+          await cancelRotationHandoff(handoff.taskId, { stopCandidate: true });
+        }
+        return;
+      }
+      await checkRotationTimeouts();
+      await scanActiveRotations();
+      await cleanupRotationHistory({
+        settings: rotationSettings,
+        now,
+        runtime,
+        deleteCodexThread: dependencies.deleteCodexThread,
+        invalidateSessionHistory: dependencies.invalidateSessionHistory,
+      });
+    })().finally(() => { maintenanceInFlight = null; });
+    return maintenanceInFlight;
+  }
+
   async function remove(payload: Record<string, unknown>): Promise<{ removed: true; sessionId: string }> {
     const record = requireBinding(readString(payload, 'taskId'));
     if (
       record.status === 'running'
       || record.status === 'stopping'
+      || rotationInFlight.has(record.taskId)
       || chatRunRegistry.isProcessing(record.sessionId)
     ) {
       throw new AppError('Stop the resident task before removing it.', {
         code: 'active_execution',
         statusCode: 409,
       });
+    }
+    if (residentRotationDb.getHandoff(record.taskId)) {
+      if (!(await cancelRotationHandoff(record.taskId, { stopCandidate: true }))) {
+        throw new AppError('The rotation candidate did not confirm its stop.', {
+          code: 'stop_failed',
+          statusCode: 409,
+        });
+      }
+    }
+    const history = residentRotationDb.listHistoryForTask(record.taskId);
+    residentRotationDb.removeHistoryByTask(record.taskId);
+    for (const row of history) {
+      const ownedElsewhere = residentBindingsDb.isSessionProtected(row.sessionId)
+        || residentBindingsDb.isProviderSessionProtected('codex', row.providerSessionId)
+        || scheduledTaskSessionsDb.isSessionProtected(row.sessionId)
+        || scheduledTaskSessionsDb.isProviderSessionProtected('codex', row.providerSessionId);
+      if (row.original || row.reused || ownedElsewhere) {
+        dependencies.announceSession(row.sessionId);
+      } else {
+        sessionsDb.updateSessionIsArchived(row.sessionId, true);
+        dependencies.announceSessionRemoved(row.sessionId, record.projectId || null);
+      }
     }
     residentBindingsDb.remove(record.taskId);
     workerHandoffWait.delete(record.taskId);
@@ -598,6 +1448,7 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
     const record = residentBindingsDb.getBySessionId(sessionId);
     if (!record) return;
     if (record.status !== 'running' && record.status !== 'stopping') return;
+    if (rotationInFlight.has(record.taskId)) return;
     if (chatRunRegistry.isProcessing(sessionId)) return;
     const latestRun = chatRunRegistry.getSnapshot(sessionId);
     const run = latestRun?.dispatch.origin === 'control' ? null : latestRun;
@@ -619,7 +1470,122 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
         : run?.aborted
           ? 'user_stopped'
           : failed ? 'failed' : 'completed');
+
+    const handoff = residentRotationDb.getHandoff(record.taskId);
+    if (handoff) {
+      const canRotate = !failed
+        && cause === 'completed'
+        && rotationAllowed(record)
+        && handoffMatches(record, handoff);
+      if (canRotate) {
+        if (handoff.memory && (handoff.status === 'memory_received' || handoff.status === 'timed_out')) {
+          rotationInFlight.add(record.taskId);
+          let switchedSessionId: string | null = null;
+          void rotateAfterSettle(record, handoff)
+            .then((candidateSessionId) => {
+              switchedSessionId = candidateSessionId;
+            })
+            .catch((error: unknown) => {
+              const reason = error instanceof Error ? error.message : String(error);
+              commitRotationFailure(record, `轮换失败：${reason}`);
+            })
+            .finally(() => {
+              rotationInFlight.delete(record.taskId);
+              const completedSnapshot = switchedSessionId
+                ? chatRunRegistry.getSnapshot(switchedSessionId)
+                : null;
+              if (switchedSessionId && completedSnapshot?.status === 'completed') {
+                queueMicrotask(() => settleCompletedRun(
+                  switchedSessionId!,
+                  completedSnapshot,
+                  true,
+                ));
+              }
+            });
+          return;
+        }
+        if (handoff.candidateSessionId) {
+          void cancelRotationHandoff(record.taskId, { stopCandidate: true });
+        } else {
+          residentRotationDb.deleteHandoff(record.taskId);
+        }
+        const reason = '轮换交接未提供结构化记忆，已保留原绑定。';
+        residentBindingsDb.update(record.taskId, { rotationError: reason });
+        commitTerminal(record, 'failed', { reason, failed: true });
+        return;
+      }
+      // A stop, disable, policy change or stale generation cancels the
+      // handoff; the ordinary terminal path below keeps its original meaning.
+      if (handoff.candidateSessionId) {
+        void cancelRotationHandoff(record.taskId, { stopCandidate: true });
+      } else {
+        residentRotationDb.deleteHandoff(record.taskId);
+      }
+    }
     commitTerminal(record, cause, { failed });
+  }
+
+  /**
+   * Applies the completion listener's full terminal gate. Rotation candidates
+   * can finish before their binding switch, so their completed snapshot is
+   * replayed here once the new binding exists; idle candidates then settle
+   * exactly like an ordinary resident run.
+   */
+  function settleCompletedRun(
+    sessionId: string,
+    snapshot: ChatRunSnapshot,
+    settleWhenIdle = false,
+  ): void {
+    try {
+      if (suspended || snapshot.dispatch.origin === 'control') return;
+      const current = residentBindingsDb.getBySessionId(sessionId);
+      if (!current || (current.status !== 'running' && current.status !== 'stopping')) return;
+      if (settleWhenIdle && current.executionId !== snapshot.executionId) return;
+      if (snapshot.deferred) return;
+      if (snapshot.aborted) {
+        void cancelRotationHandoff(current.taskId, { stopCandidate: true });
+        commitTerminal(current, current.stopCause ?? 'user_stopped', { failed: false });
+        return;
+      }
+      if (
+        current.enabled
+        && !current.stopCause
+        && isWaitingForWorkerHandoff(snapshot)
+      ) {
+        void cancelRotationHandoff(current.taskId, { stopCandidate: true });
+        workerHandoffWait.set(current.taskId, snapshot.executionId);
+        return;
+      }
+      if (snapshot.goalActive || snapshot.stopping) {
+        void cancelRotationHandoff(current.taskId, { stopCandidate: true });
+        return;
+      }
+      const settings = sessionRuntimeDb.get(sessionId);
+      const nativeState = runtime.getState?.('codex', sessionId);
+      const held = Boolean(settings.queueHeld) || Boolean(nativeState?.queueHeld);
+      if (!held) {
+        if (
+          settleWhenIdle
+          && !runtime.hasBackgroundWork(sessionId)
+          && !hasOwedWork(current)
+        ) {
+          onSessionSettled(sessionId);
+        }
+        return;
+      }
+      void cancelRotationHandoff(current.taskId, { stopCandidate: true });
+      const failed = Boolean(snapshot.hadError || snapshot.success === false);
+      commitTerminal(
+        current,
+        current.stopCause ?? (!current.enabled ? 'disabled' : failed ? 'failed' : 'completed'),
+        { failed },
+      );
+    } catch (error) {
+      console.error('[ProjectScheduler] Failed to settle a resident run', {
+        sessionId,
+        error: String(error),
+      });
+    }
   }
 
   /**
@@ -645,6 +1611,15 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
       if (!isHoldingWorkerHandoff(record)) continue;
       if (sessionRuntimeDb.get(record.sessionId).runtime !== 'app-server') continue;
       commitTerminal(record, 'user_stopped', { failed: false });
+    }
+    for (const handoff of residentRotationDb.listHandoffs()) {
+      const record = residentBindingsDb.getByTaskId(handoff.taskId);
+      if (
+        record?.runtime === 'app-server'
+        || sessionRuntimeDb.get(handoff.sessionId).runtime === 'app-server'
+      ) {
+        abandonRotationHandoffSync(handoff.taskId);
+      }
     }
   }
 
@@ -679,6 +1654,7 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
     if (!record || record.executionId !== target.executionId) return false;
     if (record.status !== 'running' && record.status !== 'stopping') return false;
     if (workerHandoffWait.get(record.taskId) !== target.executionId) return false;
+    void cancelRotationHandoff(record.taskId, { stopCandidate: true });
     commitTerminal(record, 'user_stopped', { failed: false });
     return true;
   }
@@ -694,6 +1670,25 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
   async function recoverAfterRestart(): Promise<void> {
     if (recovered) return;
     recovered = true;
+    // A candidate whose start result was never proven must not be followed by
+    // blindly resuming the old generation. Keep the original binding, surface
+    // the alert, and let an explicit user action decide what happens next.
+    const blockedRotationTasks = new Map<string, string>();
+    for (const handoff of residentRotationDb.listHandoffs()) {
+      if (
+        handoff.candidateSessionId
+        || handoff.status === 'candidate_starting'
+        || handoff.status === 'unknown'
+      ) {
+        const reason = '重启时轮换候选结果不明；已保留原绑定，不会继续旧代。';
+        residentRotationDb.updateHandoff(handoff.taskId, { status: 'unknown', error: reason });
+        blockedRotationTasks.set(handoff.taskId, reason);
+      } else {
+        // A request that never started a candidate died with the previous
+        // process. Drop its stale memory and resume the normal generation.
+        residentRotationDb.deleteHandoff(handoff.taskId);
+      }
+    }
     // A persisted `running` row belongs to the previous host process: there is no
     // live registry run for it here. Mark those rows stopped first so the normal
     // continue gate (which refuses an active binding) admits exactly one turn.
@@ -724,6 +1719,13 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
       }
       if (!record.enabled) {
         commitTerminal(record, 'disabled');
+        continue;
+      }
+      const blockedReason = blockedRotationTasks.get(record.taskId);
+      if (blockedReason) {
+        residentBindingsDb.update(record.taskId, { rotationError: blockedReason });
+        logSystem(record.sessionId, `重启恢复失败：${blockedReason}`, 'recovery_failed', 'recovery');
+        commitTerminal(record, 'recovery_failed', { reason: blockedReason });
         continue;
       }
       if (!pluginEnabled) continue;
@@ -761,50 +1763,18 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
         }
       });
       unsubscribeRunCompleted = onChatRunCompleted((sessionId, snapshot) => {
-        try {
-          if (suspended || snapshot.dispatch.origin === 'control') return;
-          const current = residentBindingsDb.getBySessionId(sessionId);
-          if (!current || (current.status !== 'running' && current.status !== 'stopping')) return;
-          // A deferred wake-up released a reservation whose native turn never
-          // started; it is neither a Stop nor a completion of the episode.
-          if (snapshot.deferred) return;
-          // An abort confirmed by the provider is a finished episode even when a
-          // held queue or a Stop keeps the dispatcher from ever reporting the
-          // session settled. A foreground chat.abort lands here too.
-          if (snapshot.aborted) {
-            commitTerminal(current, current.stopCause ?? 'user_stopped', { failed: false });
-            return;
-          }
-          // An explicit handoff is a middle turn while its Worker continues; it must not
-          // settle (or fail) the episode. The Worker notification's ordinary turn settles it.
-          // Recorded on the host: the registry's snapshot is replaced by the next run (a
-          // manual compaction's control turn) while the handoff is still open.
-          if (current.enabled && !current.stopCause && isWaitingForWorkerHandoff(snapshot)) {
-            workerHandoffWait.set(current.taskId, snapshot.executionId);
-            return;
-          }
-          // The terminal boundary itself says a Codex goal still owns the thread,
-          // or a Stop is still in flight: the next native turn will follow, so
-          // this completion is a middle turn, not the finished episode. Never
-          // clear the hold for this (that would release the saved queue).
-          if (snapshot.goalActive || snapshot.stopping) return;
-          // A user-held queue is not pending automatic work: the saved entries
-          // wait for an explicit resume, so the monitor must stop here instead of
-          // staying "running" forever (and being revived by a restart).
-          const settings = sessionRuntimeDb.get(sessionId);
-          const nativeState = runtime.getState?.('codex', sessionId);
-          const held = Boolean(settings.queueHeld) || Boolean(nativeState?.queueHeld);
-          if (!held) return;
-          const failed = Boolean(snapshot.hadError || snapshot.success === false);
-          commitTerminal(
-            current,
-            current.stopCause ?? (!current.enabled ? 'disabled' : failed ? 'failed' : 'completed'),
-            { failed },
-          );
-        } catch (error) {
-          console.error('[ProjectScheduler] Failed to settle a resident run', { sessionId, error: String(error) });
-        }
+        settleCompletedRun(sessionId, snapshot);
       });
+      if (!rotationTimer) {
+        rotationTimer = setInterval(() => {
+          void runRotationMaintenance().catch((error: unknown) => {
+            console.error('[ProjectScheduler] Rotation maintenance failed', {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }, dependencies.rotationScanIntervalMs ?? DEFAULT_ROTATION_SCAN_INTERVAL_MS);
+        rotationTimer.unref?.();
+      }
     },
 
     async shutdown(): Promise<void> {
@@ -812,6 +1782,10 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
       // leave `running` rows for the next start's recovery, without committing
       // anything or alerting.
       suspended = true;
+      if (rotationTimer) {
+        clearInterval(rotationTimer);
+        rotationTimer = null;
+      }
       unsubscribeRunStarted?.();
       unsubscribeRunStarted = null;
       unsubscribeRunCompleted?.();
@@ -831,6 +1805,9 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
         case 'status': return status(payload);
         case 'setEnabled': return setEnabled(payload);
         case 'setVisible': return setVisible(payload);
+        case 'configureRotation': return configureRotation(payload);
+        case 'setRotation': return setRotation(payload);
+        case 'rotationDetail': return rotationDetail(payload);
         case 'stop': return stop(payload);
         case 'continue': return continueTask(payload);
         case 'remove': return remove(payload);
@@ -850,8 +1827,13 @@ export function createResidentHostService(dependencies: ResidentHostDependencies
       return { bindings: residentBindingsDb.list().map(toView) };
     },
 
+    /** Rotation MCP hook used by the stage-log bridge. */
+    handleRotationStageLog,
+    /** Exposed for focused integration tests; production drives this on a timer. */
+    runRotationMaintenance,
+
     isBusy(): boolean {
-      return residentBindingsDb.list().some(
+      return rotationInFlight.size > 0 || residentBindingsDb.list().some(
         (record) => record.status === 'running' || record.status === 'stopping',
       );
     },

@@ -1,7 +1,11 @@
 import { sessionDraftsDb, sessionRuntimeDb, sessionsDb } from '@/modules/database/index.js';
 import { markTodosSubmitted } from '@/modules/todos/index.js';
 import { chatRunRegistry } from '@/modules/websocket/services/chat-run-registry.service.js';
-import { AppError } from '@/shared/index.js';
+import {
+  AppError,
+  RESIDENT_HISTORY_CLEANING_CODE,
+  RESIDENT_HISTORY_CLEANING_MESSAGE,
+} from '@/shared/index.js';
 import type {
   AnyRecord,
   CodexControlAction,
@@ -112,6 +116,11 @@ export async function executeCodexChatControl(input: ControlInput, dependencies:
       let action: CodexControlAction;
       if (raw.action === 'steer') {
         if (userId === null || !Number.isSafeInteger(numericUserId) || typeof raw.messageId !== 'string' || typeof raw.expectedTurnId !== 'string') throw new Error('A queued message and target turn are required.');
+        if (chatRunRegistry.isHistoryCleaning(sessionId)) {
+          return { ...response, ok: false, delivery: 'rejected',
+            code: RESIDENT_HISTORY_CLEANING_CODE, error: RESIDENT_HISTORY_CLEANING_MESSAGE,
+            codexState: runtime.getState?.('codex', sessionId) };
+        }
         const claim = sessionDraftsDb.beginSteer(numericUserId, sessionId, raw.messageId, requestId);
         if (!claim.queuedMessage) {
           return { ...response, ok: claim.status === 'accepted', delivery: claim.status, error: claim.error,
@@ -131,6 +140,14 @@ export async function executeCodexChatControl(input: ControlInput, dependencies:
           ...(claimedOptions.inputSource === 'voice' ? { inputSource: 'voice' as const } : {}) };
       } else {
         action = parseControl(raw);
+      }
+      if (chatRunRegistry.isHistoryCleaning(sessionId) && (
+        action.action === 'compact'
+        || (action.action === 'goal' && (action.operation === 'set' || action.operation === 'resume'))
+      )) {
+        return { ...response, ok: false,
+          code: RESIDENT_HISTORY_CLEANING_CODE, error: RESIDENT_HISTORY_CLEANING_MESSAGE,
+          codexState: runtime.getState?.('codex', sessionId) };
       }
       // Opening or reconnecting a chat requests state even in the SDK runtime.
       if (action.action === 'state') sessionsDb.recordSessionOpened(sessionId);

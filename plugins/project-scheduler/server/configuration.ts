@@ -1,8 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Cron } from "croner";
-import { environmentNameError } from "../shared/contracts.js";
+import {
+  DEFAULT_RESIDENT_ROTATION,
+  environmentNameError,
+} from "../shared/contracts.js";
 import type {
+  ResidentRotationSettings,
   SchedulerAgent,
   SchedulerSettings,
   SchedulerTask,
@@ -110,6 +114,60 @@ function optionalEffort(value: unknown, label: string): string | undefined {
   if (typeof value !== "string" || !value.trim() || value.includes("\0"))
     throw new Error(label + " 必须是非空且无 NUL 的字符串");
   return value;
+}
+/**
+ * Validates the global resident rotation policy. Omitted fields inherit the previous policy so a
+ * partial save never silently resets thresholds; every numeric threshold is a positive integer
+ * within the host-supported maximum.
+ */
+function residentRotation(
+  value: unknown,
+  fallback: ResidentRotationSettings,
+): ResidentRotationSettings {
+  if (value === undefined) return { ...fallback };
+  const input = object(value, "residentRotation");
+  return {
+    enabled: boolean(
+      input.enabled,
+      "residentRotation.enabled",
+      fallback.enabled,
+    ),
+    maxSizeMB: integer(
+      input.maxSizeMB,
+      "residentRotation.maxSizeMB",
+      fallback.maxSizeMB,
+      1,
+      102400,
+    ),
+    maxAgeHours: integer(
+      input.maxAgeHours,
+      "residentRotation.maxAgeHours",
+      fallback.maxAgeHours,
+      1,
+      8760,
+    ),
+    historyDays: integer(
+      input.historyDays,
+      "residentRotation.historyDays",
+      fallback.historyDays,
+      1,
+      3650,
+    ),
+    historyMaxMB: integer(
+      input.historyMaxMB,
+      "residentRotation.historyMaxMB",
+      fallback.historyMaxMB,
+      1,
+      1048576,
+    ),
+    memoryKB: integer(
+      input.memoryKB,
+      "residentRotation.memoryKB",
+      fallback.memoryKB,
+      1,
+      128,
+    ),
+  };
 }
 
 /** Used by import and tests to validate an entire project before any storage or timer changes. */
@@ -225,6 +283,7 @@ export function defaultSettings(): SchedulerSettings {
     maxConcurrentRuns: 4,
     timezone: "Asia/Shanghai",
     env: {},
+    residentRotation: { ...DEFAULT_RESIDENT_ROTATION },
     telegram: { enabled: false, botToken: "", chatId: "", proxy: "" },
   };
 }
@@ -263,6 +322,10 @@ export function updateSettings(
     timezone: timezone(input.timezone, previous.timezone),
     env:
       input.env === undefined ? { ...previous.env } : environment(input.env, "env"),
+    residentRotation: residentRotation(
+      input.residentRotation,
+      previous.residentRotation ?? DEFAULT_RESIDENT_ROTATION,
+    ),
     telegram: {
       enabled: boolean(
         tg.enabled,

@@ -8,7 +8,18 @@ import test from 'node:test';
 
 import express, { type Request, type Response, type NextFunction } from 'express';
 
-import { CODEX_MAGPIE_WORKER_SESSION_SOURCE, closeConnection, initializeDatabase, projectsDb, sessionPinsDb, sessionsDb, userDb } from '@/modules/database/index.js';
+import {
+  CODEX_MAGPIE_WORKER_SESSION_SOURCE,
+  closeConnection,
+  getConnection,
+  initializeDatabase,
+  projectsDb,
+  residentBindingsDb,
+  residentRotationDb,
+  sessionPinsDb,
+  sessionsDb,
+  userDb,
+} from '@/modules/database/index.js';
 import providerRouter from '@/modules/providers/provider.routes.js';
 import { sessionsService } from '@/modules/providers/services/sessions.service.js';
 import { AppError } from '@/shared/index.js';
@@ -210,4 +221,105 @@ test('pins API hides pre-existing Codex Magpie Worker pins, rejects pinning them
       ['codex-exec-pin', 'codex-regular-pin', 'pin-target'],
     );
   });
+});
+
+test('pins API hides hidden residents, candidates, retired generations, and retired providers while keeping visible SDK residents', { concurrency: false }, async () => {
+  const previousRuntime = process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+  delete process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+  try {
+    await withServer(async (_baseUrl, userId) => {
+      const db = getConnection();
+      const bindResident = (
+        taskId: string,
+        sessionId: string,
+        visible: boolean,
+        runtime: 'app-server' | 'sdk',
+      ): void => {
+        residentBindingsDb.insert({
+          taskId,
+          sessionId,
+          projectId: '',
+          name: sessionId,
+          provider: 'codex',
+          providerSessionId: `native-${sessionId}`,
+          enabled: true,
+          visible,
+          status: 'stopped',
+          executionId: null,
+          stopCause: null,
+          terminal: null,
+          permissionMode: null,
+          sandboxMode: null,
+          model: null,
+          effort: null,
+          runtime,
+        });
+      };
+
+      sessionsDb.createAppSession('hidden-resident', 'codex', '/workspace/pins', 'Hidden resident');
+      bindResident('task-hidden', 'hidden-resident', false, 'app-server');
+      sessionsDb.createAppSession('visible-sdk-resident', 'codex', '/workspace/pins', 'Visible SDK resident');
+      sessionsDb.setSessionSource('visible-sdk-resident', 'exec');
+      bindResident('task-visible-sdk', 'visible-sdk-resident', true, 'sdk');
+      sessionsDb.createAppSession('rotation-candidate', 'codex', '/workspace/pins', 'Candidate');
+      residentRotationDb.createHandoff({
+        taskId: 'task-candidate',
+        generation: 0,
+        sessionId: 'pin-target',
+        providerSessionId: 'native-origin',
+        executionId: 'exec-origin',
+        requestedAt: '2026-07-01T10:00:00Z',
+      });
+      residentRotationDb.updateHandoff('task-candidate', {
+        candidateSessionId: 'rotation-candidate',
+        candidateExecutionId: 'exec-candidate',
+      });
+      sessionsDb.createAppSession('rotation-retired', 'codex', '/workspace/pins', 'Retired generation');
+      db.prepare(
+        `INSERT INTO resident_rotation_history (
+           session_id, task_id, provider_session_id, rotated_at, size_bytes,
+           original, retired, reused, updated_at
+         ) VALUES (?, ?, ?, ?, 0, 0, 1, 0, ?)`,
+      ).run('rotation-retired', 'task-retired', 'native-retired', '2026-07-01T09:00:00Z', '2026-07-01T09:00:00Z');
+      sessionsDb.createSession('retired-dsh', 'dsh', '/workspace/pins', 'Retired DSH');
+
+      const hiddenIds = ['hidden-resident', 'rotation-candidate', 'rotation-retired', 'retired-dsh'];
+      for (const sessionId of [...hiddenIds, 'visible-sdk-resident']) {
+        sessionPinsDb.setPinned(userId, sessionId, true);
+      }
+
+      assert.deepEqual(
+        sessionsService.listPinnedSessions(userId).map((row) => row.sessionId),
+        ['visible-sdk-resident'],
+      );
+      assert.equal(
+        (db.prepare('SELECT COUNT(*) AS count FROM session_pins WHERE user_id = ?').get(userId) as { count: number }).count,
+        hiddenIds.length + 1,
+        'hidden rows keep their stored pins',
+      );
+
+      for (const sessionId of hiddenIds) {
+        sessionPinsDb.setPinned(userId, sessionId, false);
+        assert.throws(
+          () => sessionsService.setSessionPinned(userId, sessionId, true),
+          { code: 'SESSION_NOT_FOUND', statusCode: 404 },
+          sessionId,
+        );
+        assert.equal(
+          (db.prepare('SELECT COUNT(*) AS count FROM session_pins WHERE user_id = ? AND session_id = ?')
+            .get(userId, sessionId) as { count: number }).count,
+          0,
+          sessionId,
+        );
+      }
+
+      assert.deepEqual(
+        sessionsService.setSessionPinned(userId, 'visible-sdk-resident', true).map((row) => row.sessionId),
+        ['visible-sdk-resident'],
+      );
+    });
+  } finally {
+    if (previousRuntime === undefined) delete process.env.CLOUDCLI_CODEX_RUNTIME_MODE;
+    else process.env.CLOUDCLI_CODEX_RUNTIME_MODE = previousRuntime;
+  }
 });

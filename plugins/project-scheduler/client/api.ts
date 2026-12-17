@@ -1,5 +1,6 @@
 import type {
   ResidentContinueResponse,
+  ResidentRotationDetail,
   StageLogPage,
   ResidentRemoveResult,
   ResidentTaskDetail,
@@ -207,6 +208,15 @@ export function schedulerApi(host: SchedulerHost) {
       request<ResidentTaskRow>("PATCH", "/resident-tasks/" + encodeURIComponent(id), {
         visible,
       }),
+    setResidentRotation: (id: string, enabled: boolean) =>
+      request<ResidentTaskRow>("PATCH", "/resident-tasks/" + encodeURIComponent(id), {
+        rotationEnabled: enabled,
+      }),
+    residentRotation: (id: string) =>
+      request<ResidentRotationDetail>(
+        "GET",
+        "/resident-tasks/" + encodeURIComponent(id) + "/rotation",
+      ),
     stopResident: (id: string) =>
       request<ResidentTaskRow>(
         "POST",

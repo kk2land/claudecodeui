@@ -3,6 +3,7 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { defaultSettings } from "./configuration.js";
 import { ResidentStore } from "./resident-store.js";
+import { DEFAULT_RESIDENT_ROTATION } from "../shared/contracts.js";
 import type {
   SchedulerRun,
   SchedulerSettings,
@@ -52,6 +53,11 @@ export class SchedulerStore {
         stored.env && typeof stored.env === "object" && !Array.isArray(stored.env)
           ? stored.env
           : {},
+      // Rows written before resident rotation existed read back as the default policy.
+      residentRotation: {
+        ...DEFAULT_RESIDENT_ROTATION,
+        ...(stored.residentRotation ?? {}),
+      },
     };
   }
   saveSettings(settings: SchedulerSettings): void {

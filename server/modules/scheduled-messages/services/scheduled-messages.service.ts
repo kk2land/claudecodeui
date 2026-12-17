@@ -1,6 +1,10 @@
 import { scheduledMessagesDb, sessionsDb } from '@/modules/database/index.js';
 import type { ScheduledMessageRow } from '@/modules/database/index.js';
-import { WS_OPEN_STATE, connectedClients } from '@/modules/websocket/index.js';
+import { WS_OPEN_STATE, chatRunRegistry, connectedClients } from '@/modules/websocket/index.js';
+import {
+  RESIDENT_HISTORY_CLEANING_CODE,
+  RESIDENT_HISTORY_CLEANING_MESSAGE,
+} from '@/shared/index.js';
 import { AppError } from '@/shared/utils.js';
 
 /** How far ahead a message may be scheduled. Beyond this it is almost certainly a mistake. */
@@ -127,6 +131,12 @@ export const scheduledMessagesService = {
       throw new AppError(`Session "${input.sessionId}" was not found.`, {
         code: 'SESSION_NOT_FOUND',
         statusCode: 404,
+      });
+    }
+    if (chatRunRegistry.isHistoryCleaning(input.sessionId)) {
+      throw new AppError(RESIDENT_HISTORY_CLEANING_MESSAGE, {
+        code: RESIDENT_HISTORY_CLEANING_CODE,
+        statusCode: 409,
       });
     }
 

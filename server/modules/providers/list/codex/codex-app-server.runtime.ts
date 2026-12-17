@@ -582,7 +582,7 @@ export class CodexAppServerRuntime implements IProviderRuntime {
     }
     session = {
       id: sessionId, threadId: providerId, writer, context, options: this.persistedOptions(options), startedAt: Date.now(),
-      state: { ...this.getState(sessionId), runtime: 'app-server', phase: 'starting', error: undefined }, model: '', modelProvider: null,
+      state: { ...this.getState(sessionId), runtime: 'app-server', phase: 'starting', error: undefined, stageLogEnabled: false }, model: '', modelProvider: null,
       setup: null, goalMutation: null, turn: null, prediction: null, composerPredictionsOptIn: false, historyReady: Boolean(providerId), completedTurns: new Set(), children: new Set(), stop: null, stopRequested: Boolean(providerId) && this.settings.get(sessionId).queueHeld, inputEpoch: 0, yieldTurnId: null,
     };
     this.failures.delete(sessionId);
@@ -621,6 +621,7 @@ export class CodexAppServerRuntime implements IProviderRuntime {
       target.threadId = result.thread.id;
       // Only the native thread's accepted config proves Worker tools exist.
       target.state.workerEnabled = Boolean(workerConfig);
+      target.state.stageLogEnabled = Boolean(stageLogConfig);
       this.syncKeepalive();
       target.model = result.model || result.thread.model || target.model;
       target.modelProvider = typeof result.modelProvider === 'string' ? result.modelProvider : null;

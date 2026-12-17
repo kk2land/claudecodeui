@@ -1,6 +1,11 @@
-import { AppError, MAX_QUEUED_MESSAGES } from '@/shared/index.js';
+import {
+  AppError,
+  MAX_QUEUED_MESSAGES,
+  RESIDENT_HISTORY_CLEANING_CODE,
+  RESIDENT_HISTORY_CLEANING_MESSAGE,
+} from '@/shared/index.js';
 import type { ChatAttachmentDescriptor, QueuedChatMessage, TodoDraftMeta } from '@/shared/index.js';
-import { filterAttachmentsToUploadStore } from '@/modules/websocket/index.js';
+import { chatRunRegistry, filterAttachmentsToUploadStore } from '@/modules/websocket/index.js';
 
 type GitConfig = {
   git_name: string | null;
@@ -260,6 +265,15 @@ const readPreferenceUpdates = (body: unknown): Record<string, unknown> => {
   return updates;
 };
 
+/** Refuses new durable queue entries for a session whose history is being cleaned. */
+function rejectIfHistoryCleaning(scope: string): void {
+  if (!chatRunRegistry.isHistoryCleaning(scope)) return;
+  throw new AppError(RESIDENT_HISTORY_CLEANING_MESSAGE, {
+    code: RESIDENT_HISTORY_CLEANING_CODE,
+    statusCode: 409,
+  });
+}
+
 /** Creates user-profile workflows with explicit repository and Git adapters. */
 export function createUserService(dependencies: UserDependencies) {
   return {
@@ -374,6 +388,7 @@ export function createUserService(dependencies: UserDependencies) {
 
       const queuedMessages = readQueuedMessages(payload);
       const knownQueuedMessageIds = readKnownQueuedMessageIds(payload.knownQueuedMessageIds);
+      if (queuedMessages.length) rejectIfHistoryCleaning(scope);
       dependencies.drafts.saveDraft(userId, scope, {
         text,
         queuedMessages,
@@ -396,6 +411,7 @@ export function createUserService(dependencies: UserDependencies) {
     appendQueuedMessage(userId: number, scopeInput: unknown, queuedMessageInput: unknown, ifEmpty?: boolean) {
       const scope = readDraftScope(scopeInput);
       const message = readQueuedMessageInput(queuedMessageInput);
+      rejectIfHistoryCleaning(scope);
       const result = dependencies.drafts.appendQueuedMessage(userId, scope, message, ifEmpty);
       if (!result) {
         throw new AppError(
@@ -432,6 +448,7 @@ export function createUserService(dependencies: UserDependencies) {
         ...queuedMessage,
         options: { ...(queuedMessage.options ?? {}), clientMessageId },
       };
+      rejectIfHistoryCleaning(scope);
       const result = dependencies.drafts.enqueueChatMessage(
         userId,
         scope,

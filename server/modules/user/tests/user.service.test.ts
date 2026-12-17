@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { AppError } from '@/shared/index.js';
+import { chatRunRegistry } from '@/modules/websocket/index.js';
+import {
+  AppError,
+  RESIDENT_HISTORY_CLEANING_CODE,
+  RESIDENT_HISTORY_CLEANING_MESSAGE,
+} from '@/shared/index.js';
 
 import { createUserService } from '../user.service.js';
 
@@ -355,6 +360,57 @@ test('enqueueQueuedMessage requires a non-empty ticket and a sendable message', 
   }
   assert.throws(() => service.enqueueQueuedMessage(5, '   ', 'ticket-1', { content: 'x' }), /scope/i);
   assert.throws(() => service.enqueueQueuedMessage(5, 'session-1', 'ticket-1', { content: '  ' }), /text or attachments/);
+});
+
+test('durable queue entries reject a session whose history is being cleaned', () => {
+  const release = chatRunRegistry.beginHistoryCleanup('cleaning-session');
+  try {
+    const saved: unknown[][] = [];
+    const service = createUserService(createDependencies({
+      drafts: {
+        ...noDrafts,
+        saveDraft: (...args) => saved.push(args),
+        appendQueuedMessage: () => assert.fail('an append must not be persisted while cleaning'),
+        enqueueChatMessage: () => assert.fail('an idempotent enqueue must not be persisted while cleaning'),
+      },
+      onQueueChanged: () => assert.fail('a refused queue entry must not request dispatch'),
+    }));
+    const cleaned = (error: unknown) => {
+      const appError = error as { code?: string; statusCode?: number; message?: string };
+      assert.equal(appError.code, RESIDENT_HISTORY_CLEANING_CODE);
+      assert.equal(appError.statusCode, 409);
+      assert.equal(appError.message, RESIDENT_HISTORY_CLEANING_MESSAGE);
+      return true;
+    };
+
+    assert.throws(
+      () => service.saveDraft(5, 'cleaning-session', {
+        queuedMessages: [{ id: 'queued-1', content: 'not queued', attachments: [] }],
+      }),
+      cleaned,
+    );
+    assert.throws(
+      () => service.appendQueuedMessage(5, 'cleaning-session', { content: 'not queued', attachments: [] }),
+      cleaned,
+    );
+    assert.throws(
+      () => service.enqueueQueuedMessage(5, 'cleaning-session', 'ticket-1', {
+        content: 'not queued',
+        attachments: [],
+      }),
+      cleaned,
+    );
+
+    // Clearing an existing queue and unrelated sessions keep working.
+    assert.deepEqual(service.saveDraft(5, 'cleaning-session', { queuedMessages: [] }), { success: true });
+    assert.deepEqual(service.saveDraft(5, 'other-session', { queuedMessages: [] }), { success: true });
+    assert.deepEqual(saved, [
+      [5, 'cleaning-session', { text: '', queuedMessages: [] }],
+      [5, 'other-session', { text: '', queuedMessages: [] }],
+    ]);
+  } finally {
+    release();
+  }
 });
 
 test('clearQueuedMessage clears the named scope', () => {

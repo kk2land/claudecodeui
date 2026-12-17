@@ -14,6 +14,8 @@ import {
   SESSION_RUNTIME_SETTINGS_TABLE_SCHEMA_SQL,
   SUPERSEDED_PROVIDER_SESSIONS_TABLE_SCHEMA_SQL,
   RESIDENT_BINDINGS_TABLE_SCHEMA_SQL,
+  RESIDENT_ROTATION_HANDOFFS_TABLE_SCHEMA_SQL,
+  RESIDENT_ROTATION_HISTORY_TABLE_SCHEMA_SQL,
   SCHEDULED_TASK_SESSIONS_TABLE_SCHEMA_SQL,
   STAGE_LOGS_TABLE_SCHEMA_SQL,
   SCHEDULED_MESSAGES_TABLE_SCHEMA_SQL,
@@ -636,6 +638,27 @@ const migrateResidentLogsToStageLogs = (db: Database): void => {
   })();
 };
 
+/**
+ * Adds resident rotation state to upgraded databases. Existing bindings keep
+ * rotation disabled (`0`), so only newly adopted tasks follow the global
+ * default or an explicit per-task switch.
+ */
+const migrateResidentRotation = (db: Database): void => {
+  if (!tableExists(db, 'resident_bindings')) return;
+  const columns = getTableInfo(db, 'resident_bindings').map((column) => column.name);
+  addColumnToTableIfNotExists(db, 'resident_bindings', columns, 'rotation_enabled', 'INTEGER NOT NULL DEFAULT 0');
+  addColumnToTableIfNotExists(db, 'resident_bindings', columns, 'rotation_count', 'INTEGER NOT NULL DEFAULT 0');
+  addColumnToTableIfNotExists(db, 'resident_bindings', columns, 'rotation_error', 'TEXT');
+  addColumnToTableIfNotExists(db, 'resident_bindings', columns, 'rotation_memory', 'TEXT');
+  addColumnToTableIfNotExists(db, 'resident_bindings', columns, 'rotation_memory_at', 'TEXT');
+  addColumnToTableIfNotExists(db, 'resident_bindings', columns, 'generation_started_at', 'TEXT');
+  addColumnToTableIfNotExists(db, 'resident_bindings', columns, 'cwd', 'TEXT');
+  addColumnToTableIfNotExists(db, 'resident_bindings', columns, 'mode', 'TEXT');
+  addColumnToTableIfNotExists(db, 'resident_bindings', columns, 'model_provider', 'TEXT');
+  db.exec(RESIDENT_ROTATION_HANDOFFS_TABLE_SCHEMA_SQL);
+  db.exec(RESIDENT_ROTATION_HISTORY_TABLE_SCHEMA_SQL);
+};
+
 /** Database initialization and integration tests upgrade existing installations in place. */
 export const runMigrations = (db: Database) => {
   try {
@@ -697,6 +720,7 @@ export const runMigrations = (db: Database) => {
     db.exec(SCHEDULED_MESSAGES_TABLE_SCHEMA_SQL);
     // Additive: resident bindings/logs never rewrite or drop existing data.
     db.exec(RESIDENT_BINDINGS_TABLE_SCHEMA_SQL);
+    migrateResidentRotation(db);
     // Additive: scheduled prompt-task session bindings keep existing rows untouched.
     db.exec(SCHEDULED_TASK_SESSIONS_TABLE_SCHEMA_SQL);
     db.exec(STAGE_LOGS_TABLE_SCHEMA_SQL);

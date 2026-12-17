@@ -16,10 +16,17 @@ export { broadcastSessionUpserted, broadcastSessionUpsertedBatch, broadcastSessi
 // runDetachedChatTurn: used by the scheduled-messages module to run a turn
 // from a timer, with no socket to stream to or report errors on.
 export { runDetachedChatTurn } from './services/chat-websocket.service.js';
+// handleChatConnection: used by cross-module chat dispatch tests to drive one
+// real socket over the shared run registry and queue state.
+export { handleChatConnection } from './services/chat-websocket.service.js';
 // startResidentContinueTurn: the trusted continue entry used by the resident
 // host; it reuses dispatchRun and reports admission before the turn settles.
 export { startResidentContinueTurn } from './services/chat-websocket.service.js';
+// startResidentRotationTurn: used by the resident host to start a fresh
+// rotation session and observe native acceptance without waiting for the turn.
+export { startResidentRotationTurn } from './services/chat-websocket.service.js';
 export type { ResidentContinueAdmission } from '@/shared/types.js';
+export type { ResidentRotationAdmission } from '@/shared/types.js';
 export { onChatRunStarted } from './services/chat-run-registry.service.js';
 export type { ChatRunSnapshot, ChatRunDispatch } from '@/shared/types.js';
 // Consumed by the server bootstrap to publish Codex account quota updates on

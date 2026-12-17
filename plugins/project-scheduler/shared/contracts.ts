@@ -175,6 +175,30 @@ export type SchedulerTaskRow = {
   activeRuns: SchedulerRun[];
   lastRun: SchedulerRun | null;
 };
+/**
+ * Resident session rotation policy. `enabled` is the global master switch; the five numeric
+ * thresholds are positive integers, bounded by the host's supported maxima. Per-task switches
+ * start from `enabled` at adoption and can override it individually.
+ */
+export type ResidentRotationSettings = {
+  enabled: boolean;
+  maxSizeMB: number;
+  maxAgeHours: number;
+  historyDays: number;
+  historyMaxMB: number;
+  memoryKB: number;
+};
+
+/** Default resident rotation policy, also used to fill historical settings rows. */
+export const DEFAULT_RESIDENT_ROTATION: ResidentRotationSettings = {
+  enabled: true,
+  maxSizeMB: 50,
+  maxAgeHours: 24,
+  historyDays: 7,
+  historyMaxMB: 500,
+  memoryKB: 16,
+};
+
 /** Stored settings; the Telegram token is stripped before creating HTTP responses. */
 export type SchedulerSettings = {
   retentionDays: number;
@@ -183,6 +207,8 @@ export type SchedulerSettings = {
   timezone: string;
   /** Extra variables for every script and prompt run; task env overrides these. */
   env: Record<string, string>;
+  /** Resident rotation policy; historical rows without it read back as DEFAULT_RESIDENT_ROTATION. */
+  residentRotation?: ResidentRotationSettings;
   telegram: {
     enabled: boolean;
     botToken: string;
@@ -374,6 +400,12 @@ export type ResidentBindingView = {
   /** ISO-8601 UTC timestamps issued by the host. */
   createdAt: string;
   updatedAt: string;
+  /** Per-task rotation switch; absent means disabled for legacy bindings, new bindings follow the global default. */
+  rotationEnabled?: boolean;
+  /** Number of rotations completed for this binding; absent on legacy bindings. */
+  rotationCount?: number;
+  /** Last rotation failure, or null when the last rotation succeeded or none ran. */
+  rotationError?: string | null;
 };
 
 /** Why a session cannot become resident right now; the UI uses it to explain a greyed menu item. */
@@ -450,6 +482,20 @@ export type ResidentTaskDetail = ResidentTaskRow & {
 export type ResidentContinueResponse = {
   task: ResidentTaskRow;
   result: ResidentContinueResult;
+};
+
+/**
+ * `GET /resident-tasks/:id/rotation` body. `memory` is the host-rendered memory summary and
+ * `history` lists rotated-away sessions newest first, with ISO-8601 timestamps and byte sizes.
+ */
+export type ResidentRotationDetail = {
+  memory: string;
+  history: Array<{
+    sessionId: string;
+    rotatedAt: string;
+    sizeBytes: number;
+    original: boolean;
+  }>;
 };
 
 //----------------- STAGE LOGS ------------
@@ -550,6 +596,12 @@ export type ResidentIpcRequestPayloads = {
   status: { taskId?: string };
   setEnabled: { taskId: string; enabled: boolean };
   setVisible: { taskId: string; visible: boolean };
+  /** Syncs the global rotation policy on plugin startup, reconnect, and settings save. */
+  configureRotation: { settings: ResidentRotationSettings };
+  /** Per-task rotation switch; the host rotates the binding's session when enabled. */
+  setRotation: { taskId: string; enabled: boolean };
+  /** Memory summary and rotated-session history for one binding. */
+  rotationDetail: { taskId: string };
   stop: { taskId: string };
   continue: { taskId: string };
   /** Unbinds after a confirmed stop and keeps the session; the task metadata row is the plugin's. */
@@ -608,6 +660,9 @@ export type ResidentIpcResponseValues = {
   status: { bindings: ResidentBindingView[] };
   setEnabled: { binding: ResidentBindingView };
   setVisible: { binding: ResidentBindingView };
+  configureRotation: { configured: true };
+  setRotation: { binding: ResidentBindingView };
+  rotationDetail: ResidentRotationDetail;
   stop: { binding: ResidentBindingView };
   continue: { result: ResidentContinueResult; binding: ResidentBindingView };
   remove: ResidentRemoveResult;
@@ -636,6 +691,7 @@ export type ResidentError = {
     | "not_running"
     | "session_unavailable"
     | "active_execution"
+    | "rotation_mcp_unavailable"
     | "stop_failed"
     | "continue_failed";
   message: string;

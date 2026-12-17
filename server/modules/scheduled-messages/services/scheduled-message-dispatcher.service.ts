@@ -271,6 +271,7 @@ function isSessionBusy(sessionId: string, runtime: ProviderRuntimeGateway): bool
   // sessionsSending too: a scheduled turn can complete before its send settles,
   // and the session's next due row would then interrupt this queued turn.
   return scheduledPrioritySessions.has(sessionId) || sessionsSending.has(sessionId)
+    || chatRunRegistry.isHistoryCleaning(sessionId)
     || chatRunRegistry.isProcessing(sessionId) || runtime.hasBackgroundWork(sessionId)
     || Boolean(runtime.isQueueBlocked?.(sessionId));
 }

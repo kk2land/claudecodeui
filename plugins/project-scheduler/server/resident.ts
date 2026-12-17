@@ -3,6 +3,7 @@ import type {
   ResidentBindingView,
   ResidentContinueResponse,
   ResidentIpcEvent,
+  ResidentRotationDetail,
   StageLogPage,
   ResidentRemoveResult,
   ResidentTaskDetail,
@@ -12,6 +13,7 @@ import type {
   ResidentTerminal,
   SchedulerRun,
 } from "../shared/contracts.js";
+import { DEFAULT_RESIDENT_ROTATION } from "../shared/contracts.js";
 import type { ResidentStore } from "./resident-store.js";
 import { ResidentHostError, type ResidentHost } from "./resident-ipc.js";
 import type { SchedulerStore } from "./store.js";
@@ -47,6 +49,17 @@ export class ResidentTasks {
   async ready(): Promise<void> {
     const { bindings } = await this.host.request("status", {});
     this.reconcile(bindings);
+    // A host that does not answer rotation configuration must not delay startup reconciliation.
+    void this.syncRotationSettings().catch((error) =>
+      console.error("[Resident] 轮换设置同步失败：" + String(error)),
+    );
+  }
+  /** Pushes the stored rotation policy to the host; callers decide whether failure is fatal. */
+  async syncRotationSettings(): Promise<void> {
+    await this.host.request("configureRotation", {
+      settings:
+        this.store.settings().residentRotation ?? DEFAULT_RESIDENT_ROTATION,
+    });
   }
   async list(): Promise<ResidentTaskListResponse> {
     const { bindings } = await this.host.request("status", {});
@@ -99,10 +112,10 @@ export class ResidentTasks {
     this.remember(binding);
     return this.row(binding);
   }
-  /** PATCH only exposes the two independent switches; the host applies each one. */
+  /** PATCH exposes independent switches; the host applies each one. */
   async update(
     taskId: string,
-    patch: { enabled?: boolean; visible?: boolean },
+    patch: { enabled?: boolean; visible?: boolean; rotationEnabled?: boolean },
   ): Promise<ResidentTaskRow> {
     let binding: ResidentBindingView | null = null;
     if (patch.enabled !== undefined)
@@ -119,7 +132,20 @@ export class ResidentTasks {
           visible: patch.visible,
         })
       ).binding;
-    return this.row(binding ?? (await this.binding(taskId)));
+    if (patch.rotationEnabled !== undefined)
+      binding = (
+        await this.host.request("setRotation", {
+          taskId,
+          enabled: patch.rotationEnabled,
+        })
+      ).binding;
+    const current = binding ?? (await this.binding(taskId));
+    this.remember(current);
+    return this.row(current);
+  }
+  /** Memory summary and rotated-session history, forwarded from the host newest first. */
+  async rotationDetail(taskId: string): Promise<ResidentRotationDetail> {
+    return this.host.request("rotationDetail", { taskId });
   }
   async stop(taskId: string): Promise<ResidentTaskRow> {
     const { binding } = await this.host.request("stop", { taskId });
@@ -156,6 +182,7 @@ export class ResidentTasks {
   }
   private remember(binding: ResidentBindingView): void {
     this.bindings.set(binding.taskId, binding);
+    this.resident.syncSession(binding.taskId, binding.sessionId);
   }
   private row(binding: ResidentBindingView): ResidentTaskRow {
     return {
@@ -171,7 +198,6 @@ export class ResidentTasks {
    */
   private reconcile(bindings: ResidentBindingView[]): void {
     for (const binding of bindings) {
-      this.remember(binding);
       this.resident.ensureTask({
         taskId: binding.taskId,
         sessionId: binding.sessionId,
@@ -180,12 +206,17 @@ export class ResidentTasks {
           this.resident.task(binding.taskId)?.lastProcessedTerminalId ?? null,
         createdAt: binding.createdAt,
       });
+      this.remember(binding);
       if (binding.terminal) this.recordTerminal(binding.terminal);
     }
   }
   private async receive(event: ResidentIpcEvent): Promise<void> {
     if (event.event === "sync") {
       this.reconcile(event.value.bindings);
+      // Host reconnects resend the policy; failure is reported without blocking reconciliation.
+      void this.syncRotationSettings().catch((error) =>
+        console.error("[Resident] 轮换设置同步失败：" + String(error)),
+      );
       return;
     }
     if (event.event === "terminal") {

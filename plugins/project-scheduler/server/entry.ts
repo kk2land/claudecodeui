@@ -41,7 +41,9 @@ const resident = new ResidentTasks(
     }
   },
 );
-scheduler.recover();
+// Recover local state before the ready line; production host sync waits until resident.ready()
+// has proved the host has registered this plugin's IPC channel.
+scheduler.recover({ syncHost: false });
 const app = express();
 app.use((req, res, next) => {
   if (req.headers.authorization !== "Bearer " + token) {
@@ -197,9 +199,31 @@ app.get(
 app.get("/settings", route(publicSettings));
 app.put(
   "/settings",
-  route((req) => {
+  route(async (req) => {
+    const rotationRequested =
+      typeof req.body === "object" &&
+      req.body !== null &&
+      !Array.isArray(req.body) &&
+      req.body.residentRotation !== undefined;
     store.saveSettings(updateSettings(req.body, store.settings()));
     scheduler.cleanup();
+    if (rotationRequested) {
+      try {
+        await resident.syncRotationSettings();
+      } catch (error) {
+        const message =
+          "轮换策略已保存，但宿主未确认，请重试：" +
+          (error instanceof Error ? error.message : String(error));
+        throw error instanceof ResidentHostError
+          ? new ResidentHostError(error.code, message)
+          : new Error(message);
+      }
+    } else {
+      // Old clients and non-rotation saves never wait on the host.
+      void resident.syncRotationSettings().catch((error) =>
+        console.error("[Resident] 轮换设置同步失败：" + String(error)),
+      );
+    }
     return publicSettings();
   }),
 );
@@ -250,17 +274,31 @@ app.get(
     return resident.logs(String(req.params.id), { cursor, limit });
   }),
 );
+app.get(
+  "/resident-tasks/:id/rotation",
+  route((req) => resident.rotationDetail(String(req.params.id))),
+);
 app.patch(
   "/resident-tasks/:id",
   route((req) => {
-    const { enabled, visible } = req.body ?? {};
-    if (enabled === undefined && visible === undefined)
-      throw new Error("需要布尔类型的 enabled 或 visible");
+    const { enabled, visible, rotationEnabled } = req.body ?? {};
+    if (
+      enabled === undefined &&
+      visible === undefined &&
+      rotationEnabled === undefined
+    )
+      throw new Error("需要布尔类型的 enabled、visible 或 rotationEnabled");
     if (enabled !== undefined && typeof enabled !== "boolean")
       throw new Error("enabled 必须是布尔值");
     if (visible !== undefined && typeof visible !== "boolean")
       throw new Error("visible 必须是布尔值");
-    return resident.update(String(req.params.id), { enabled, visible });
+    if (rotationEnabled !== undefined && typeof rotationEnabled !== "boolean")
+      throw new Error("rotationEnabled 必须是布尔值");
+    return resident.update(String(req.params.id), {
+      enabled,
+      visible,
+      rotationEnabled,
+    });
   }),
 );
 app.delete(

@@ -708,3 +708,50 @@ test("startup reconciliation never deletes bindings for a project with no local 
   assert.equal(syncs.length, 1);
   assert.deepEqual(syncs[0]!.taskIds, []);
 });
+
+test("recover can defer host sync without skipping local recovery or cron scheduling", async (t) => {
+  const f = fixture(t);
+  f.store.importProject(
+    "p1",
+    parseTasks(
+      { version: 1, tasks: [promptTask("agent")] },
+      f.directory,
+      f.store.settings(),
+    ),
+    true,
+  );
+  f.store.saveRun({
+    id: "11111111-1111-4111-8111-111111111111",
+    projectId: "p1",
+    projectName: "one",
+    taskId: "agent",
+    taskName: "agent",
+    status: "running",
+    trigger: "manual",
+    scheduledAt: new Date().toISOString(),
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    exitCode: null,
+    reason: null,
+    workerPid: null,
+    alertStatus: "none",
+    alertError: null,
+    alertAttempts: 0,
+  });
+
+  f.scheduler.recover({ syncHost: false });
+  await f.scheduler.whenIdle();
+  assert.equal(
+    f.store.run("11111111-1111-4111-8111-111111111111")?.status,
+    "interrupted",
+  );
+  assert.ok(f.scheduler.inventory()[0]?.nextRun);
+  assert.equal(f.fake.requests("scheduledSyncTasks").length, 0);
+
+  // An independent recovery call keeps its existing host reconciliation semantics.
+  f.scheduler.recover();
+  await f.scheduler.whenIdle();
+  const syncs = f.fake.requests("scheduledSyncTasks");
+  assert.equal(syncs.length, 1);
+  assert.deepEqual(syncs[0]!.taskIds, ["agent"]);
+});
