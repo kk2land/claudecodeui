@@ -31,14 +31,18 @@ import {
   registerAndroidShareInsertionHandler,
 } from '@/modules/android-bridge';
 import {
+  DraftSaveError,
   QueueLimitError,
   clearDraftInput,
   clearQueuedMessage,
+  discardQueuedMessage,
   hydrateChatDrafts,
   readDraftMeta,
   readDraftText,
   readQueuedMessageFiles,
   readQueuedMessages,
+  rejectChatSend,
+  rememberChatSendSnapshot,
   rememberPendingChatSend,
   subscribeToChatDrafts,
   takeRejectedChatSends,
@@ -1330,19 +1334,24 @@ export function useChatComposerState({
   // ordered queue. Used while a turn is in flight and when the user chooses to
   // queue behind background work. Attachments must already be uploaded.
   const queueMessage = useCallback(
-    (
+    async (
       draft: QueuedDraft,
       queuedSessionKey: string | null,
       submitted: SubmittedDraft | null,
-    ): boolean => {
+    ): Promise<boolean> => {
       // Reuse one ticket across the synchronous write, UI state and persistence effect.
-      const durableDraft = { ...draft, id: draft.id ?? createUuid() };
+      const queueId = draft.id ?? createUuid();
+      const durableDraft = { ...draft, id: queueId };
+      const queuedTodoIds = Array.isArray(durableDraft.options?.todoIds)
+        ? durableDraft.options.todoIds.filter((id): id is string => typeof id === 'string')
+        : durableDraft.todoIds;
+      let save: Promise<void> | null = null;
       if (queuedSessionKey) {
         try {
           // Write the claim ticket synchronously after upload; this closes the
           // gap before React's persistence effect runs.
-          writeQueuedMessage(queuedSessionKey, {
-            id: durableDraft.id,
+          save = writeQueuedMessage(queuedSessionKey, {
+            id: queueId,
             content: durableDraft.content,
             options: durableDraft.options,
             attachments: durableDraft.uploadedAttachments,
@@ -1374,21 +1383,53 @@ export function useChatComposerState({
       // The server owns dispatch after persistence. If the user changed
       // sessions during upload, the durable record is already enough; do
       // not attach its UI card to the newly opened composer.
-      if (queuedSessionKey && draftScopeRef.current !== queuedSessionKey) {
-        return true;
+      const stillOpen = !queuedSessionKey || draftScopeRef.current === queuedSessionKey;
+      if (stillOpen) {
+        queuedDraftSessionRef.current = queuedSessionKey;
+        setQueuedDrafts((previous) => {
+          const index = previous.findIndex((entry) => entry.id === queueId);
+          if (index < 0) {
+            return [...previous, durableDraft];
+          }
+          const next = [...previous];
+          next[index] = durableDraft;
+          return next;
+        });
       }
 
-      queuedDraftSessionRef.current = queuedSessionKey;
-      setQueuedDrafts((previous) => {
-        const index = previous.findIndex((entry) => entry.id === durableDraft.id);
-        if (index < 0) {
-          return [...previous, durableDraft];
+      if (!save) {
+        return true;
+      }
+      try {
+        await save;
+        return true;
+      } catch (error) {
+        if (!(error instanceof DraftSaveError
+          && error.scope === queuedSessionKey
+          && error.code === 'RESIDENT_HISTORY_CLEANING')) {
+          return true;
         }
-        const next = [...previous];
-        next[index] = durableDraft;
-        return next;
-      });
-      return true;
+        if (queuedSessionKey) {
+          discardQueuedMessage(queuedSessionKey, queueId);
+        }
+        if (stillOpen) {
+          setQueuedDrafts((previous) => previous.filter((entry) => entry.id !== queueId));
+        }
+        const restoreScope = queuedSessionKey ?? draftScopeRef.current;
+        if (restoreScope) {
+          rejectChatSend({
+            sessionId: restoreScope,
+            clientMessageId: queueId,
+            content: durableDraft.content,
+            options: durableDraft.options ?? {},
+            files: durableDraft.attachments,
+            attachments: durableDraft.uploadedAttachments ?? [],
+            ...(queuedTodoIds?.length ? { todoIds: queuedTodoIds } : {}),
+          });
+        }
+        addMessage({ type: 'error', content: error.message, timestamp: new Date() }, queuedSessionKey);
+        return false;
+      }
     },
     [addMessage, clearSubmittedDraftInput, queueFullMessage, recordSentMessage],
   );
@@ -1457,6 +1498,19 @@ export function useChatComposerState({
         updatePendingSteers((current) => current.map((candidate) => (
           candidate.messageId === messageId ? { ...candidate, status: 'accepted' } : candidate
         )));
+        return;
+      }
+      if (outcome === 'rejected') {
+        updatePendingSteers((current) => current.filter((candidate) => candidate.messageId !== messageId));
+        rejectChatSend({
+          sessionId: steer.sessionKey,
+          clientMessageId: steer.messageId,
+          content: steer.content,
+          options: { clientMessageId: steer.messageId },
+          files: steer.attachments,
+          attachments: steer.uploadedAttachments,
+          ...(steer.todoIds?.length ? { todoIds: steer.todoIds } : {}),
+        });
         return;
       }
 
@@ -1737,7 +1791,7 @@ export function useChatComposerState({
           return;
         }
 
-        queueMessage({
+        await queueMessage({
           content: currentInput,
           attachments: currentAttachments,
           uploadedAttachments: mergedAttachments,
@@ -1920,7 +1974,7 @@ export function useChatComposerState({
             return;
           }
           // Attachments were uploaded above; queue the same descriptors.
-          queueMessage({
+          await queueMessage({
             content: currentInput,
             attachments: currentAttachments,
             // `uploadedAttachments` already merged the draft's stored descriptors.
@@ -1963,6 +2017,15 @@ export function useChatComposerState({
         clientMessageId,
         attachments: uploadedAttachments,
       };
+      const sendSnapshot = {
+        sessionId: targetSessionId,
+        clientMessageId,
+        content: messageContent,
+        options: sendFrameOptions,
+        files: currentAttachments,
+        attachments: uploadedAttachments,
+        ...(submissionTodoIds.length ? { todoIds: submissionTodoIds } : {}),
+      };
       // Only a native transport with Worker configured can accept a normal
       // `chat.send` into the server-owned queue while this composer sees no
       // local run. Other providers and edit sends keep their existing
@@ -1974,15 +2037,11 @@ export function useChatComposerState({
       if (tracksWorkerQueueReceipt) {
         // Remember the exact prompt first so `chat_queued` can adopt the
         // server's ticket and a refusal can restore text and files.
-        rememberPendingChatSend({
-          sessionId: targetSessionId,
-          clientMessageId,
-          content: messageContent,
-          options: sendFrameOptions,
-          files: currentAttachments,
-          attachments: uploadedAttachments,
-          ...(submissionTodoIds.length ? { todoIds: submissionTodoIds } : {}),
-        });
+        rememberPendingChatSend(sendSnapshot);
+      } else if (provider === 'codex') {
+        // Non-Worker Codex sends need a single snapshot for a possible
+        // history-cleaning refusal before any receipt arrives.
+        rememberChatSendSnapshot(sendSnapshot);
       }
       // One message shape for every provider. The backend resolves the
       // provider, project path, and provider-native resume id from the

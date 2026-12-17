@@ -10,8 +10,10 @@ import { sideQuestionStore } from '@/modules/chat/hooks/useSideQuestions';
 import { collectRunningBackgroundTasks, listRunningBackgroundLaunches, readBackgroundTaskId, readBackgroundTaskStatus } from '@/modules/chat/utils/backgroundTasks';
 import {
   adoptQueuedChatMessage,
+  forgetChatSendSnapshotsForSession,
   forgetPendingChatSend,
   hydrateChatDrafts,
+  rejectCleaningChatSend,
   rejectPendingChatSend,
   removeStartedQueuedMessage,
 } from '@/shared/chatDrafts';
@@ -355,6 +357,11 @@ export function useChatRealtimeHandlers({
             onSteerOutcome?.(sid, msg.messageId, 'refused');
             return;
           }
+          if (sid && msg.code === 'RESIDENT_HISTORY_CLEANING' && typeof msg.messageId === 'string') {
+            // Cleaning must restore the steered text without queueing it as a
+            // replacement turn, unlike an ordinary STEER_UNAVAILABLE.
+            onSteerOutcome?.(sid, msg.messageId, 'rejected');
+          }
           console.error('[Chat] Protocol error:', msg.code, msg.error);
           const protocolCode = String(msg.code ?? '');
           const refusedClientMessageId = typeof msg.clientMessageId === 'string' ? msg.clientMessageId : '';
@@ -372,8 +379,18 @@ export function useChatRealtimeHandlers({
           const refusedSend = refusedClientMessageId ? rejectPendingChatSend(refusedClientMessageId) : null;
           if (refusedClientMessageId) {
             const refusedSessionId = refusedSend?.sessionId || sid;
-            if (refusedSessionId) sessionStore.removeOptimisticUserEcho(refusedSessionId, refusedClientMessageId);
+            if (refusedSessionId) {
+              if (!refusedSend && protocolCode === 'RESIDENT_HISTORY_CLEANING') {
+                // Sends outside the Worker queue path keep their full snapshot
+                // so cleaning restores todos/options as well as text and files.
+                rejectCleaningChatSend(refusedClientMessageId);
+              } else if (!refusedSend) {
+                forgetPendingChatSend(refusedClientMessageId);
+              }
+              sessionStore.removeOptimisticUserEcho(refusedSessionId, refusedClientMessageId);
+            }
           }
+          if (sid) forgetChatSendSnapshotsForSession(sid);
           // The ✕ on a task whose end never reached this client (its process
           // went away, say): settle its card and chip instead of reporting a
           // failure the user can do nothing about.
@@ -510,6 +527,7 @@ export function useChatRealtimeHandlers({
           // Flush and finalize this session's remaining streaming state; other sessions keep
           // their own buffers.
           finalizeSessionStream(sid);
+          if (sid) forgetChatSendSnapshotsForSession(sid);
 
           // `complete` is the unified terminal event — every provider run ends
           // with exactly one, regardless of success, failure, or abort. The

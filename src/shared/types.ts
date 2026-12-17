@@ -1046,11 +1046,13 @@ export type PendingSteer = {
 /**
  * What became of a steered message, as the realtime handler reports it to the
  * composer: `accepted` (the server put it into the turn), `refused` (the turn
- * had already ended, so it should go out as the next turn) or `delivered` (the
- * agent read it; its echo is in the transcript). `delivered` is reported for
- * every live user message, so the composer matches it against its own ids.
+ * had already ended, so it should go out as the next turn), `rejected` (a
+ * history-cleaning refusal, so it returns to the composer without queueing) or
+ * `delivered` (the agent read it; its echo is in the transcript). `delivered`
+ * is reported for every live user message, so the composer matches it against
+ * its own ids.
  */
-export type SteerOutcome = 'accepted' | 'refused' | 'delivered';
+export type SteerOutcome = 'accepted' | 'refused' | 'rejected' | 'delivered';
 
 /** The answer to the prompt shown when sending over a session's background work: send now (stopping that work), queue the message until the work finishes, ask a side question instead, or do nothing. */
 export type BackgroundSendChoice = 'send' | 'queue' | 'sideQuestion' | 'cancel';

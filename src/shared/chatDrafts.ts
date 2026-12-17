@@ -67,6 +67,21 @@ export class QueueLimitError extends Error {
   }
 }
 
+/** An HTTP rejection of a draft write, carrying the server's code and scope. */
+export class DraftSaveError extends Error {
+  readonly scope: string;
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(scope: string, message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'DraftSaveError';
+    this.scope = scope;
+    this.status = status;
+    this.code = code;
+  }
+}
+
 const listeners = new Set<() => void>();
 
 let drafts = new Map<string, DraftRecord>();
@@ -74,6 +89,9 @@ let drafts = new Map<string, DraftRecord>();
 // echoes back. An acknowledgement turns one into the queue ticket it created;
 // a refusal returns it to the composer instead of losing the prompt.
 const pendingChatSends = new Map<string, PendingChatSend>();
+// Full snapshots for sends that a history-cleaning check can refuse before any
+// receipt arrives; cleared on echo, refusal, or the session's terminal event.
+const cleaningSendSnapshots = new Map<string, PendingChatSend>();
 // Refused sends are handed back to their own composer on its next draft
 // notification, never to whichever session happens to be open.
 const rejectedChatSends = new Map<string, PendingChatSend[]>();
@@ -368,7 +386,25 @@ function flushServerWrites(): Promise<void> {
           // Omitting `meta` keeps the server copy; null clears it.
           ...(metaChanged ? { meta: draft?.meta ?? null } : {}),
         });
-        if (response && !response.ok) throw new Error(`Draft save failed (${response.status})`);
+        if (response && !response.ok) {
+          const body = await response.json().catch(() => null);
+          const envelope = body && typeof body === 'object' && 'error' in body
+            ? (body as { error?: unknown }).error
+            : undefined;
+          const payload = envelope && typeof envelope === 'object'
+            ? envelope as { code?: unknown; message?: unknown }
+            : null;
+          const envelopeMessage = typeof envelope === 'string'
+            ? envelope
+            : typeof payload?.message === 'string' ? payload.message : null;
+          const message = envelopeMessage ?? `Draft save failed (${response.status})`;
+          throw new DraftSaveError(
+            scope,
+            message,
+            response.status,
+            typeof payload?.code === 'string' ? payload.code : undefined,
+          );
+        }
         if (generation === draftGeneration) {
           // A hydrate may have read before this write but answer after it.
           if (queueChanged) {
@@ -444,9 +480,22 @@ export function rememberPendingChatSend(send: PendingChatSend): void {
   pendingChatSends.set(send.clientMessageId, send);
 }
 
+/** Remembers a send snapshot for a possible cleaning refusal before any receipt arrives. */
+export function rememberChatSendSnapshot(send: PendingChatSend): void {
+  cleaningSendSnapshots.set(send.clientMessageId, send);
+}
+
 /** Drops receipt tracking for a send that no longer needs recovery. */
 export function forgetPendingChatSend(clientMessageId: string): void {
   pendingChatSends.delete(clientMessageId);
+  cleaningSendSnapshots.delete(clientMessageId);
+}
+
+/** Drops cleaning snapshots for a session once its send was refused or its run ended. */
+export function forgetChatSendSnapshotsForSession(sessionId: string): void {
+  for (const [clientMessageId, snapshot] of cleaningSendSnapshots) {
+    if (snapshot.sessionId === sessionId) cleaningSendSnapshots.delete(clientMessageId);
+  }
 }
 
 /**
@@ -510,19 +559,36 @@ export function adoptQueuedChatMessage(args: {
 }
 
 /**
- * Keeps a refused send for its own composer. Returns the entry so the caller
- * can report the failure without triggering an automatic resend.
+ * Keeps a refused send for its own composer so only that draft restores it.
+ */
+export function rejectChatSend(send: PendingChatSend): void {
+  forgetPendingChatSend(send.clientMessageId);
+  const rejected = rejectedChatSends.get(send.sessionId) ?? [];
+  rejectedChatSends.set(send.sessionId, [...rejected, send]);
+  notifyListeners();
+}
+
+/**
+ * Keeps a tracked send that the server refused. Returns the entry so the
+ * caller can remove its optimistic row without triggering a resend.
  */
 export function rejectPendingChatSend(clientMessageId: string): PendingChatSend | null {
   const pending = pendingChatSends.get(clientMessageId);
   if (!pending) {
     return null;
   }
-  forgetPendingChatSend(clientMessageId);
-  const rejected = rejectedChatSends.get(pending.sessionId) ?? [];
-  rejectedChatSends.set(pending.sessionId, [...rejected, pending]);
-  notifyListeners();
+  rejectChatSend(pending);
   return pending;
+}
+
+/** Restores a send that a history-cleaning refusal stopped before any receipt. */
+export function rejectCleaningChatSend(clientMessageId: string): PendingChatSend | null {
+  const snapshot = cleaningSendSnapshots.get(clientMessageId);
+  if (!snapshot) {
+    return null;
+  }
+  rejectChatSend(snapshot);
+  return snapshot;
 }
 
 /** Takes the refusals belonging to one scope so only that composer restores them. */
@@ -572,12 +638,12 @@ function scheduleServerWrite(scope: string): void {
   serverWriteTimer = setTimeout(flushServerWrites, SERVER_WRITE_DEBOUNCE_MS);
 }
 
-function flushServerWritesNow(): void {
+function flushServerWritesNow(): Promise<void> {
   if (serverWriteTimer !== null) {
     clearTimeout(serverWriteTimer);
     serverWriteTimer = null;
   }
-  flushServerWrites();
+  return flushServerWrites();
 }
 
 /**
@@ -713,7 +779,7 @@ export function readQueuedMessage(scope: string): StoredQueuedMessage | null {
  * ticket. Throws {@link QueueLimitError} when the queue is full so the caller
  * can keep the user's text and attachments in the composer.
  */
-export function writeQueuedMessage(scope: string, message: StoredQueuedMessage): void {
+export function writeQueuedMessage(scope: string, message: StoredQueuedMessage): Promise<void> {
   const queue = readQueuedMessages(scope);
   const index = message.id ? queue.findIndex((entry) => entry.id === message.id) : -1;
   if (index >= 0) {
@@ -727,7 +793,23 @@ export function writeQueuedMessage(scope: string, message: StoredQueuedMessage):
     updateDraft(scope, { queuedMessages: [...queue, message] });
   }
   // Queueing is a send-like action, so persist it before the tab can close.
-  flushServerWritesNow();
+  return flushServerWritesNow();
+}
+
+/** Removes a locally queued entry rejected by the server without re-sending its snapshot. */
+export function discardQueuedMessage(scope: string, messageId: string): void {
+  const queue = readQueuedMessages(scope);
+  const next = queue.filter((entry) => entry.id !== messageId);
+  if (next.length === queue.length) {
+    return;
+  }
+  pendingQueueScopes.delete(scope);
+  if (!pendingTextScopes.has(scope) && !pendingMetaScopes.has(scope)) {
+    pendingScopes.delete(scope);
+  }
+  forgetQueuedMessageFiles(scope, [messageId]);
+  updateDraft(scope, { queuedMessages: next }, false);
+  knownQueuedTickets.get(scope)?.delete(messageId);
 }
 
 /**
@@ -916,6 +998,7 @@ export function resetChatDrafts(): void {
   queuedMessageFiles.clear();
   knownQueuedTickets.clear();
   pendingChatSends.clear();
+  cleaningSendSnapshots.clear();
   rejectedChatSends.clear();
   pendingScopes.clear();
   pendingTextScopes.clear();

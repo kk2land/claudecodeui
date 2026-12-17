@@ -9,8 +9,11 @@ import { useChatComposerState } from '@/modules/chat/hooks/useChatComposerState'
 import { useSessionStore } from '@/modules/chat/hooks/useSessionStore';
 import {
   hydrateChatDrafts,
+  readDraftMeta,
   readQueuedMessages,
   resetChatDrafts,
+  writeDraftMeta,
+  writeDraftText,
   writeQueuedMessages,
 } from '@/shared/chatDrafts';
 import type {
@@ -22,6 +25,7 @@ import type {
   Project,
   ProjectSession,
   ServerEvent,
+  SessionActivityMap,
 } from '@/shared/types';
 
 /**
@@ -36,6 +40,7 @@ const PROJECT: Project = { projectId: 'project-1', displayName: 'Project One', f
 const SESSION_A: ProjectSession = { id: 'session-a' };
 const SESSION_B: ProjectSession = { id: 'session-b' };
 const UPLOADED = { name: 'notes.txt', path: '/uploads/notes.txt', mimeType: 'text/plain', size: 5 };
+const CLEANING_ERROR = '这条历史会话正在清理，消息未发送。请切换到当前会话，或稍后重试。';
 
 type StoredQueueEntry = { id?: string; content: string; options?: Record<string, unknown>; attachments?: unknown[] };
 
@@ -121,6 +126,9 @@ type RenderArgs = {
   session?: ProjectSession;
   isLoading?: boolean;
   provider?: LLMProvider;
+  codexState?: CodexSessionState;
+  supportsSteering?: boolean;
+  processingSessions?: SessionActivityMap;
   onSessionIdle?: () => void;
   onSessionProcessing?: () => void;
 };
@@ -129,6 +137,9 @@ function renderHarness({
   session = SESSION_A,
   isLoading = false,
   provider = 'codex',
+  codexState = workerIdleState,
+  supportsSteering = false,
+  processingSessions = new Map(),
   onSessionIdle = () => undefined,
   onSessionProcessing = () => undefined,
 }: RenderArgs = {}) {
@@ -149,10 +160,11 @@ function renderHarness({
       currentProviderModel: 'test-model',
       currentProviderEffort: 'medium',
       isLoading,
-      ...(provider === 'codex' ? { codexControls: codexControls(workerIdleState) } : {}),
+      ...(provider === 'codex' ? { codexControls: codexControls(codexState) } : {}),
       canAbortSession: false,
       tokenBudget: null,
-      processingSessions: new Map(),
+      processingSessions,
+      supportsSteering,
       sendMessage: (message) => { sent.push(message as Record<string, unknown>); },
       scrollToBottom: () => undefined,
       addMessage: (message: ChatMessage) => {
@@ -204,6 +216,7 @@ function renderHarness({
       onSessionProcessing,
       onSessionIdle,
       onSessionBackground: () => undefined,
+      onSteerOutcome: composer.handleSteerOutcome,
       getSessionActivity: () => undefined,
       onWebSocketReconnect: () => undefined,
       requestLatestMessages: async () => undefined,
@@ -227,6 +240,22 @@ function renderHarness({
   };
   return { view, sent, submit, send };
 }
+
+const failNextDraftSave = () => {
+  const fallback = vi.mocked(fetch).getMockImplementation();
+  assert.ok(fallback);
+  let failed = false;
+  vi.mocked(fetch).mockImplementation(async (url: RequestInfo | URL, init?: RequestInit) => {
+    if (!failed && String(url).endsWith('/api/user/drafts') && init?.method === 'PUT') {
+      failed = true;
+      return new Response(JSON.stringify({
+        success: false,
+        error: { code: 'RESIDENT_HISTORY_CLEANING', message: CLEANING_ERROR },
+      }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+    }
+    return fallback(url, init);
+  });
+};
 
 const queueAck = (
   frame: Record<string, unknown>,
@@ -768,4 +797,271 @@ test('a delayed deletion only removes the ticket its snapshot knew', async () =>
 
   assert.deepEqual(readQueuedMessages(SESSION_A.id).map(({ id }) => id), ['B']);
   assert.deepEqual(view.result.current.composer.queuedDrafts.map(({ id }) => id), ['B']);
+});
+
+test('a cleaning refusal restores a direct-enqueue-eligible Codex prompt without queueing or resending', async () => {
+  const onSessionIdle = vi.fn();
+  const { view, sent, submit, send } = renderHarness({ onSessionIdle });
+  const file = new File(['notes'], 'notes.txt', { type: 'text/plain' });
+  await submit('send during cleanup', [file]);
+  const frame = sent.find((entry) => entry.type === 'chat.send');
+  assert.ok(frame);
+  const clientMessageId = (frame.options as Record<string, unknown>).clientMessageId;
+
+  await send({
+    kind: 'protocol_error',
+    sessionId: SESSION_A.id,
+    clientMessageId,
+    code: 'RESIDENT_HISTORY_CLEANING',
+    error: CLEANING_ERROR,
+  });
+
+  await waitFor(() => assert.equal(view.result.current.composer.input, 'send during cleanup'));
+  assert.deepEqual(view.result.current.composer.attachedFiles, []);
+  assert.deepEqual(view.result.current.composer.storedAttachments, [UPLOADED]);
+  assert.deepEqual(readQueuedMessages(SESSION_A.id), []);
+  assert.deepEqual(view.result.current.composer.queuedDrafts, []);
+  assert.equal(sent.filter((entry) => entry.type === 'chat.send').length, 1, 'refusal never auto-resends');
+  const rows = view.result.current.store.getMessages(SESSION_A.id);
+  assert.equal(rows.filter((row) => row.role === 'user').length, 0, 'the refused optimistic row is removed');
+  assert.ok(rows.some((row) => row.kind === 'error' && row.content === CLEANING_ERROR), 'the refusal is visible');
+  assert.equal(onSessionIdle.mock.calls.length, 1, 'the rejected send does not leave the session processing');
+});
+
+test('a cleaning refusal on a Worker-disabled Codex send preserves text typed while waiting', async () => {
+  const sdkState: CodexSessionState = { ...workerIdleState, runtime: 'sdk', workerEnabled: false };
+  writeDraftMeta(SESSION_A.id, { todoIds: ['todo-1'], attachments: [] });
+  writeDraftText(SESSION_A.id, 'refused prompt');
+  const { view, sent, submit, send } = renderHarness({ codexState: sdkState });
+  const file = new File(['notes'], 'notes.txt', { type: 'text/plain' });
+  await submit('refused prompt', [file]);
+  const frame = sent.find((entry) => entry.type === 'chat.send');
+  assert.ok(frame);
+  const clientMessageId = (frame.options as Record<string, unknown>).clientMessageId;
+  await act(async () => { view.result.current.composer.setInput('typed while waiting'); });
+
+  await send({
+    kind: 'protocol_error',
+    sessionId: SESSION_A.id,
+    clientMessageId,
+    code: 'RESIDENT_HISTORY_CLEANING',
+    error: CLEANING_ERROR,
+  });
+
+  await waitFor(() => assert.equal(
+    view.result.current.composer.input,
+    'typed while waiting\n\nrefused prompt',
+    'the restored prompt is appended instead of overwriting the current input',
+  ));
+  assert.deepEqual(view.result.current.composer.attachedFiles, []);
+  assert.deepEqual(view.result.current.composer.storedAttachments, [UPLOADED]);
+  assert.deepEqual(readDraftMeta(SESSION_A.id)?.todoIds, ['todo-1']);
+  assert.deepEqual(readQueuedMessages(SESSION_A.id), []);
+  assert.equal(sent.filter((entry) => entry.type === 'chat.send').length, 1, 'refusal never auto-resends');
+  const rows = view.result.current.store.getMessages(SESSION_A.id);
+  assert.equal(rows.filter((row) => row.role === 'user').length, 0, 'no optimistic user row remains');
+  assert.ok(rows.some((row) => row.kind === 'error' && row.content === CLEANING_ERROR));
+});
+
+test('a cleaning refusal for another session only reports in that session', async () => {
+  const { view, sent, submit, send } = renderHarness({ session: SESSION_B });
+  await submit('history prompt');
+  const frame = sent.find((entry) => entry.type === 'chat.send');
+  assert.ok(frame);
+  const clientMessageId = (frame.options as Record<string, unknown>).clientMessageId;
+
+  await send({
+    kind: 'protocol_error',
+    sessionId: SESSION_B.id,
+    clientMessageId,
+    code: 'RESIDENT_HISTORY_CLEANING',
+    error: CLEANING_ERROR,
+  });
+
+  await waitFor(() => assert.equal(view.result.current.composer.input, 'history prompt'));
+  assert.equal(view.result.current.store.getMessages(SESSION_A.id).length, 0);
+  const otherRows = view.result.current.store.getMessages(SESSION_B.id);
+  assert.equal(otherRows.filter((row) => row.role === 'user').length, 0);
+  assert.ok(otherRows.some((row) => row.kind === 'error' && row.content === CLEANING_ERROR));
+});
+
+test('a cleaning refusal of a queued message rolls back the card and restores the prompt', async () => {
+  let releaseSave!: (response: Response) => void;
+  vi.mocked(fetch).mockImplementation(async (url: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(url);
+    if (path.includes('/api/assets/files')) {
+      return json({ attachments: [UPLOADED] });
+    }
+    if (path.endsWith('/api/user/drafts') && init?.method === 'PUT') {
+      return new Promise<Response>((resolve) => { releaseSave = resolve; });
+    }
+    if (path.endsWith('/api/user/drafts')) {
+      return json({ drafts: [] });
+    }
+    return json([]);
+  });
+  const { view, sent } = renderHarness({ isLoading: true });
+  const file = new File(['notes'], 'notes.txt', { type: 'text/plain' });
+  await act(async () => {
+    view.result.current.composer.setInput('queue during cleanup');
+    view.result.current.composer.setAttachedFiles([file]);
+  });
+  let sending!: Promise<void>;
+  await act(async () => {
+    sending = view.result.current.composer.handleSubmit({ preventDefault: () => undefined } as never);
+  });
+  await waitFor(() => assert.ok(releaseSave));
+  assert.equal(readQueuedMessages(SESSION_A.id).length, 1, 'the card is visible while the save is pending');
+  await act(async () => { view.result.current.composer.setInput('typed while saving'); });
+
+  await act(async () => {
+    releaseSave(new Response(JSON.stringify({
+      success: false,
+      error: { code: 'RESIDENT_HISTORY_CLEANING', message: CLEANING_ERROR },
+    }), { status: 409, headers: { 'Content-Type': 'application/json' } }));
+    await sending;
+  });
+
+  await waitFor(() => assert.equal(
+    view.result.current.composer.input,
+    'typed while saving\n\nqueue during cleanup',
+  ));
+  assert.deepEqual(readQueuedMessages(SESSION_A.id), []);
+  assert.deepEqual(view.result.current.composer.queuedDrafts, []);
+  assert.deepEqual(view.result.current.composer.storedAttachments, [UPLOADED]);
+  assert.deepEqual(view.result.current.composer.attachedFiles, []);
+  assert.equal(sent.length, 0, 'the refused queue entry is never sent or auto-resent');
+  assert.ok(view.result.current.store.getMessages(SESSION_A.id).some(
+    (row) => row.kind === 'error' && row.content === CLEANING_ERROR,
+  ));
+});
+
+test('a cleaning refusal of an in-flight queue restores todo sources for retry', async () => {
+  writeDraftMeta(SESSION_A.id, { todoIds: ['todo-queue'], attachments: [] });
+  writeDraftText(SESSION_A.id, 'queue with todo');
+  failNextDraftSave();
+  const { view, sent } = renderHarness({ isLoading: true });
+
+  await act(async () => {
+    await view.result.current.composer.handleSubmit({ preventDefault: () => undefined } as never);
+  });
+
+  await waitFor(() => assert.equal(view.result.current.composer.input, 'queue with todo'));
+  assert.deepEqual(view.result.current.composer.todoSourceIds, ['todo-queue']);
+  assert.deepEqual(readDraftMeta(SESSION_A.id)?.todoIds, ['todo-queue']);
+  assert.deepEqual(readQueuedMessages(SESSION_A.id), []);
+  assert.equal(sent.length, 0);
+
+  await act(async () => {
+    await view.result.current.composer.handleSubmit({ preventDefault: () => undefined } as never);
+  });
+
+  assert.deepEqual(readQueuedMessages(SESSION_A.id)[0]?.options?.todoIds, ['todo-queue']);
+});
+
+test('a cleaning refusal behind background work restores todo sources for retry', async () => {
+  writeDraftMeta(SESSION_A.id, { todoIds: ['todo-background'], attachments: [] });
+  writeDraftText(SESSION_A.id, 'queue behind background');
+  failNextDraftSave();
+  const processingSessions: SessionActivityMap = new Map([[
+    SESSION_A.id,
+    {
+      statusText: null,
+      canInterrupt: true,
+      startedAt: Date.now(),
+      background: true,
+      tasks: [],
+    },
+  ]]);
+  const { view, sent } = renderHarness({ processingSessions });
+
+  await act(async () => {
+    await view.result.current.composer.handleSendMenuChoice('queue');
+  });
+
+  await waitFor(() => assert.equal(view.result.current.composer.input, 'queue behind background'));
+  assert.deepEqual(view.result.current.composer.todoSourceIds, ['todo-background']);
+  assert.deepEqual(readDraftMeta(SESSION_A.id)?.todoIds, ['todo-background']);
+  assert.deepEqual(readQueuedMessages(SESSION_A.id), []);
+  assert.equal(sent.length, 0);
+
+  await act(async () => {
+    await view.result.current.composer.handleSendMenuChoice('queue');
+  });
+
+  assert.deepEqual(readQueuedMessages(SESSION_A.id)[0]?.options?.todoIds, ['todo-background']);
+});
+
+test('a cleaning refusal of a steer returns it to the composer instead of queueing a replacement turn', async () => {
+  writeDraftMeta(SESSION_A.id, { todoIds: ['todo-1'], attachments: [] });
+  writeDraftText(SESSION_A.id, 'steer during cleanup');
+  const { view, sent, send } = renderHarness({ isLoading: true, supportsSteering: true });
+  const file = new File(['notes'], 'notes.txt', { type: 'text/plain' });
+  await act(async () => {
+    view.result.current.composer.setInput('steer during cleanup');
+    view.result.current.composer.setAttachedFiles([file]);
+  });
+  await act(async () => { await view.result.current.composer.handleSendMenuChoice('steer'); });
+  const frame = sent.find((entry) => entry.type === 'chat.steer');
+  assert.ok(frame);
+  assert.equal(view.result.current.composer.pendingSteers.length, 1);
+  await act(async () => { view.result.current.composer.setInput('typed after steer'); });
+
+  await send({
+    kind: 'protocol_error',
+    sessionId: SESSION_A.id,
+    messageId: frame.messageId,
+    code: 'RESIDENT_HISTORY_CLEANING',
+    error: CLEANING_ERROR,
+  });
+
+  await waitFor(() => assert.equal(
+    view.result.current.composer.input,
+    'typed after steer\n\nsteer during cleanup',
+  ));
+  assert.deepEqual(view.result.current.composer.pendingSteers, []);
+  assert.deepEqual(view.result.current.composer.queuedDrafts, []);
+  assert.deepEqual(readQueuedMessages(SESSION_A.id), []);
+  assert.deepEqual(view.result.current.composer.storedAttachments, [UPLOADED]);
+  assert.deepEqual(view.result.current.composer.attachedFiles, []);
+  assert.deepEqual(readDraftMeta(SESSION_A.id)?.todoIds, ['todo-1']);
+  assert.equal(sent.filter((entry) => entry.type === 'chat.steer').length, 1);
+  assert.equal(sent.filter((entry) => entry.type === 'chat.send').length, 0, 'no replacement turn is sent');
+  assert.ok(view.result.current.store.getMessages(SESSION_A.id).some(
+    (row) => row.kind === 'error' && row.content === CLEANING_ERROR,
+  ));
+});
+
+test('a refused steer fallback keeps todo sources through a cleaning rollback and retry', async () => {
+  writeDraftMeta(SESSION_A.id, { todoIds: ['todo-steer'], attachments: [] });
+  writeDraftText(SESSION_A.id, 'steer fallback with todo');
+  failNextDraftSave();
+  const { view, sent, send } = renderHarness({ isLoading: true, supportsSteering: true });
+
+  await act(async () => {
+    await view.result.current.composer.handleSendMenuChoice('steer');
+  });
+  const firstSteer = sent.find((entry) => entry.type === 'chat.steer');
+  assert.ok(firstSteer);
+
+  await send({
+    kind: 'protocol_error',
+    sessionId: SESSION_A.id,
+    messageId: firstSteer.messageId,
+    code: 'STEER_UNAVAILABLE',
+    error: 'The running turn already ended.',
+  });
+
+  await waitFor(() => assert.equal(view.result.current.composer.input, 'steer fallback with todo'));
+  assert.deepEqual(view.result.current.composer.todoSourceIds, ['todo-steer']);
+  assert.deepEqual(readDraftMeta(SESSION_A.id)?.todoIds, ['todo-steer']);
+  assert.deepEqual(readQueuedMessages(SESSION_A.id), []);
+  assert.equal(sent.filter((entry) => entry.type === 'chat.send').length, 0);
+
+  await act(async () => {
+    await view.result.current.composer.handleSendMenuChoice('steer');
+  });
+  const retriedSteer = sent.filter((entry) => entry.type === 'chat.steer')[1];
+  assert.ok(retriedSteer);
+  assert.deepEqual((retriedSteer.options as Record<string, unknown>).todoIds, ['todo-steer']);
 });
