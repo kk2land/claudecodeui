@@ -47,9 +47,9 @@ type FollowerCredentials = {
 const FOLLOWER_AUTH_POLL_MS = 5_000;
 
 // V8 strings top out near 512M UTF-16 code units on current Node releases.
-// 64 MiB leaves an 8x margin for concatenation while staying above normal
+// 256M code units leaves a 2x margin for concatenation while staying above normal
 // app-server frames, and stops an unterminated stdout line before overflow.
-const MAX_STDOUT_LINE_CHARS = 64 * 1024 * 1024;
+const MAX_STDOUT_LINE_CHARS = 256 * 1024 * 1024;
 
 // A rollout can be observed empty for a few milliseconds while Codex flushes
 // its session metadata. Only these history-reading RPCs may repeat: neither
@@ -208,7 +208,7 @@ export class CodexAppServerTransport implements CodexRpcClient {
     authCoordinator?: CodexAuthCoordinatorLike;
     /** Short-lived renewal transports must not register as live chat connections. */
     forAuthRenewal?: boolean;
-    /** Test seam for the stdout single-line guard; production uses 64 MiB characters. */
+    /** Test seam for the stdout single-line guard. */
     maxStdoutLineChars?: number;
   } = {}) {
     // A custom spawn is an isolated test seam and stays managed unless the
