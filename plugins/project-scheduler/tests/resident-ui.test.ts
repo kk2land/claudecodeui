@@ -866,6 +866,45 @@ test("closing the log stops its timer, and the row controls still work", async (
   await mountedHost.close();
 });
 
+test("stage log and memory panels of one task keep independent identities", async () => {
+  const mountedHost = await mountResidentTasks({
+    tasks: [residentRow()],
+    rpc: async (method, path) => {
+      if (method === "GET" && path === "/resident-tasks") return { tasks: [residentRow()] };
+      if (path.endsWith("/rotation")) return rotationDetail;
+      if (path.includes("/logs")) return { logs: [stageLogRow()], nextCursor: null };
+      return residentRow();
+    },
+  });
+  const doc = mountedHost.window.document;
+  const stageLog = () => doc.querySelector('[aria-label^="阶段日志"]');
+  const rotation = () => doc.querySelector('[aria-label^="记忆与历史"]');
+
+  await mountedHost.click("阶段日志");
+  await mountedHost.click("记忆与历史");
+  assert.ok(stageLog());
+  assert.ok(rotation());
+
+  // Toggling the stage log off closes only the stage log while memory stays open.
+  await mountedHost.click("阶段日志");
+  assert.equal(stageLog(), null);
+  assert.ok(rotation());
+
+  // Reopening and closing the stage log with memory open must not leave a duplicate behind.
+  await mountedHost.click("阶段日志");
+  assert.ok(stageLog());
+  await mountedHost.click("关闭阶段日志");
+  assert.equal(stageLog(), null);
+  assert.ok(rotation());
+
+  // Closing memory leaves the row's stage log usable afterwards.
+  await mountedHost.click("关闭记忆与历史");
+  assert.equal(rotation(), null);
+  await mountedHost.click("阶段日志");
+  assert.ok(stageLog());
+  await mountedHost.close();
+});
+
 test("the logs request carries the page size, and a history request carries its cursor", async () => {
   // The plugin's own HTTP layer is exercised here, not a component stub: this is the path the
   // host.rpc receives, which is what the plugin server parses.

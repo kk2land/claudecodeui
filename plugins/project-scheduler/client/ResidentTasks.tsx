@@ -268,7 +268,7 @@ export function ResidentTasks({
                 {actions.note && <small className="cron-resident-note">{actions.note}</small>}
                 {logTaskId === task.taskId && (
                   <StageLogTable
-                    key={task.taskId}
+                    key={`stage-log:${task.taskId}`}
                     api={api}
                     taskId={task.taskId}
                     onClose={() => setLogTaskId(null)}
@@ -276,7 +276,7 @@ export function ResidentTasks({
                 )}
                 {rotationTaskId === task.taskId && (
                   <ResidentRotationPanel
-                    key={task.taskId}
+                    key={`rotation-panel:${task.taskId}`}
                     api={api}
                     host={host}
                     taskId={task.taskId}
