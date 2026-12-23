@@ -199,7 +199,9 @@ function RunsPanel({
               <small>{time(run.startedAt)}</small>
               <small>
                 {run.model ?? "默认模型"}
-                {run.effort ? " / " + run.effort : ""}
+                {detail.worker.type !== "geminidock" && run.effort
+                  ? " / " + run.effort
+                  : ""}
               </small>
             </button>
           ))
@@ -238,6 +240,10 @@ function LogPanel({
 }) {
   const [tab, setTab] = useState<ConsoleTab>("conversation");
   const key = workerId + ":" + runId;
+  const tabLabels =
+    workerType === "geminidock"
+      ? { ...TAB_LABELS, events: "stdout" }
+      : TAB_LABELS;
   const stream: WorkerLogStream = tab === "stderr" ? "stderr" : "events";
   const rawKey = key + ":" + stream;
   const [logs, setLogs] = useState({
@@ -335,14 +341,16 @@ function LogPanel({
                 aria-pressed={tab === value}
                 onClick={() => setTab(value)}
               >
-                {TAB_LABELS[value]}
+                {tabLabels[value]}
               </button>
             ),
           )}
         </div>
         <span className="worker-muted worker-console-hint">
           {tab === "conversation"
-            ? "对话来自本地事件日志"
+            ? workerType === "geminidock"
+              ? "对话来自 GeminiDock result.md"
+              : "对话来自本地事件日志"
             : "每页 64 KiB" + (current.done ? " · 已到末尾" : "")}
         </span>
       </div>
@@ -358,7 +366,13 @@ function LogPanel({
       ) : (
         <pre
           className="worker-log"
-          aria-label={tab === "events" ? "原始事件日志" : "stderr 日志"}
+          aria-label={
+            tab === "events"
+              ? workerType === "geminidock"
+                ? "stdout 日志"
+                : "原始事件日志"
+              : "stderr 日志"
+          }
         >
           {current.text || (current.loading ? "正在读取日志…" : "暂无输出")}
         </pre>
@@ -379,7 +393,9 @@ function LogPanel({
           </button>
         ) : null}
         <span className="worker-muted worker-console-hint">
-          日志原文来自原生事件与 stderr，可能包含敏感内容
+          {workerType === "geminidock"
+            ? "日志原文来自 GeminiDock stdout 与 stderr，可能包含敏感内容"
+            : "日志原文来自原生事件与 stderr，可能包含敏感内容"}
         </span>
       </div>
     </section>
@@ -609,11 +625,15 @@ function RunDetailView({
               <dd>
                 {worker.taskRole ? TASK_ROLE_LABELS[worker.taskRole] : "未指定"}
               </dd>
-              <dt>模型 / 推理强度</dt>
+              <dt>{worker.type === "geminidock" ? "模型" : "模型 / 推理强度"}</dt>
               <dd>
                 {run?.model ?? "默认模型"}
-                {run?.provider ? " / " + run.provider : ""}
-                {run?.effort ? " / " + run.effort : ""}
+                {worker.type !== "geminidock" && run?.provider
+                  ? " / " + run.provider
+                  : ""}
+                {worker.type !== "geminidock" && run?.effort
+                  ? " / " + run.effort
+                  : ""}
               </dd>
               <dt>工作目录</dt>
               <dd>
@@ -648,13 +668,17 @@ function RunDetailView({
               <dd>
                 <code>{run?.id ?? "—"}</code>
               </dd>
-              <dt>原生会话 ID</dt>
+              <dt>{worker.type === "geminidock" ? "conv_id" : "原生会话 ID"}</dt>
               <dd>
                 <code>{run?.nativeSessionId ?? "尚未确认"}</code>
               </dd>
               <dt>原生会话文件</dt>
               <dd>
-                <code>{run?.nativeSessionFile ?? "尚未确认"}</code>
+                {worker.type === "geminidock" ? (
+                  "不适用（使用 conv_id）"
+                ) : (
+                  <code>{run?.nativeSessionFile ?? "尚未确认"}</code>
+                )}
               </dd>
               <dt>HOME / 会话目录</dt>
               <dd>
@@ -1341,7 +1365,9 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
                 <h2>{taskLayout ? "Worker 任务" : "子任务 Worker"}</h2>
                 {taskLayout ? null : (
                   <p>
-                    Pi、Codex 与 Antigravity
+                    {settings?.geminidockEnabled
+                      ? "Pi、Codex、Antigravity 与 GeminiDock"
+                      : "Pi、Codex 与 Antigravity"}
                     子任务由插件执行并记录；执行成功不等于验收。
                   </p>
                 )}
@@ -1452,11 +1478,15 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
           ) : null}
           <footer className="worker-footer">
             <span>
-              <PlugZap size={13} /> 并发键 (父会话, 项目, 配置)：
+              <PlugZap size={13} /> 并发限制：
               {settings && Array.isArray(settings.configs)
                 ? settings.configs
                     .filter((config) => config.enabled)
-                    .map((config) => config.name + " " + config.concurrency)
+                    .map((config) =>
+                      config.type === "geminidock"
+                        ? config.name + " 全局 1"
+                        : config.name + " " + config.concurrency,
+                    )
                     .join(" / ") || "无启用配置"
                 : "—"}
             </span>

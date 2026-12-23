@@ -209,7 +209,10 @@ function FinishedRow({
           {worker.projectId} · 会话 {shortId(worker.parentSessionId, 8)}
         </small>
         {run?.nativeSessionId ? (
-          <small>原生 {shortId(run.nativeSessionId, 8)}</small>
+          <small>
+            {worker.type === "geminidock" ? "conv_id " : "原生 "}
+            {shortId(run.nativeSessionId, 8)}
+          </small>
         ) : (
           <small>原生会话尚未确认</small>
         )}
@@ -230,8 +233,12 @@ function FinishedRow({
         <small>配置 {worker.configName || "—"}</small>
         <small>
           {run?.model ?? "默认模型"}
-          {run?.provider ? " / " + run.provider : ""}
-          {run?.effort ? " / " + run.effort : ""}
+          {worker.type !== "geminidock" && run?.provider
+            ? " / " + run.provider
+            : ""}
+          {worker.type !== "geminidock" && run?.effort
+            ? " / " + run.effort
+            : ""}
         </small>
       </td>
       <td>

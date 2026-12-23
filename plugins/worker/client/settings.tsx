@@ -194,7 +194,7 @@ function blankConfig(type: SupportedWorkerType, name: string, id: string): Worke
     type,
     enabled: true,
     roles: [],
-    concurrency: 3,
+    concurrency: type === "geminidock" ? 1 : 3,
     hardTimeoutSeconds: 600,
     model: null,
     effort: null,
@@ -305,6 +305,10 @@ export function SettingsView({
   onSaved,
   onError,
 }: SettingsViewProps) {
+  const workerTypes: SupportedWorkerType[] =
+    settings.geminidockEnabled === true
+      ? [...WORKER_TYPES, "geminidock"]
+      : WORKER_TYPES;
   const [draft, setDraft] = useState<ConfigDraft>(() => ({
     configs: settings.configs.map((config) => cloneConfig(config, config.name, config.id)),
     defaultConfigId: settings.defaultConfigId,
@@ -733,34 +737,44 @@ export function SettingsView({
   const defaultConfig = draft.configs.find(
     (config) => config.id === draft.defaultConfigId,
   );
+  const geminidockCount = draft.configs.filter(
+    (config) => config.type === "geminidock",
+  ).length;
   const enabledCount = draft.configs.filter((config) => config.enabled).length;
   const validationMessage = !draft.configs.length
     ? "至少需要一个 Worker 配置。"
     : draft.configs.some((config) => !config.name.trim())
       ? "配置名称不能为空。"
-      : draft.configs.some(
-            (config) =>
-              !Number.isSafeInteger(config.concurrency) || config.concurrency < 1,
-          )
-        ? "并发必须是大于 0 的整数。"
+      : geminidockCount > 1
+        ? "只能保留一个 GeminiDock 配置。"
         : draft.configs.some(
-              (config) => config.hardTimeoutSeconds !== null &&
-                (!Number.isSafeInteger(config.hardTimeoutSeconds) || config.hardTimeoutSeconds < 1),
+              (config) =>
+                config.type === "geminidock" && config.concurrency !== 1,
             )
-          ? "硬超时必须是大于 0 的整数，留空表示不限时。"
-          : !validNumber(retentionDays)
-            ? "保留天数必须是大于 0 的整数。"
-            : acpIdleSupported && !validAcpIdleTimeout(acpIdleTimeoutSeconds)
-              ? "空闲关闭时间必须是 1 到 2147483 之间的整数秒。"
-              : !enabledCount
-              ? "至少需要启用一个 Worker 配置。"
-              : !defaultConfig
-                ? "请选择默认 Worker 配置。"
-                : !defaultConfig.enabled
-                  ? "默认配置 " +
-                    defaultConfig.name +
-                    " 已停用，请选择其他已启用的配置。"
-                  : "";
+          ? "GeminiDock 全局并发固定为 1。"
+          : draft.configs.some(
+                (config) =>
+                  !Number.isSafeInteger(config.concurrency) || config.concurrency < 1,
+              )
+            ? "并发必须是大于 0 的整数。"
+            : draft.configs.some(
+                  (config) => config.hardTimeoutSeconds !== null &&
+                    (!Number.isSafeInteger(config.hardTimeoutSeconds) || config.hardTimeoutSeconds < 1),
+                )
+              ? "硬超时必须是大于 0 的整数，留空表示不限时。"
+              : !validNumber(retentionDays)
+                ? "保留天数必须是大于 0 的整数。"
+                : acpIdleSupported && !validAcpIdleTimeout(acpIdleTimeoutSeconds)
+                  ? "空闲关闭时间必须是 1 到 2147483 之间的整数秒。"
+                  : !enabledCount
+                    ? "至少需要启用一个 Worker 配置。"
+                    : !defaultConfig
+                      ? "请选择默认 Worker 配置。"
+                      : !defaultConfig.enabled
+                        ? "默认配置 " +
+                          defaultConfig.name +
+                          " 已停用，请选择其他已启用的配置。"
+                        : "";
 
   const update = (id: string, patch: Partial<WorkerConfig>) =>
     setDraft((current) => patchConfig(current, id, patch));
@@ -855,6 +869,10 @@ export function SettingsView({
     });
 
   const setModel = (config: WorkerConfig, value: string) => {
+    if (config.type === "geminidock") {
+      update(config.id, { model: value || null, effort: null });
+      return;
+    }
     if (config.type === "codex-magpie") refreshMagpieCatalog();
     // agy models carry their own effort, so the editor never keeps an explicit level for them.
     if (config.type === "agy") {
@@ -895,6 +913,18 @@ export function SettingsView({
     const body: WorkerSettingsUpdate = {
       configs: draft.configs.map((config) => {
         const name = config.name.trim();
+        if (config.type === "geminidock")
+          return {
+            id: config.id,
+            name,
+            type: config.type,
+            enabled: config.enabled,
+            roles: [...config.roles],
+            concurrency: 1,
+            hardTimeoutSeconds: config.hardTimeoutSeconds,
+            model: config.model?.trim() || null,
+            effort: null,
+          };
         // agy effort always follows the selected model; a stale saved level is dropped here.
         if (config.type === "agy")
           return { ...config, name, roles: [...config.roles], effort: null };
@@ -1025,6 +1055,8 @@ export function SettingsView({
           const configUsage = usage[config.id];
           const engineLocked = Boolean(configUsage?.referenced);
           const active = (configUsage?.activeRuns ?? 0) > 0;
+          const geminidockTakenElsewhere =
+            config.type !== "geminidock" && geminidockCount > 0;
           const providerId =
             config.type === "codex" || config.type === "codex-magpie"
               ? effectiveCodexProvider(config)
@@ -1036,7 +1068,9 @@ export function SettingsView({
           // for a provider this card has left can never surface here.
           const catalogProblems: CatalogProblem[] = [];
           let catalogLoading = false;
-          if (config.type === "pi") {
+          if (config.type === "geminidock") {
+            catalogLoading = false;
+          } else if (config.type === "pi") {
             if (catalogView.errors.pi)
               catalogProblems.push({ message: catalogView.errors.pi, source: "pi" });
             catalogLoading = catalogView.loading.pi;
@@ -1071,17 +1105,23 @@ export function SettingsView({
               modelsEntry?.status === "loading" ||
               catalogView.loading.codexDirectory;
           }
-          const models = catalogModelsFor(config);
+          const models = config.type === "geminidock" ? [] : catalogModelsFor(config);
           // Magpie has no default rows, so render and save share this resolved selection.
           const selection =
             config.type === "codex-magpie"
               ? resolveMagpieSelection(models, config.model, config.effort)
-              : { model: config.model, effort: config.effort };
-          const efforts = effortOptionsFor(
-            models,
-            selection.model,
-            selection.effort,
-          );
+              : config.type === "geminidock"
+                ? { model: config.model, effort: null }
+                : { model: config.model, effort: config.effort };
+          const efforts =
+            config.type === "geminidock"
+              ? []
+              : effortOptionsFor(models, selection.model, selection.effort);
+          const modelSummary =
+            selection.model ??
+            (config.type === "geminidock"
+              ? "沿用 Gemini App 当前模型"
+              : "沿用执行器模型");
           const isDefault = draft.defaultConfigId === config.id;
           // Highlight this card as soon as a drag enters it (dragenter fires before the first
           // dragover); dragover then keeps the highlight and allows the drop.
@@ -1192,11 +1232,15 @@ export function SettingsView({
                 <span className="worker-type-overview">
                   <span
                     className="worker-type-model"
-                    title={selection.model ?? "沿用执行器模型"}
+                    title={modelSummary}
                   >
-                    {selection.model ?? "沿用执行器模型"}
+                    {modelSummary}
                   </span>
-                  <span>并发 {config.concurrency}</span>
+                  <span>
+                    {config.type === "geminidock"
+                      ? "全局并发 1"
+                      : "并发 " + config.concurrency}
+                  </span>
                   <span>硬超时 {config.hardTimeoutSeconds === null ? "不限时" : `${config.hardTimeoutSeconds} 秒`}</span>
                   {active ? <span>运行中 {configUsage!.activeRuns}</span> : null}
                 </span>
@@ -1227,6 +1271,7 @@ export function SettingsView({
                         type,
                         model: null,
                         effort: null,
+                        concurrency: type === "geminidock" ? 1 : config.concurrency,
                         ...(type === "codex"
                           ? {
                               codex: {
@@ -1240,8 +1285,12 @@ export function SettingsView({
                       });
                     }}
                   >
-                    {WORKER_TYPES.map((type) => (
-                      <option key={type} value={type}>
+                    {workerTypes.map((type) => (
+                      <option
+                        key={type}
+                        value={type}
+                        disabled={type === "geminidock" && geminidockTakenElsewhere}
+                      >
                         {TYPE_LABELS[type]}
                       </option>
                     ))}
@@ -1252,16 +1301,32 @@ export function SettingsView({
                 </label>
                 <label>
                   并发
-                  <input
-                    type="number"
-                    min="1"
-                    step="1"
-                    aria-label={"配置 " + position + " 并发"}
-                    value={String(config.concurrency)}
-                    onChange={(event) =>
-                      update(config.id, { concurrency: Number(event.target.value) })
-                    }
-                  />
+                  {config.type === "geminidock" ? (
+                    <span
+                      className="worker-concurrency-fixed"
+                      aria-label={"配置 " + position + " 并发"}
+                    >
+                      1
+                    </span>
+                  ) : (
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      aria-label={"配置 " + position + " 并发"}
+                      value={String(config.concurrency)}
+                      onChange={(event) =>
+                        update(config.id, {
+                          concurrency: Number(event.target.value),
+                        })
+                      }
+                    />
+                  )}
+                  {config.type === "geminidock" ? (
+                    <small>
+                      同一 macOS 用户全局并发固定为 1，跨配置、项目与实例共享；等待队列不计入执行超时。
+                    </small>
+                  ) : null}
                 </label>
                 <label>
                   硬超时（秒）
@@ -1332,35 +1397,51 @@ export function SettingsView({
                     固定使用 Magpie 模型服务，模型与 effort 来自网关目录。
                   </small>
                 ) : null}
-                <label>
-                  模型
-                  <select
-                    aria-label={"配置 " + position + " 模型"}
-                    value={selection.model ?? ""}
-                    onFocus={
-                      config.type === "codex-magpie"
-                        ? refreshMagpieCatalog
-                        : undefined
-                    }
-                    onClick={
-                      config.type === "codex-magpie"
-                        ? refreshMagpieCatalog
-                        : undefined
-                    }
-                    onChange={(event) => setModel(config, event.target.value)}
-                  >
-                    {models.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                  {config.type === "agy" ? (
+                {config.type === "geminidock" ? (
+                  <label>
+                    模型
+                    <input
+                      type="text"
+                      aria-label={"配置 " + position + " 模型"}
+                      value={config.model ?? ""}
+                      placeholder="沿用 Gemini App 当前模型"
+                      onChange={(event) => setModel(config, event.target.value)}
+                    />
                     <small>
-                      首选 Gemini 模型，列表来自本机 agy models；留空沿用执行器自身默认。
+                      可填写 Neon、Hydrogen 等 GeminiDock 支持的模型名；留空沿用 Gemini App 当前模型。
                     </small>
-                  ) : null}
-                </label>
+                  </label>
+                ) : (
+                  <label>
+                    模型
+                    <select
+                      aria-label={"配置 " + position + " 模型"}
+                      value={selection.model ?? ""}
+                      onFocus={
+                        config.type === "codex-magpie"
+                          ? refreshMagpieCatalog
+                          : undefined
+                      }
+                      onClick={
+                        config.type === "codex-magpie"
+                          ? refreshMagpieCatalog
+                          : undefined
+                      }
+                      onChange={(event) => setModel(config, event.target.value)}
+                    >
+                      {models.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                    {config.type === "agy" ? (
+                      <small>
+                        首选 Gemini 模型，列表来自本机 agy models；留空沿用执行器自身默认。
+                      </small>
+                    ) : null}
+                  </label>
+                )}
                 {config.type === "agy" ? (
                   <label>
                     Claude 备用
@@ -1386,35 +1467,37 @@ export function SettingsView({
                     </small>
                   </label>
                 ) : null}
-                <label>
-                  Reasoning
-                  {config.type === "agy" ? (
-                    <>
+                {config.type === "geminidock" ? null : (
+                  <label>
+                    Reasoning
+                    {config.type === "agy" ? (
+                      <>
+                        <select
+                          aria-label={"配置 " + position + " reasoning"}
+                          value=""
+                          disabled
+                        >
+                          <option value="">默认（随模型）</option>
+                        </select>
+                        <small>agy 模型自带 effort，保存时沿用所选模型默认。</small>
+                      </>
+                    ) : (
                       <select
                         aria-label={"配置 " + position + " reasoning"}
-                        value=""
-                        disabled
+                        value={selection.effort ?? ""}
+                        onChange={(event) =>
+                          update(config.id, { effort: event.target.value || null })
+                        }
                       >
-                        <option value="">默认（随模型）</option>
+                        {efforts.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label || DEFAULT_EFFORT_LABEL}
+                          </option>
+                        ))}
                       </select>
-                      <small>agy 模型自带 effort，保存时沿用所选模型默认。</small>
-                    </>
-                  ) : (
-                    <select
-                      aria-label={"配置 " + position + " reasoning"}
-                      value={selection.effort ?? ""}
-                      onChange={(event) =>
-                        update(config.id, { effort: event.target.value || null })
-                      }
-                    >
-                      {efforts.map((option) => (
-                        <option key={option.value} value={option.value}>
-                          {option.label || DEFAULT_EFFORT_LABEL}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </label>
+                    )}
+                  </label>
+                )}
                 </div>
                 {catalogProblems.length ? (
                   catalogProblems.map((problem) => (
@@ -1456,6 +1539,12 @@ export function SettingsView({
                   <button
                     type="button"
                     aria-label={"配置 " + position + " 复制"}
+                    disabled={config.type === "geminidock"}
+                    title={
+                      config.type === "geminidock"
+                        ? "GeminiDock 配置只能有一个，不能复制。"
+                        : undefined
+                    }
                     onClick={() => duplicate(config)}
                   >
                     <Copy size={13} /> 复制
@@ -1520,11 +1609,17 @@ export function SettingsView({
         <div className="worker-form-wide worker-config-add">
           <span className="worker-muted">新增配置</span>
           <div className="worker-config-add-actions">
-            {WORKER_TYPES.map((type) => (
+            {workerTypes.map((type) => (
               <button
                 key={type}
                 type="button"
                 aria-label={"新增 " + TYPE_LABELS[type] + " 配置"}
+                disabled={type === "geminidock" && geminidockCount > 0}
+                title={
+                  type === "geminidock" && geminidockCount > 0
+                    ? "只能有一个 GeminiDock 配置；删除现有配置后可再次新增。"
+                    : undefined
+                }
                 onClick={() => addConfig(type)}
               >
                 <Plus size={13} /> {TYPE_LABELS[type]}
@@ -1830,8 +1925,11 @@ export function SettingsView({
         </section>
         <footer className="worker-settings-footer">
           <p>
-            每个配置的并发按 (父会话, 项目, 配置) 独立计算；启动中、运行中、停止中和状态未知的
-            run 都占用额度，超过额度按 FIFO 排队。角色只影响新任务选择哪个配置，按列表顺序取第一个命中项；
+            {settings.geminidockEnabled
+              ? "GeminiDock 使用同一 macOS 用户全局并发 1；其余配置的并发按 (父会话, 项目, 配置) 独立计算。"
+              : "每个配置的并发按 (父会话, 项目, 配置) 独立计算；"}
+            启动中、运行中、停止中和状态未知的 run 都占用额度，超过额度按 FIFO 排队。
+            角色只影响新任务选择哪个配置，按列表顺序取第一个命中项；
             没有匹配时使用默认配置。
             模型或 reasoning 留空表示沿用执行器现有配置；未知或目录外已保存的值会显示为“当前已保存”，
             普通保存不会清掉它们。软提醒默认 {settings.softReminderSeconds} 秒 /{" "}

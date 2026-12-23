@@ -255,7 +255,7 @@ export function registerWorkerTaskTools(
     "worker_send",
     {
       description:
-        "Send guidance: to=[taskId|@all|@idle|@pi|@codex|@agy|@codex-magpie|@worktree:<workerId>]. steering=native submission; queued=checkpoint/continue. followUpId=read-only terminal/@idle follow-up. Check receipts; review unknown before resend.",
+        "Send guidance: to=[taskId|@all|@idle|@pi|@codex|@agy|@codex-magpie|@geminidock|@worktree:<workerId>]. steering=native submission; queued=checkpoint/continue. followUpId=read-only terminal/@idle follow-up. Check receipts; review unknown before resend.",
       inputSchema: sendTaskSchema.shape,
     },
     async ({ planId, to, text, followUpId }) => {

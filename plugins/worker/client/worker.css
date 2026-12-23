@@ -324,6 +324,11 @@
   background: var(--worker-amber-soft);
   border-color: transparent;
 }
+.worker-type-geminidock {
+  color: var(--worker-blue);
+  background: var(--worker-blue-soft);
+  border-color: transparent;
+}
 .worker-role {
   display: inline-block;
   padding: 1px 7px;

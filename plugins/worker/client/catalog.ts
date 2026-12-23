@@ -281,6 +281,8 @@ export function modelOptionsFor(
     return piModelOptions(catalogs.pi, config.model, config.effort);
   if (config.type === "agy")
     return agyModelOptions(catalogs.agy, config.model);
+  // GeminiDock accepts a free-form CLI model name and has no catalog.
+  if (config.type === "geminidock") return [];
   return codexModelOptions(
     catalogs.codex,
     catalogs.codexProviderModels,

@@ -35,7 +35,10 @@ const taskRoleValues = WORKER_TASK_ROLES.map((role) => role.value) as [
   ...WorkerTaskRole[],
 ];
 
-const startShape = {
+const BASE_START_TYPES = ["pi", "codex", "codex-magpie", "agy"] as const;
+const GEMINIDOCK_START_TYPES = [...BASE_START_TYPES, "geminidock"] as const;
+
+const startShape = (geminidockEnabled: boolean) => ({
   taskName: z.string(),
   // Omitted routes among enabled configs: a role takes the first match in list order with a free
   // concurrency slot for this owner, then the next match (any engine); when every match is full it
@@ -44,7 +47,9 @@ const startShape = {
     .string()
     .optional()
     .describe("Omit to route by taskRole/capacity/quota"),
-  type: z.enum(["pi", "codex", "codex-magpie", "agy"]).optional(),
+  type: z
+    .enum(geminidockEnabled ? GEMINIDOCK_START_TYPES : BASE_START_TYPES)
+    .optional(),
   taskRole: z
     .enum(taskRoleValues)
     .optional()
@@ -58,7 +63,7 @@ const startShape = {
   timeoutSeconds,
   requestId: z.string(),
   view: viewField,
-};
+});
 
 function result(value: unknown) {
   return {
@@ -151,6 +156,12 @@ export function createWorkerMcpServer(
 ): McpServer {
   const server = new McpServer({ name: "cloudcli-workers", version: "0.1.0" });
   const ownerId = owner.id;
+  const geminidockEnabled =
+    typeof service.geminidockAvailable === "function" &&
+    service.geminidockAvailable() === true;
+  const startDescription = geminidockEnabled
+    ? "Start a Pi/Codex/Magpie/Antigravity/GeminiDock Worker async; returns immediately, notifications wake. workspace+writePaths required; configId/taskRole route. Code: AGY_QUOTA_REACHED"
+    : "Start a Pi/Codex/Magpie/Antigravity Worker async; returns immediately, notifications wake. workspace+writePaths required; configId/taskRole route. Code: AGY_QUOTA_REACHED";
 
   server.registerTool(
     "worker_yield",
@@ -324,8 +335,8 @@ export function createWorkerMcpServer(
   server.registerTool(
     "worker_start",
     {
-      description: "Start a Pi/Codex/Magpie/Antigravity Worker async; returns immediately, notifications wake. workspace+writePaths required; configId/taskRole route. Code: AGY_QUOTA_REACHED",
-      inputSchema: startShape,
+      description: startDescription,
+      inputSchema: startShape(geminidockEnabled),
     },
     async ({ view, ...input }) => {
       try {

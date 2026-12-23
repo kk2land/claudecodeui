@@ -72,6 +72,7 @@ test("existing databases gain plan storage and retain it across restart and owne
     codex: 3,
     "codex-magpie": 1,
     agy: 1,
+    geminidock: 1,
   });
   assert.equal(service.context(originalOwner.id).plan, null);
   const saved = service.savePlan(originalOwner.id, "# 已验收\n\nW1 的验证通过；W2 仍需确认产物位置。\n");
@@ -89,6 +90,7 @@ test("existing databases gain plan storage and retain it across restart and owne
     codex: 3,
     "codex-magpie": 1,
     agy: 1,
+    geminidock: 1,
   });
   assert.deepEqual(service.state().workers, []);
 });

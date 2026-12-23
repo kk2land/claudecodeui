@@ -87,6 +87,7 @@ test("canonical settings persist only canonical fields and project per-engine de
     codex: 3,
     "codex-magpie": 1,
     agy: 1,
+    geminidock: 1,
   });
   assert.deepEqual(saved.enabled, {
     dsh: false,
@@ -94,6 +95,7 @@ test("canonical settings persist only canonical fields and project per-engine de
     codex: true,
     "codex-magpie": false,
     agy: false,
+    geminidock: false,
   });
   assert.deepEqual(saved.roles, {
     dsh: [],
@@ -101,6 +103,7 @@ test("canonical settings persist only canonical fields and project per-engine de
     codex: [],
     "codex-magpie": [],
     agy: [],
+    geminidock: [],
   });
   assert.deepEqual(saved.defaults, {
     dsh: { model: null, effort: null },
@@ -109,6 +112,7 @@ test("canonical settings persist only canonical fields and project per-engine de
     codex: { model: null, effort: null },
     "codex-magpie": { model: null, effort: null },
     agy: { model: null, effort: null },
+    geminidock: { model: null, effort: null },
   });
   assert.deepEqual(saved.codex, {
     env: { CUSTOM_ENV: "1" },

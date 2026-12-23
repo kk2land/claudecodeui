@@ -202,6 +202,7 @@ test("real MCP handshake exposes 17 tools and executes worker tools", async (t) 
     codex: 3,
     "codex-magpie": 1,
     agy: 1,
+    geminidock: 1,
   });
   assert.deepEqual(contextSettings.defaults, {
     dsh: { model: null, effort: null },
@@ -209,6 +210,7 @@ test("real MCP handshake exposes 17 tools and executes worker tools", async (t) 
     codex: { model: null, effort: null },
     "codex-magpie": { model: null, effort: null },
     agy: { model: null, effort: null },
+    geminidock: { model: null, effort: null },
   });
   assert.deepEqual(contextSettings.enabled, {
     dsh: false,
@@ -216,6 +218,7 @@ test("real MCP handshake exposes 17 tools and executes worker tools", async (t) 
     codex: true,
     "codex-magpie": false,
     agy: false,
+    geminidock: false,
   });
   assert.deepEqual(contextSettings.roles, {
     dsh: [],
@@ -223,6 +226,7 @@ test("real MCP handshake exposes 17 tools and executes worker tools", async (t) 
     codex: [],
     "codex-magpie": [],
     agy: [],
+    geminidock: [],
   });
   assert.equal("codex" in contextSettings, false);
   const mcpConfigs = (context as {

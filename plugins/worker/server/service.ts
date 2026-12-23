@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { mailInstructions, type TaskMail } from "./task-mail.js";
@@ -69,6 +69,10 @@ import {
   AgyAcpSelectionError,
 } from "./agy-acp.js";
 import { readPiCatalog } from "./pi-catalog.js";
+import {
+  parseGeminiDock,
+  resolveGeminiDockExecutable,
+} from "./geminidock.js";
 import { sweepNativeSessions } from "./native-retention.js";
 import {
   INITIAL_CONFIG_IDS,
@@ -328,6 +332,8 @@ export type WorkerServiceOptions = {
   onEvent?: (event: unknown) => void;
   /** Optional override for background AGY quota polling interval (defaults to 5 minutes). */
   agyQuotaPollIntervalMs?: number;
+  /** Tests may isolate the GeminiDock OS lock directory; production uses DARWIN_USER_TEMP_DIR. */
+  geminidockLockDirectory?: string;
 };
 
 /** Typed execution service shared by MCP, protected UI REST, and host IPC. */
@@ -389,17 +395,47 @@ export class WorkerService {
     "claude-gpt": "unknown",
   };
   private dispatching = false;
+  private readonly geminidockEnabled: boolean;
+  private readonly geminidockExecutable: string | null;
+  /** Explicit reason kept when GeminiDock was requested but its executable is invalid. */
+  private readonly geminidockStartupError: WorkerFailure | null;
+  private geminidockLockDirectoryValue: string | null = null;
+  /** Open lock-file descriptors acquired for runs that have not yet handed them to a guardian. */
+  private readonly geminidockLocks = new Map<string, number>();
+  private geminidockRetryTimer: NodeJS.Timeout | null = null;
   private closing = false;
   private recovering = false;
   private storeClosed = false;
 
   constructor(private readonly options: WorkerServiceOptions) {
     this.environment = options.environment ?? process.env;
+    // Strict capability: when requested, resolve the executable once. An invalid executable
+    // disables only GeminiDock so unrelated engines keep working; its explicit error is reported
+    // by GeminiDock starts, resumes, and config saves instead of falling back to another engine.
+    let geminidockExecutable: string | null = null;
+    let geminidockStartupError: WorkerFailure | null = null;
+    if (this.environment.CLOUDCLI_ENABLE_GEMINIDOCK_WORKER === "true") {
+      try {
+        geminidockExecutable = resolveGeminiDockExecutable(this.environment);
+      } catch (error) {
+        geminidockStartupError =
+          error instanceof WorkerFailure
+            ? error
+            : new WorkerFailure(
+                "GEMINIDOCK_EXECUTABLE_INVALID",
+                error instanceof Error ? error.message : String(error),
+              );
+      }
+    }
+    this.geminidockExecutable = geminidockExecutable;
+    this.geminidockStartupError = geminidockStartupError;
+    this.geminidockEnabled = geminidockExecutable !== null;
     this.acpIdleTimeoutSeconds = acpIdleTimeoutSecondsFromEnvironment(
       this.environment,
     );
     this.store = new WorkerStore(options.dataDirectory, {
       acpIdleTimeoutSeconds: this.acpIdleTimeoutSeconds,
+      geminidockEnabled: this.geminidockEnabled,
     });
     // Complete the schema-2 migration before workers read settings; a saved UI value wins over
     // the environment fallback from this point on.
@@ -528,6 +564,11 @@ export class WorkerService {
 
   settings(): WorkerSettings {
     return this.store.settings();
+  }
+
+  /** Startup capability for GeminiDock; safe for MCP handshakes without projecting all settings. */
+  geminidockAvailable(): boolean {
+    return this.geminidockEnabled;
   }
 
   /** Current native PIDs of the two fixed shared engines; reads only, never spawns. */
@@ -747,9 +788,25 @@ export class WorkerService {
     const previousById = new Map(
       current.configs.map((config) => [config.id, config]),
     );
-    const configs = input.configs.map((value) =>
+    const incoming = input.configs.map((value) =>
       this.normalizeConfig(value, previousById),
     );
+    if (incoming.filter((config) => config.type === "geminidock").length > 1)
+      throw new WorkerFailure(
+        "INVALID_SETTINGS",
+        "只能保留一个 geminidock 配置",
+      );
+    // When the GeminiDock capability is off its configs are hidden from the client. Keep the
+    // stored rows (and their original relative order) instead of dropping them on a settings save.
+    let configs = incoming;
+    if (!this.geminidockEnabled) {
+      configs = [...incoming];
+      for (let index = 0; index < current.configs.length; index++) {
+        const hidden = current.configs[index]!;
+        if (hidden.type !== "geminidock") continue;
+        configs.splice(Math.min(index, configs.length), 0, hidden);
+      }
+    }
     const seen = new Set<string>();
     for (const config of configs) {
       if (seen.has(config.id))
@@ -757,14 +814,35 @@ export class WorkerService {
       seen.add(config.id);
     }
     const defaultConfigId = clean(input.defaultConfigId);
-    const defaultConfig = configs.find((config) => config.id === defaultConfigId);
+    // The submitted default must name a visible enabled config; hidden GeminiDock configs are
+    // not selectable while the capability is off.
+    const defaultCandidates = this.geminidockEnabled ? configs : incoming;
+    const defaultConfig = defaultCandidates.find(
+      (config) => config.id === defaultConfigId,
+    );
     if (!defaultConfigId || !defaultConfig)
       throw new WorkerFailure("INVALID_SETTINGS", "defaultConfigId 必须引用已存在的配置");
     if (!defaultConfig.enabled)
       throw new WorkerFailure("INVALID_SETTINGS", "defaultConfigId 必须指向已启用的配置");
-    if (!configs.some((config) => config.enabled))
+    if (!defaultCandidates.some((config) => config.enabled))
       throw new WorkerFailure("INVALID_SETTINGS", "至少需要一个已启用的配置");
     this.assertConfigReferences(current.configs, configs);
+    // A saved GeminiDock default stays authoritative while its config is hidden; the projection
+    // falls back to a visible default and re-exposes the saved one when the capability returns.
+    const projectedDefaultConfigId = projectSettings(
+      current,
+      this.acpIdleTimeoutSeconds,
+      { geminidockEnabled: this.geminidockEnabled },
+    ).defaultConfigId;
+    const preserveHiddenDefault =
+      !this.geminidockEnabled &&
+      defaultConfigId === projectedDefaultConfigId &&
+      current.configs.some(
+        (config) =>
+          config.id === current.defaultConfigId &&
+          config.type === "geminidock" &&
+          config.enabled,
+      );
     const blockedProjectIds =
       input.blockedProjectIds === undefined
         ? current.blockedProjectIds
@@ -781,7 +859,9 @@ export class WorkerService {
     const record: WorkerSettingsRecord = {
       schemaVersion: 2,
       configs,
-      defaultConfigId,
+      defaultConfigId: preserveHiddenDefault
+        ? current.defaultConfigId
+        : defaultConfigId,
       retentionDays: input.retentionDays ?? current.retentionDays,
       blockedProjectIds,
       softReminderSeconds: current.softReminderSeconds,
@@ -795,7 +875,9 @@ export class WorkerService {
       this.applyAcpIdleTimeoutSeconds(input.acpIdleTimeoutSeconds);
     this.pruneHistory();
     void this.dispatch();
-    return projectSettings(record, this.acpIdleTimeoutSeconds);
+    return projectSettings(record, this.acpIdleTimeoutSeconds, {
+      geminidockEnabled: this.geminidockEnabled,
+    });
   }
 
   /**
@@ -976,7 +1058,9 @@ export class WorkerService {
       this.applyAcpIdleTimeoutSeconds(input.acpIdleTimeoutSeconds);
     this.pruneHistory();
     void this.dispatch();
-    return projectSettings(record, this.acpIdleTimeoutSeconds);
+    return projectSettings(record, this.acpIdleTimeoutSeconds, {
+      geminidockEnabled: this.geminidockEnabled,
+    });
   }
 
   /** Updates both shared-process idle windows without resetting either current idle start. */
@@ -1002,7 +1086,7 @@ export class WorkerService {
     if (!SUPPORTED_WORKER_TYPES.includes(type))
       throw new WorkerFailure(
         "INVALID_SETTINGS",
-        "配置 type 必须是 pi、codex、codex-magpie 或 agy；DSH 已停止支持",
+        "配置 type 必须是 pi、codex、codex-magpie、agy 或 geminidock；DSH 已停止支持",
       );
     if (typeof entry.enabled !== "boolean")
       throw new WorkerFailure("INVALID_SETTINGS", "配置 enabled 必须是布尔值");
@@ -1055,6 +1139,42 @@ export class WorkerService {
     });
     if (effortProblem)
       throw new WorkerFailure("INVALID_SETTINGS", effortProblem);
+    if (type === "geminidock") {
+      if (this.geminidockStartupError) throw this.geminidockStartupError;
+      if (!this.geminidockEnabled)
+        throw new WorkerFailure("WORKER_TYPE_DISABLED", "GeminiDock Worker 未启用");
+      if (config.concurrency !== 1)
+        throw new WorkerFailure(
+          "INVALID_SETTINGS",
+          "geminidock 配置的 concurrency 固定为 1",
+        );
+      if (effort !== null)
+        throw new WorkerFailure(
+          "INVALID_SETTINGS",
+          "geminidock 配置不支持 effort",
+        );
+      if (entry.codex !== undefined && entry.codex !== null)
+        throw new WorkerFailure(
+          "INVALID_SETTINGS",
+          "geminidock 配置不能包含 codex 配置对象",
+        );
+      if (entry.agy !== undefined && entry.agy !== null)
+        throw new WorkerFailure(
+          "INVALID_SETTINGS",
+          "geminidock 配置不能包含 agy 配置对象",
+        );
+      if (entry.provider !== undefined && entry.provider !== null)
+        throw new WorkerFailure(
+          "INVALID_SETTINGS",
+          "geminidock 配置不支持 provider",
+        );
+      if (entry.apiKey !== undefined && entry.apiKey !== null)
+        throw new WorkerFailure(
+          "INVALID_SETTINGS",
+          "geminidock 配置不支持 apiKey",
+        );
+      return config;
+    }
     if (type === "codex") {
       if (!entry.codex || typeof entry.codex !== "object" || Array.isArray(entry.codex))
         throw new WorkerFailure("INVALID_SETTINGS", "Codex 配置必须包含 codex 对象");
@@ -1294,23 +1414,44 @@ export class WorkerService {
     // Resolve the target checkout before creating any row: a bad local project id, a blocked
     // target, or a conflicting actual path fails the request instead of leaving a placeholder.
     const targetProjectPath = this.resolveProjectPath(owner, input.workspace);
-    const { config, plan } = this.resolveStartConfig(input, settings, owner);
+    const { config, plan, geminidockLockFd } = this.resolveStartConfig(
+      input,
+      settings,
+      owner,
+    );
     const type = config.type;
-    this.rejectNonCodexProvider(type, input.provider);
-    const selection = this.startSelection(type, input, config, plan?.model ?? null);
-    this.validateSelection(type, selection);
-    const agyFallbackModel =
-      plan === null
-        ? null
-        : agyFallbackForRun(
-            agyStartCandidates(config),
-            plan.model,
-            clean(input.model),
-            selection.effort,
-          );
-    const timeoutSeconds = this.timeoutFor(input.timeoutSeconds, config);
+    let selection!: NativeSelection;
+    let agyFallbackModel: string | null;
+    let timeoutSeconds: number | null;
+    let homes: ReturnType<typeof nativeHome>;
+    try {
+      this.rejectNonCodexProvider(type, input.provider);
+      selection = this.startSelection(type, input, config, plan?.model ?? null);
+      this.validateSelection(type, selection);
+      agyFallbackModel =
+        plan === null
+          ? null
+          : agyFallbackForRun(
+              agyStartCandidates(config),
+              plan.model,
+              clean(input.model),
+              selection.effort,
+            );
+      timeoutSeconds = this.timeoutFor(input.timeoutSeconds, config);
+      homes = nativeHome(
+        type,
+        this.options.dataDirectory,
+        this.nativeEnvironment(type, config),
+      );
+    } catch (error) {
+      if (geminidockLockFd !== undefined)
+        this.closeGeminidockLock(geminidockLockFd);
+      throw error;
+    }
     const id = randomUUID();
     const runId = randomUUID();
+    if (geminidockLockFd !== undefined)
+      this.geminidockLocks.set(runId, geminidockLockFd);
     const createdAt = new Date(this.now()).toISOString();
     const placeholderWorkspace: WorkerWorkspace = {
       mode: input.workspace.mode,
@@ -1320,11 +1461,6 @@ export class WorkerService {
         ? { projectId: input.workspace.projectId }
         : {}),
     };
-    const homes = nativeHome(
-      type,
-      this.options.dataDirectory,
-      this.nativeEnvironment(type, config),
-    );
     const run: WorkerRun = {
       id: runId,
       workerId: id,
@@ -1376,17 +1512,22 @@ export class WorkerService {
     // Admission is synchronous so a concurrent duplicate cannot observe a half-created worker.
     // A task binding joins the same transaction: the ledger associates this exact run/version or
     // neither row is written, so a restart can never re-launch an already-bound task version.
-    this.store.transaction(() => {
-      this.store.createWorker(
-        worker,
-        run,
-        requestKey,
-        requestId,
-        "start",
-        fingerprint,
-      );
-      if (binding) this.associateTaskRun(binding, runId, id, worker.configId);
-    });
+    try {
+      this.store.transaction(() => {
+        this.store.createWorker(
+          worker,
+          run,
+          requestKey,
+          requestId,
+          "start",
+          fingerprint,
+        );
+        if (binding) this.associateTaskRun(binding, runId, id, worker.configId);
+      });
+    } catch (error) {
+      this.releaseGeminidockLock(runId);
+      throw error;
+    }
     this.prompts.set(
       runId,
       // Computed only after the replay check above, so an accepted request always launches with
@@ -1536,6 +1677,13 @@ export class WorkerService {
         "WORKER_TYPE_UNSUPPORTED",
         "DSH Worker 已停止支持；历史记录仍可读取，但不能续接",
       );
+    if (worker.type === "geminidock" && this.geminidockStartupError)
+      throw this.geminidockStartupError;
+    if (worker.type === "geminidock" && !this.geminidockEnabled)
+      throw new WorkerFailure(
+        "WORKER_TYPE_DISABLED",
+        "GeminiDock Worker 未启用，不能续接",
+      );
     this.assertTargetProjectCurrent(worker);
     const config = configById(settings, worker.configId);
     if (!config || !config.enabled)
@@ -1654,7 +1802,7 @@ export class WorkerService {
     )
       throw new WorkerFailure(
         "INVALID_INPUT",
-        "type 必须是 pi、codex、codex-magpie 或 agy；DSH 已停止支持",
+        "type 必须是 pi、codex、codex-magpie、agy 或 geminidock；DSH 已停止支持",
       );
     if (typeof input.prompt !== "string" || !input.prompt.trim())
       throw new WorkerFailure("INVALID_INPUT", "prompt 不能为空");
@@ -1802,22 +1950,42 @@ export class WorkerService {
    *
    * Role matches are the eligible prefix. One pass spends this owner's synchronous
    * `(parentSessionId, projectId, configId)` capacity snapshot only on runnable matches, spilling
-   * across matching engines when the request is not type- or native-locked. If every runnable
-   * match is full, the first one keeps the existing FIFO queue rather than moving the task to a
-   * config that does not list the role; only when no match is runnable does the pre-existing
-   * non-matching fallback apply.
+   * across matching engines when the request is not type- or native-locked. A matching GeminiDock
+   * config whose fixed global slot is busy (including any same-service busy or pending-admission
+   * GeminiDock run under another config) is skipped in the same pass. If every runnable match is
+   * full, the first one keeps the existing FIFO queue rather than moving the task to a config that
+   * does not list the role; only when no match is runnable does the pre-existing non-matching
+   * fallback apply.
    */
   private resolveStartConfig(
     input: WorkerStartInput,
     settings: WorkerSettings,
     owner: WorkerOwner,
-  ): { config: WorkerConfig; plan: AgyStartPlan | null } {
+  ): {
+    config: WorkerConfig;
+    plan: AgyStartPlan | null;
+    geminidockLockFd?: number;
+  } {
     const configs = settings.configs;
     if (input.configId !== undefined) {
       const configId = input.configId.trim();
       const config = configs.find((candidate) => candidate.id === configId);
-      if (!config)
+      if (!config) {
+        const hidden =
+          !this.geminidockEnabled &&
+          this.store
+            .settingsRecord()
+            .configs.some(
+              (candidate) =>
+                candidate.id === configId && candidate.type === "geminidock",
+            );
+        if (hidden)
+          throw new WorkerFailure(
+            this.geminidockStartupError?.code ?? "WORKER_TYPE_DISABLED",
+            this.geminidockStartupError?.message ?? "GeminiDock Worker 未启用",
+          );
         throw new WorkerFailure("CONFIG_NOT_FOUND", "worker 配置不存在");
+      }
       if (input.type !== undefined && input.type !== config.type)
         throw new WorkerFailure("INVALID_INPUT", "configId 与 type 不一致");
       if (!config.enabled)
@@ -1833,6 +2001,10 @@ export class WorkerService {
     }
     let candidates = configs.filter((config) => config.enabled);
     if (input.type !== undefined) {
+      if (input.type === "geminidock" && this.geminidockStartupError)
+        throw this.geminidockStartupError;
+      if (input.type === "geminidock" && !this.geminidockEnabled)
+        throw new WorkerFailure("WORKER_TYPE_DISABLED", "GeminiDock Worker 未启用");
       candidates = candidates.filter((config) => config.type === input.type);
       if (!candidates.length)
         throw new WorkerFailure("WORKER_TYPE_DISABLED", "该 worker 类型已禁用");
@@ -1848,6 +2020,7 @@ export class WorkerService {
     const blocked: AgyBlockedPool[] = [];
     const role = input.taskRole;
     let counts: Map<string, number> | null = null;
+    let geminidockBusy: boolean | null = null;
     let queueTarget: { config: WorkerConfig; plan: AgyStartPlan | null } | null =
       null;
     for (const config of eligible) {
@@ -1865,6 +2038,32 @@ export class WorkerService {
         continue;
       }
       if (!matchesRole) return { config, plan };
+      if (
+        config.type === "geminidock" &&
+        input.type === undefined &&
+        lockedType === null
+      ) {
+        if (geminidockBusy === null) {
+          geminidockBusy =
+            this.geminidockLocks.size > 0 ||
+            this.store.activeWorkers().some(
+              (worker) =>
+                worker.type === "geminidock" &&
+                worker.latestRun !== null &&
+                (OCCUPYING.includes(worker.latestRun.status) ||
+                  this.pendingAdmissions.has(worker.latestRun.id)),
+            );
+          if (!geminidockBusy) {
+            const lock = this.acquireGeminidockLock();
+            if (lock === "busy") geminidockBusy = true;
+            else return { config, plan, geminidockLockFd: lock };
+          }
+        }
+        if (geminidockBusy) {
+          queueTarget ??= { config, plan };
+          continue;
+        }
+      }
       counts ??= this.startCapacityCounts(owner);
       if ((counts.get(config.id) ?? 0) < config.concurrency)
         return { config, plan };
@@ -1988,6 +2187,13 @@ export class WorkerService {
         effort,
       };
     }
+    if (type === "geminidock") {
+      return {
+        model: explicitModel ?? previous.model,
+        provider: null,
+        effort,
+      };
+    }
     if (explicitModel)
       return { model: explicitModel, provider: null, effort };
     let model = previous.model;
@@ -2014,7 +2220,7 @@ export class WorkerService {
         "PROVIDER_UNSUPPORTED",
         type === "codex-magpie"
           ? "codex-magpie 固定使用 magpie 服务，不支持覆盖 provider"
-          : "provider 仅普通 codex 支持；codex-magpie 固定为 magpie 不可覆盖，Pi/agy 请使用完整 model",
+          : "provider 仅普通 codex 支持；codex-magpie 固定为 magpie 不可覆盖，Pi/agy/geminidock 请使用完整 model",
       );
   }
 
@@ -2022,6 +2228,11 @@ export class WorkerService {
     type: SupportedWorkerType,
     selection: NativeSelection,
   ): void {
+    if (type === "geminidock") {
+      if (selection.effort)
+        throw new WorkerFailure("INVALID_INPUT", "geminidock 不支持 effort");
+      return;
+    }
     if (
       type === "pi" && selection.effort &&
       !(PI_THINKING_LEVELS as readonly string[]).includes(selection.effort)
@@ -2105,6 +2316,11 @@ export class WorkerService {
           }
           if (worker.type === "dsh") {
             // Retired DSH rows stay untouched and never occupy admission.
+            skipped.add(run.id);
+            continue;
+          }
+          if (worker.type === "geminidock" && !this.geminidockEnabled) {
+            // Capability off forbids dispatch but keeps the queued row and history intact.
             skipped.add(run.id);
             continue;
           }
@@ -2213,6 +2429,37 @@ export class WorkerService {
         }
         // Queued Pi runs created by an older plugin also launch through the CLI.
         if (worker.type === "pi") delete selected.nativeProtocol;
+        if (worker.type === "geminidock") {
+          if (!this.geminidockLocks.has(selected.id)) {
+            let lockFd: number | "busy";
+            try {
+              lockFd = this.acquireGeminidockLock();
+            } catch (error) {
+              this.finishAdmissionFailure(selected, error);
+              continue;
+            }
+            if (lockFd === "busy") {
+              // Another GeminiDock run (any config/project/instance) holds the OS lock. Keep this
+              // run queued and retry before starting; the queue wait stays outside its timeout.
+              skipped.add(selected.id);
+              this.scheduleGeminidockRetry();
+              continue;
+            }
+            this.geminidockLocks.set(selected.id, lockFd);
+          }
+          const latest = this.store.run(selected.id);
+          if (
+            !latest ||
+            latest.status !== "queued" ||
+            this.closing ||
+            this.recovering
+          ) {
+            this.releaseGeminidockLock(selected.id);
+            skipped.add(selected.id);
+            continue;
+          }
+          selected = latest;
+        }
         selected.status = "starting";
         selected.startedAt = new Date(this.now()).toISOString();
         selected.progress.hardTimeoutAt = selected.timeoutSeconds === null
@@ -2222,10 +2469,15 @@ export class WorkerService {
         try {
           this.launch(worker, owner, selected);
         } catch (error) {
+          this.releaseGeminidockLock(selected.id);
           this.finishAdmissionFailure(selected, error);
         }
       }
     } finally {
+      for (const runId of [...this.geminidockLocks.keys()]) {
+        if (!this.pendingAdmissions.has(runId))
+          this.releaseGeminidockLock(runId);
+      }
       this.dispatching = false;
     }
   }
@@ -2256,6 +2508,93 @@ export class WorkerService {
         return true;
     }
     return false;
+  }
+
+  /**
+   * Acquires the macOS per-user GeminiDock worker lock on an inherited descriptor. `lockf` takes
+   * the BSD flock on fd 3 and exits; the lock remains held on the open file description shared
+   * with this process until every copy is closed. Returns "busy" (lockf exit 75) without waiting.
+   */
+  private acquireGeminidockLock(): number | "busy" {
+    let fd: number | null = null;
+    let acquired = false;
+    try {
+      const directory = this.geminidockLockDirectory();
+      fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+      const lockPath = path.join(directory, "cloudcli-geminidock-worker.lock");
+      const lockFd = fs.openSync(lockPath, "a", 0o600);
+      fd = lockFd;
+      const result = spawnSync(
+        "/usr/bin/lockf",
+        ["-t", "0", "3"],
+        { stdio: ["ignore", "ignore", "ignore", lockFd] },
+      );
+      if (result.error) throw result.error;
+      if (result.status === 0) {
+        acquired = true;
+        return lockFd;
+      }
+      if (result.status === 75) return "busy";
+      throw new WorkerFailure(
+        "GEMINIDOCK_LOCK_FAILED",
+        "GeminiDock 全局锁获取失败（lockf 退出码 " +
+          (result.status ?? `signal ${result.signal}`) +
+          "）",
+      );
+    } catch (error) {
+      if (error instanceof WorkerFailure) throw error;
+      throw new WorkerFailure(
+        "GEMINIDOCK_LOCK_FAILED",
+        "GeminiDock 全局锁获取失败：" +
+          (error instanceof Error ? error.message : String(error)),
+      );
+    } finally {
+      if (fd !== null && !acquired) this.closeGeminidockLock(fd);
+    }
+  }
+
+  /** Closes this process's copy of a run's lock descriptor; the guardian keeps its own copy. */
+  private releaseGeminidockLock(runId: string): void {
+    const fd = this.geminidockLocks.get(runId);
+    if (fd === undefined) return;
+    this.geminidockLocks.delete(runId);
+    this.closeGeminidockLock(fd);
+  }
+
+  private closeGeminidockLock(fd: number): void {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* the descriptor may already be closed */
+    }
+  }
+
+  private geminidockLockDirectory(): string {
+    if (this.geminidockLockDirectoryValue)
+      return this.geminidockLockDirectoryValue;
+    if (this.options.geminidockLockDirectory)
+      return (this.geminidockLockDirectoryValue =
+        this.options.geminidockLockDirectory);
+    try {
+      const directory = execFileSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], {
+        encoding: "utf8",
+        timeout: 5_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (directory) return (this.geminidockLockDirectoryValue = directory);
+    } catch {
+      /* non-macOS hosts fall back to the platform temp directory */
+    }
+    return (this.geminidockLockDirectoryValue = os.tmpdir());
+  }
+
+  private scheduleGeminidockRetry(): void {
+    if (this.geminidockRetryTimer || this.closing || this.storeClosed) return;
+    this.geminidockRetryTimer = setTimeout(() => {
+      this.geminidockRetryTimer = null;
+      void this.dispatch();
+    }, 1000);
+    this.geminidockRetryTimer.unref?.();
   }
 
   private launch(worker: WorkerRecord, owner: WorkerOwner, run: WorkerRun): void {
@@ -2351,12 +2690,19 @@ export class WorkerService {
       { mode: 0o600 },
     );
     const [command, ...prefix] = this.guardianCommand();
+    const lockFd = this.geminidockLocks.get(run.id);
     const child = spawn(command!, [...prefix, specPath], {
       cwd: runDirectory,
       env: launch.env,
-      stdio: ["ignore", "pipe", "pipe", "ipc"],
+      // GeminiDock's lock descriptor is inherited as fd 3 by the guardian for its lifetime; the
+      // IPC channel moves to fd 4 for that launch only.
+      stdio:
+        lockFd === undefined
+          ? ["ignore", "pipe", "pipe", "ipc"]
+          : ["ignore", "pipe", "pipe", lockFd, "ipc"],
       detached: true,
     });
+    if (lockFd !== undefined) this.releaseGeminidockLock(run.id);
     let resolveEnded!: () => void;
     const ended = new Promise<void>((resolve) => (resolveEnded = resolve));
     const handle: RunHandle = {
@@ -3326,6 +3672,11 @@ export class WorkerService {
     type: WorkerType,
     environment: NodeJS.ProcessEnv = this.environment,
   ): string {
+    if (type === "geminidock") {
+      if (!this.geminidockEnabled || !this.geminidockExecutable)
+        throw new WorkerFailure("WORKER_TYPE_DISABLED", "GeminiDock Worker 未启用");
+      return this.geminidockExecutable;
+    }
     const injected = this.options.executablePaths?.[type];
     if (injected) return path.resolve(injected);
     return resolveExecutable(type, environment);
@@ -3664,7 +4015,8 @@ export class WorkerService {
         parsed?.errorCode === "PROTOCOL_INVALID" ||
         parsed?.errorCode === "ACP_CONFIG_UNSUPPORTED" ||
         parsed?.errorCode === "PI_TRANSCRIPT_UNCONFIRMED" ||
-        parsed?.errorCode === "ACP_TRANSPORT_CLOSED"
+        parsed?.errorCode === "ACP_TRANSPORT_CLOSED" ||
+        parsed?.errorCode === "TIMEOUT"
           ? parsed.errorCode
           : evidence.exitCode === 0
             ? (parsed?.errorCode ?? "PROTOCOL_INVALID")
@@ -3752,6 +4104,20 @@ export class WorkerService {
     expectedAction: "new" | "resume" | null = null,
   ): (ReturnType<typeof parseDsh> & { steerOffset?: number }) | null {
     const events = path.join(this.runDirectory(worker.id, run.id), "events.log");
+    // GeminiDock may exit without stdout (failure or timeout) while its per-run state and
+    // result file still carry the authoritative outcome, so parse before requiring events.log.
+    if (worker.type === "geminidock") {
+      try {
+        return parseGeminiDock(
+          events,
+          expectedSessionId,
+          worker.cwd,
+          this.runDirectory(worker.id, run.id),
+        );
+      } catch {
+        return null;
+      }
+    }
     if (!fs.existsSync(events)) return null;
     try {
       if (run.nativeProtocol === "acp") {
@@ -3804,6 +4170,7 @@ export class WorkerService {
   }
 
   private finishAdmissionFailure(run: WorkerRun, failure: unknown): void {
+    this.releaseGeminidockLock(run.id);
     const current = this.store.run(run.id);
     if (!current || TERMINAL.includes(current.status)) return;
     const message = failure instanceof Error ? failure.message : String(failure);
@@ -4055,7 +4422,7 @@ export class WorkerService {
         }
       } else {
         const engine = token.slice(1);
-        if (["pi", "codex", "codex-magpie", "agy"].includes(engine)) {
+        if (SUPPORTED_WORKER_TYPES.includes(engine as SupportedWorkerType)) {
           matches = planTasks().filter((task) => workerOf(task)?.type === engine);
         }
       }
@@ -4512,6 +4879,7 @@ export class WorkerService {
       codex: Object.fromEntries(STATUSES.map((status) => [status, 0])),
       "codex-magpie": Object.fromEntries(STATUSES.map((status) => [status, 0])),
       agy: Object.fromEntries(STATUSES.map((status) => [status, 0])),
+      geminidock: Object.fromEntries(STATUSES.map((status) => [status, 0])),
       total: Object.fromEntries(STATUSES.map((status) => [status, 0])),
     } as WorkerStateSnapshot["counts"];
     for (const worker of workers) {
@@ -4768,6 +5136,7 @@ export class WorkerService {
       })),
       defaultConfigId: settings.defaultConfigId,
       defaultWorkerType: settings.defaultWorkerType,
+      geminidockEnabled: settings.geminidockEnabled === true,
       enabled: settings.enabled,
       roles: settings.roles,
       concurrency: settings.concurrency,
@@ -5015,6 +5384,7 @@ export class WorkerService {
       message: "排队中的运行已取消",
     },
   ): void {
+    this.releaseGeminidockLock(run.id);
     const worker = this.store.worker(run.workerId);
     run.status = "cancelled";
     run.finishedAt = new Date(this.now()).toISOString();
@@ -5430,6 +5800,12 @@ export class WorkerService {
           if (this.tasks.bindingForRun(activeWorker, run.id)) continue;
           // An unstarted agy run waits for its persisted cooldown instead of being cancelled.
           if (activeWorker.type === "agy") continue;
+          // With the capability off a queued GeminiDock run is preserved but never dispatched.
+          if (
+            activeWorker.type === "geminidock" &&
+            !this.geminidockEnabled
+          )
+            continue;
           this.finalizeQueued(run, true);
           continue;
         }
@@ -5608,6 +5984,12 @@ export class WorkerService {
       clearTimeout(this.cooldownTimer);
       this.cooldownTimer = null;
     }
+    if (this.geminidockRetryTimer) {
+      clearTimeout(this.geminidockRetryTimer);
+      this.geminidockRetryTimer = null;
+    }
+    for (const runId of [...this.geminidockLocks.keys()])
+      this.releaseGeminidockLock(runId);
     clearInterval(this.reminderTimer);
     clearInterval(this.retentionTimer);
     if (this.nativeRetentionTimer) {

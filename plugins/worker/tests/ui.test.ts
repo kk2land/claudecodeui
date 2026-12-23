@@ -307,6 +307,21 @@ function configDefaults() {
   ]);
 }
 
+function geminidockConfig(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "geminidock-default",
+    name: "geminidock#1",
+    type: "geminidock",
+    enabled: true,
+    roles: [],
+    concurrency: 1,
+    hardTimeoutSeconds: 300,
+    model: null,
+    effort: null,
+    ...overrides,
+  };
+}
+
 function worker(overrides: Record<string, unknown> = {}) {
   return {
     id: "worker-1",
@@ -338,15 +353,39 @@ function snapshot(overrides: Record<string, unknown> = {}) {
       schemaVersion: 2,
       configs: configDefaults(),
       defaultConfigId: "agy-default",
-      concurrency: { dsh: 1, pi: 3, codex: 3, agy: 3 },
+      geminidockEnabled: false,
+      concurrency: {
+        dsh: 1,
+        pi: 3,
+        codex: 3,
+        "codex-magpie": 1,
+        agy: 3,
+        geminidock: 1,
+      },
       defaultWorkerType: "agy",
-      enabled: { pi: true, codex: true, agy: true },
-      roles: { dsh: [], pi: [], codex: [], agy: [] },
+      enabled: {
+        dsh: false,
+        pi: true,
+        codex: true,
+        "codex-magpie": false,
+        agy: true,
+        geminidock: false,
+      },
+      roles: {
+        dsh: [],
+        pi: [],
+        codex: [],
+        "codex-magpie": [],
+        agy: [],
+        geminidock: [],
+      },
       defaults: {
         dsh: { model: null, effort: null },
         pi: { model: null, effort: null },
         agy: { model: null, effort: null },
         codex: { model: null, effort: null },
+        "codex-magpie": { model: null, effort: null },
+        geminidock: { model: null, effort: null },
       },
       codex: {
         env: { CODEX_PROXY_BYPASS: "1" },
@@ -2335,6 +2374,389 @@ test("DOM: usage locks the engine, active runs block deletion, and disabling the
       ],
     );
     assert.equal(body.defaultConfigId, "agy-default");
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: GeminiDock config is enabled by capability and saves only supported fields", async () => {
+  const mounted = await mountPlugin({
+    state: () =>
+      snapshot({
+        settings: {
+          ...snapshot().settings,
+          geminidockEnabled: true,
+        },
+      }),
+    settings: (body) => ({
+      ...(body as Record<string, unknown>),
+      schemaVersion: 2,
+      geminidockEnabled: true,
+      acpIdleTimeoutSeconds: 300,
+      softReminderSeconds: 600,
+      softReminderSteps: 20,
+      hardTimeoutSeconds: null,
+    }),
+  });
+  try {
+    await openSettings(mounted);
+    const add = byLabel(
+      mounted.container,
+      "新增 GeminiDock 配置",
+    ) as HTMLButtonElement;
+    assert.ok(add, "capability on shows the GeminiDock add button");
+    add.click();
+    await waitFor(
+      () => Boolean(byLabel(mounted.container, "配置 4 名称")),
+      "新增 GeminiDock 配置",
+    );
+
+    const name = byLabel(mounted.container, "配置 4 名称") as HTMLInputElement;
+    const concurrency = byLabel(mounted.container, "配置 4 并发");
+    const model = byLabel(
+      mounted.container,
+      "配置 4 模型",
+    ) as HTMLInputElement;
+    assert.equal(name.value, "geminidock#1");
+    assert.equal(concurrency?.tagName, "SPAN");
+    assert.equal(textOf(concurrency).trim(), "1");
+    assert.equal(
+      mounted.container.querySelector('input[aria-label="配置 4 并发"]'),
+      null,
+      "GeminiDock concurrency is fixed text, not an input",
+    );
+    assert.equal(model.tagName, "INPUT");
+    assert.equal(model.type, "text");
+    assert.equal(byLabel(mounted.container, "配置 4 reasoning"), null);
+    assert.equal(byLabel(mounted.container, "配置 4 Codex 模型服务"), null);
+    assert.equal(byLabel(mounted.container, "配置 4 Codex 环境变量"), null);
+    assert.equal(
+      mounted.container.querySelector('input[aria-label*="API"]'),
+      null,
+      "GeminiDock exposes no API-key control",
+    );
+
+    await typeInto(name, "GeminiDock 开发");
+    await typeInto(model, "Neon");
+    (byLabel(mounted.container, "配置 4 任务角色 开发") as HTMLInputElement).click();
+    (byLabel(mounted.container, "配置 4 设为默认") as HTMLButtonElement).click();
+    await waitFor(
+      () =>
+        (byLabel(mounted.container, "默认 Worker 配置") as HTMLSelectElement)
+          .value !== "agy-default",
+      "GeminiDock 设为默认",
+    );
+    button(mounted.container, "保存设置").click();
+    await waitFor(
+      () => callsTo(mounted, "/settings").length === 1,
+      "保存 GeminiDock 配置",
+    );
+
+    const body = callsTo(mounted, "/settings")[0]!.body as {
+      configs: Array<Record<string, unknown>>;
+      defaultConfigId: string;
+    };
+    const saved = body.configs.at(-1)!;
+    assert.equal(saved.name, "GeminiDock 开发");
+    assert.equal(saved.type, "geminidock");
+    assert.equal(saved.model, "Neon");
+    assert.equal(saved.effort, null);
+    assert.equal(saved.concurrency, 1);
+    assert.deepEqual(saved.roles, ["development"]);
+    assert.equal("codex" in saved, false);
+    assert.equal("agy" in saved, false);
+    assert.equal(body.defaultConfigId, saved.id);
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: GeminiDock rejects a non-1 concurrency instead of saving it", async () => {
+  const invalid = {
+    id: "geminidock-default",
+    name: "GeminiDock default",
+    type: "geminidock",
+    enabled: true,
+    roles: [],
+    concurrency: 2,
+    hardTimeoutSeconds: 600,
+    model: null,
+    effort: null,
+  };
+  const mounted = await mountPlugin({
+    state: () =>
+      snapshot({
+        settings: {
+          ...snapshot().settings,
+          geminidockEnabled: true,
+          configs: [invalid],
+          defaultConfigId: invalid.id,
+        },
+      }),
+  });
+  try {
+    await openSettings(mounted);
+    const concurrency = byLabel(mounted.container, "配置 1 并发");
+    assert.equal(concurrency?.tagName, "SPAN");
+    assert.equal(textOf(concurrency).trim(), "1");
+    assert.equal(
+      mounted.container.querySelector('input[aria-label="配置 1 并发"]'),
+      null,
+    );
+    await waitFor(
+      () => textOf(mounted.container).includes("GeminiDock 全局并发固定为 1。"),
+      "GeminiDock 并发校验",
+    );
+    assert.equal(button(mounted.container, "保存设置").disabled, true);
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: GeminiDock allows one config across add, copy and switch even when disabled", async () => {
+  const existing = geminidockConfig({
+    id: "gemini-existing",
+    name: "停用的 GeminiDock",
+    enabled: false,
+  });
+  const mounted = await mountPlugin({
+    state: () =>
+      snapshot({
+        settings: {
+          ...snapshot().settings,
+          geminidockEnabled: true,
+          configs: [...configDefaults(), existing],
+          defaultConfigId: "agy-default",
+        },
+      }),
+  });
+  try {
+    await openSettings(mounted);
+    const addGemini = byLabel(
+      mounted.container,
+      "新增 GeminiDock 配置",
+    ) as HTMLButtonElement;
+    assert.equal(
+      addGemini.disabled,
+      true,
+      "a disabled GeminiDock config still blocks adding another",
+    );
+    assert.ok(addGemini.title.includes("GeminiDock"));
+    assert.equal(
+      (byLabel(mounted.container, "配置 4 复制") as HTMLButtonElement).disabled,
+      true,
+      "GeminiDock config cannot be copied",
+    );
+
+    // Other engines keep their normal add and copy actions.
+    assert.equal(
+      (byLabel(mounted.container, "新增 Pi 配置") as HTMLButtonElement).disabled,
+      false,
+    );
+    assert.equal(
+      (byLabel(mounted.container, "配置 1 复制") as HTMLButtonElement).disabled,
+      false,
+    );
+
+    // Switching another config's engine to GeminiDock is blocked while one exists.
+    const engine = byLabel(
+      mounted.container,
+      "配置 1 执行引擎",
+    ) as HTMLSelectElement;
+    const geminiOption = [...engine.options].find(
+      (option) => option.value === "geminidock",
+    )!;
+    assert.equal(geminiOption.disabled, true);
+
+    // Deleting the existing GeminiDock allows adding one again.
+    (byLabel(mounted.container, "配置 4 删除") as HTMLButtonElement).click();
+    await waitFor(
+      () => !byLabel(mounted.container, "配置 4 名称"),
+      "删除 GeminiDock",
+    );
+    const addAgain = byLabel(
+      mounted.container,
+      "新增 GeminiDock 配置",
+    ) as HTMLButtonElement;
+    assert.equal(addAgain.disabled, false);
+    const engineAfter = byLabel(
+      mounted.container,
+      "配置 1 执行引擎",
+    ) as HTMLSelectElement;
+    assert.equal(
+      [...engineAfter.options].find((option) => option.value === "geminidock")!
+        .disabled,
+      false,
+    );
+    addAgain.click();
+    await waitFor(
+      () => Boolean(byLabel(mounted.container, "配置 4 名称")),
+      "删除后新增 GeminiDock",
+    );
+    assert.equal(
+      (byLabel(mounted.container, "配置 4 名称") as HTMLInputElement).value,
+      "geminidock#1",
+    );
+    assert.equal(
+      (byLabel(mounted.container, "新增 GeminiDock 配置") as HTMLButtonElement)
+        .disabled,
+      true,
+    );
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: switching another config to GeminiDock is allowed only while none exists", async () => {
+  const mounted = await mountPlugin({
+    state: () =>
+      snapshot({
+        settings: {
+          ...snapshot().settings,
+          geminidockEnabled: true,
+        },
+      }),
+  });
+  try {
+    await openSettings(mounted);
+    const engine = byLabel(
+      mounted.container,
+      "配置 1 执行引擎",
+    ) as HTMLSelectElement;
+    await typeInto(engine, "geminidock");
+    await waitFor(
+      () =>
+        textOf(configCards(mounted.container)[0]!.querySelector("summary")).includes(
+          "GeminiDock",
+        ),
+      "切换到 GeminiDock 引擎",
+    );
+    const concurrency = byLabel(mounted.container, "配置 1 并发");
+    assert.equal(concurrency?.tagName, "SPAN");
+    assert.equal(textOf(concurrency).trim(), "1");
+    assert.equal(
+      (byLabel(mounted.container, "新增 GeminiDock 配置") as HTMLButtonElement)
+        .disabled,
+      true,
+    );
+    const otherEngine = byLabel(
+      mounted.container,
+      "配置 2 执行引擎",
+    ) as HTMLSelectElement;
+    assert.equal(
+      [...otherEngine.options].find((option) => option.value === "geminidock")!
+        .disabled,
+      true,
+    );
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: GeminiDock off hides config entrypoints while preserving history, result and logs", async () => {
+  const completed = run({
+    id: "run-gemini",
+    workerId: "worker-gemini",
+    status: "completed",
+    finishedAt: new Date().toISOString(),
+    exitCode: 0,
+    model: "Neon",
+    provider: "google",
+    effort: "high",
+    nativeSessionId: "conv-123",
+    nativeSessionFile: null,
+    home: "/tmp/home",
+    sessionsRoot: "/tmp/home/sessions/geminidock",
+    finalText: "GeminiDock 结果正文",
+    usage: null,
+  });
+  const record = worker({
+    id: "worker-gemini",
+    type: "geminidock",
+    configId: "geminidock-default",
+    configName: "GeminiDock 开发",
+    taskName: "GeminiDock 任务",
+    latestRun: completed,
+  });
+  const mounted = await mountPlugin({
+    state: () =>
+      snapshot({
+        settings: {
+          ...snapshot().settings,
+          geminidockEnabled: false,
+        },
+        workers: [],
+        finished: { items: [record], nextCursor: null },
+      }),
+    detail: () => ({ worker: record, runs: [completed] }),
+    logs: (_id, pathAndQuery) =>
+      pathAndQuery.includes("stream=stderr")
+        ? { text: "gemini stderr", nextCursor: null, done: true }
+        : {
+            text: "/tmp/project-a/.gemini-task/t1/result.md\n",
+            nextCursor: null,
+            done: true,
+          },
+    input: () => ({ prompt: "请用 GeminiDock 执行" }),
+  });
+  try {
+    await waitFor(
+      () => textOf(mounted.container).includes("GeminiDock 任务"),
+      "GeminiDock 历史记录",
+    );
+    assert.ok(textOf(mounted.container).includes("GeminiDock"));
+
+    await openSettings(mounted);
+    assert.equal(byLabel(mounted.container, "新增 GeminiDock 配置"), null);
+    const engine = byLabel(
+      mounted.container,
+      "配置 1 执行引擎",
+    ) as HTMLSelectElement;
+    assert.equal(optionValues(engine).includes("geminidock"), false);
+    const defaultSelect = byLabel(
+      mounted.container,
+      "默认 Worker 配置",
+    ) as HTMLSelectElement;
+    assert.equal(
+      optionValues(defaultSelect).some((value) => value.includes("geminidock")),
+      false,
+    );
+
+    button(mounted.container, "返回列表").click();
+    await waitFor(
+      () => Boolean(byLabel(mounted.container, "查看 GeminiDock 任务")),
+      "返回历史列表",
+    );
+    (byLabel(mounted.container, "查看 GeminiDock 任务") as HTMLButtonElement).click();
+    await waitFor(
+      () => Boolean(mounted.container.querySelector(".worker-detail-grid")),
+      "GeminiDock 详情",
+    );
+    const detailText = textOf(mounted.container.querySelector(".worker-detail-grid"));
+    assert.ok(detailText.includes("GeminiDock"));
+    assert.ok(detailText.includes("Neon"));
+    assert.equal(detailText.includes("模型 / 推理强度"), false);
+    assert.equal(detailText.includes("google"), false);
+    assert.equal(detailText.includes("high"), false);
+    assert.ok(detailText.includes("conv_id"));
+    assert.ok(detailText.includes("conv-123"));
+    assert.ok(detailText.includes("不适用（使用 conv_id）"));
+
+    await waitFor(
+      () => textOf(mounted.container).includes("GeminiDock 结果正文"),
+      "GeminiDock result.md",
+    );
+    assert.ok(textOf(mounted.container).includes("对话来自 GeminiDock result.md"));
+    findButton(mounted.container, "stdout")!.click();
+    await waitFor(
+      () => textOf(byLabel(mounted.container, "stdout 日志")).includes("result.md"),
+      "GeminiDock stdout",
+    );
+    findButton(mounted.container, "stderr")!.click();
+    await waitFor(
+      () => textOf(byLabel(mounted.container, "stderr 日志")).includes("gemini stderr"),
+      "GeminiDock stderr",
+    );
   } finally {
     mounted.unmount();
   }

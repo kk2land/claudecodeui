@@ -54,12 +54,17 @@ export type WorkerHistoryPageResult<T> = { items: T[]; hasMore: boolean };
 export class WorkerStore {
   private readonly db: Database.Database;
   private readonly acpIdleFallbackSeconds: number | undefined;
+  private readonly geminidockEnabled: boolean;
   private codexMagpieChecked = false;
   constructor(
     readonly directory: string,
-    options: { acpIdleTimeoutSeconds?: number } = {},
+    options: {
+      acpIdleTimeoutSeconds?: number;
+      geminidockEnabled?: boolean;
+    } = {},
   ) {
     this.acpIdleFallbackSeconds = options.acpIdleTimeoutSeconds;
+    this.geminidockEnabled = options.geminidockEnabled === true;
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.db = new Database(path.join(directory, "worker.db"));
     fs.chmodSync(path.join(directory, "worker.db"), 0o600);
@@ -315,7 +320,9 @@ export class WorkerStore {
    * ACP fallback is used only while no UI value has been saved.
    */
   settings(): WorkerSettings {
-    return projectSettings(this.settingsRecord(), this.acpIdleFallbackSeconds);
+    return projectSettings(this.settingsRecord(), this.acpIdleFallbackSeconds, {
+      geminidockEnabled: this.geminidockEnabled,
+    });
   }
 
   /** Persists exactly the supplied body; callers only pass a canonical record in production. */

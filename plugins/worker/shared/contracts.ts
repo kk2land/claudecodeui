@@ -38,15 +38,28 @@ export const WORKER_NATIVE_SESSION_RETENTION_MS = 3 * 86_400_000;
 /**
  * Historical worker runner stored on records and runs. `dsh` is retained only so old worker
  * records, logs, and notifications remain readable; it is no longer executable or configurable.
+ * `geminidock` is the GeminiDock worker runner, available only when the startup capability
+ * `geminidockEnabled` is true.
  */
-export type WorkerType = "dsh" | "pi" | "codex" | "codex-magpie" | "agy";
+export type WorkerType =
+  | "dsh"
+  | "pi"
+  | "codex"
+  | "codex-magpie"
+  | "agy"
+  | "geminidock";
 
 /**
  * Native runner that may appear in an executable `WorkerConfig` and accept new starts/resumes.
- * Pi print/JSON, `codex exec`, dedicated Magpie (`codex-magpie`), and the Google Antigravity CLI
- * in print/stream-json mode.
+ * Pi print/JSON, `codex exec`, dedicated Magpie (`codex-magpie`), the Google Antigravity CLI in
+ * print/stream-json mode, and GeminiDock when the startup capability is enabled.
  */
-export type SupportedWorkerType = "pi" | "codex" | "codex-magpie" | "agy";
+export type SupportedWorkerType =
+  | "pi"
+  | "codex"
+  | "codex-magpie"
+  | "agy"
+  | "geminidock";
 
 /**
  * Engine names the legacy full-map settings input still edits. DSH was removed from executable
@@ -652,6 +665,13 @@ export type WorkerSettings = {
   schemaVersion: 2;
   configs: WorkerConfig[];
   defaultConfigId: string;
+  /**
+   * Startup capability for the GeminiDock Worker engine. True only when the service started
+   * with `CLOUDCLI_ENABLE_GEMINIDOCK_WORKER === "true"` and its executable resolved. When false
+   * or absent, GeminiDock configs are hidden from this projection and dispatch/resume is
+   * forbidden, while the stored configs, default, and history are preserved.
+   */
+  geminidockEnabled?: boolean;
   /** Read-only projection; see the type comment. */
   readonly concurrency: Record<WorkerType, number>;
   /** Read-only projection of the `defaultConfigId` config's type. */
@@ -764,6 +784,7 @@ export type WorkerMcpSettings = {
   configs: WorkerConfigMcpView[];
   defaultConfigId: string;
   defaultWorkerType: WorkerType;
+  geminidockEnabled?: boolean;
   enabled: Record<WorkerType, boolean>;
   roles: Record<WorkerType, WorkerTaskRole[]>;
   concurrency: Record<WorkerType, number>;
@@ -968,6 +989,7 @@ export type WorkerCounts = {
   codex: WorkerCountsByStatus;
   "codex-magpie": WorkerCountsByStatus;
   agy: WorkerCountsByStatus;
+  geminidock: WorkerCountsByStatus;
   total: WorkerCountsByStatus;
 };
 

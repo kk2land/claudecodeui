@@ -42,7 +42,7 @@ Two independent DSH paths remain and must keep working:
   but are hidden from every Worker list, history page and notification view.
   Queued DSH runs are skipped by admission and recovery, while new dispatch and
   resume are rejected with `WORKER_TYPE_UNSUPPORTED`. Executable Worker engines
-  are Pi, Codex and agy.
+  are Pi, Codex, agy and GeminiDock.
 - The project-scheduler plugin keeps `dsh` agent configuration readable. Native
   scheduled prompt sessions and resident tasks are Codex-only, so the host
   refuses a `dsh` job explicitly instead of starting a session it cannot read.

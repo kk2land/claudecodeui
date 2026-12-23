@@ -31,6 +31,7 @@ export const INITIAL_CONFIG_IDS: Record<SupportedWorkerType, string> = {
   codex: "codex-default",
   "codex-magpie": "codex-magpie-default",
   agy: "agy-default",
+  geminidock: "geminidock-default",
 };
 
 /** Display names of the fixed initial configs; renaming them keeps the id unchanged. */
@@ -39,18 +40,27 @@ export const INITIAL_CONFIG_NAMES: Record<SupportedWorkerType, string> = {
   codex: "codex#1",
   "codex-magpie": "codex-magpie#1",
   agy: "agy#1",
+  geminidock: "geminidock#1",
 };
 
 /** Engines the schema-2 migration and legacy settings input still cover. */
 export const LEGACY_WORKER_TYPES: LegacyWorkerType[] = ["pi", "codex"];
 /** Every engine a stored worker/run may name, including historical DSH records. */
-export const WORKER_TYPES: WorkerType[] = ["dsh", "pi", "codex", "codex-magpie", "agy"];
+export const WORKER_TYPES: WorkerType[] = [
+  "dsh",
+  "pi",
+  "codex",
+  "codex-magpie",
+  "agy",
+  "geminidock",
+];
 /** Engines that may appear in a new executable config and accept starts/resumes. */
 export const SUPPORTED_WORKER_TYPES: SupportedWorkerType[] = [
   "pi",
   "codex",
   "codex-magpie",
   "agy",
+  "geminidock",
 ];
 const CODEX_PROXY_BYPASS_ENV = "CODEX_PROXY_BYPASS";
 const DEFAULT_CONCURRENCY = 3;
@@ -524,17 +534,7 @@ export function normalizeSettingsRecord(record: WorkerSettingsRecord): WorkerSet
     );
     const pi: WorkerConfig = existing
       ? { ...existing, enabled: true }
-      : {
-          id: INITIAL_CONFIG_IDS.pi,
-          name: INITIAL_CONFIG_NAMES.pi,
-          type: "pi",
-          enabled: true,
-          roles: [],
-          concurrency: DEFAULT_CONCURRENCY,
-          hardTimeoutSeconds: 600,
-          model: null,
-          effort: null,
-        };
+      : defaultPiConfig();
     configs = existing
       ? configs.map((config) => (config.id === pi.id ? pi : config))
       : [pi, ...configs];
@@ -547,6 +547,20 @@ export function normalizeSettingsRecord(record: WorkerSettingsRecord): WorkerSet
     blockedProjectIds: record.blockedProjectIds ?? [],
   };
   return next;
+}
+
+function defaultPiConfig(): WorkerConfig {
+  return {
+    id: INITIAL_CONFIG_IDS.pi,
+    name: INITIAL_CONFIG_NAMES.pi,
+    type: "pi",
+    enabled: true,
+    roles: [],
+    concurrency: DEFAULT_CONCURRENCY,
+    hardTimeoutSeconds: 600,
+    model: null,
+    effort: null,
+  };
 }
 
 function configForType(
@@ -567,16 +581,40 @@ function configForType(
 export function projectSettings(
   record: WorkerSettingsRecord,
   acpIdleFallbackSeconds: number = ACP_IDLE_TIMEOUT_DEFAULT_SECONDS,
+  options: { geminidockEnabled?: boolean } = {},
 ): WorkerSettings {
-  const configs = record.configs;
-  const defaultConfig =
-    configs.find((config) => config.id === record.defaultConfigId) ?? configs[0]!;
+  const geminidockEnabled = options.geminidockEnabled === true;
+  let configs = geminidockEnabled
+    ? record.configs
+    : record.configs.filter((config) => config.type !== "geminidock");
+  let defaultConfig = geminidockEnabled
+    ? configs.find((config) => config.id === record.defaultConfigId) ?? configs[0]
+    : configs.find(
+        (config) => config.id === record.defaultConfigId && config.enabled,
+      ) ?? configs.find((config) => config.enabled);
+  if (!defaultConfig) {
+    // A stored record may contain only hidden GeminiDock configs while the capability is off.
+    // Project the fixed Pi default without touching the saved record or its default.
+    const existing = configs.find(
+      (config) => config.id === INITIAL_CONFIG_IDS.pi && config.type === "pi",
+    );
+    const pi: WorkerConfig = existing
+      ? { ...existing, enabled: true }
+      : defaultPiConfig();
+    configs = existing
+      ? configs.map((config) => (config.id === pi.id ? pi : config))
+      : [pi, ...configs];
+    defaultConfig = pi;
+  }
+  const defaultConfigId = geminidockEnabled
+    ? record.defaultConfigId
+    : defaultConfig.id;
   const concurrency = {} as Record<WorkerType, number>;
   const enabled = {} as Record<WorkerType, boolean>;
   const roles = {} as Record<WorkerType, WorkerTaskRole[]>;
   const defaults = {} as Record<WorkerType, WorkerDefault>;
   for (const type of WORKER_TYPES) {
-    const config = configForType(configs, record.defaultConfigId, type);
+    const config = configForType(configs, defaultConfigId, type);
     concurrency[type] = config?.concurrency ?? 1;
     enabled[type] = config?.enabled ?? false;
     roles[type] = config ? [...config.roles] : [];
@@ -585,12 +623,13 @@ export function projectSettings(
       effort: config?.effort ?? null,
     };
   }
-  const codexConfig = configForType(configs, record.defaultConfigId, "codex");
+  const codexConfig = configForType(configs, defaultConfigId, "codex");
   return {
     schemaVersion: 2,
     configs,
-    defaultConfigId: record.defaultConfigId,
+    defaultConfigId,
     defaultWorkerType: defaultConfig.type,
+    geminidockEnabled,
     blockedProjectIds: [...(record.blockedProjectIds ?? [])],
     concurrency,
     enabled,

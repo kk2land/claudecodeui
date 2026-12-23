@@ -124,7 +124,7 @@ parent session, project, and plan.
 | `W1` | that task |
 | `@all` | every active task in the plan |
 | `@idle` | successful `review`/`accepted` tasks with no active native run; never queued or auto-follow-up tasks |
-| `@pi`, `@codex`, `@agy`, `@codex-magpie` | tasks whose active run uses that engine |
+| `@pi`, `@codex`, `@agy`, `@codex-magpie`, `@geminidock` | tasks whose active run uses that engine |
 | `@worktree:<workerId>` | tasks in the same actual directory as that worker; `<workerId>` is the Worker record id, not a task id |
 
 The sender is always excluded. Overlapping selectors are deduplicated. Group selectors address

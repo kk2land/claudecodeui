@@ -123,6 +123,7 @@ test("legacy settings migrate once into fixed initial configs and canonical stor
     codex: 3,
     "codex-magpie": 1,
     agy: 1,
+    geminidock: 1,
   });
   assert.deepEqual(settings.enabled, {
     dsh: false,
@@ -130,6 +131,7 @@ test("legacy settings migrate once into fixed initial configs and canonical stor
     codex: true,
     "codex-magpie": false,
     agy: false,
+    geminidock: false,
   });
   assert.deepEqual(settings.roles, {
     dsh: [],
@@ -137,6 +139,7 @@ test("legacy settings migrate once into fixed initial configs and canonical stor
     codex: ["code_review"],
     "codex-magpie": [],
     agy: [],
+    geminidock: [],
   });
   assert.deepEqual(settings.defaults, {
     dsh: { model: null, effort: null },
@@ -145,6 +148,7 @@ test("legacy settings migrate once into fixed initial configs and canonical stor
     codex: { model: null, effort: null },
     "codex-magpie": { model: null, effort: null },
     agy: { model: null, effort: null },
+    geminidock: { model: null, effort: null },
   });
   const codex = settings.configs.find((config) => config.id === "codex-default")!;
   assert.deepEqual(codex.codex, {
@@ -373,6 +377,7 @@ test("a store without a settings row persists defaults and backfills legacy work
     codex: false,
     "codex-magpie": false,
     agy: false,
+    geminidock: false,
   });
   assert.deepEqual(settings.codex, { env: {}, extraArgs: [] });
   assert.equal(store.worker("worker-defaults")?.configId, undefined);

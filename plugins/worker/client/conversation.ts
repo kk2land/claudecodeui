@@ -18,6 +18,8 @@
  *   emitted after `turn_end` with the same text the stream already produced.
  * - Antigravity (`agy`): `init`/`step_update` (`user_input`, `agent_response`, `tool`) and a final
  *   `result` with the authoritative response, error, or denied actions.
+ * - GeminiDock (`geminidock`): no JSON event stream; `events.log` is raw stdout and the stored
+ *   `finalText` result is rendered by the pane fallback.
  */
 
 import type {
@@ -863,6 +865,7 @@ function handlerFor(type: WorkerType, rows: Rows): Handler {
   // Codex Magpie reuses the Codex exec event format, so both engines share one reader.
   if (type === "codex" || type === "codex-magpie") return codexHandler(rows);
   if (type === "agy") return agyHandler(rows);
+  if (type === "geminidock") return () => {};
   return dshHandler(rows);
 }
 

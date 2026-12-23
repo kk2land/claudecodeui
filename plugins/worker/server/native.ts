@@ -15,6 +15,7 @@ import { trackAcpProgress } from "./acp.js";
 import { readEventLines } from "./logs.js";
 import { resolvePiTranscriptFile } from "./pi-history.js";
 import { codexWorkerSkillConfig } from "./settings.js";
+import { prepareGeminiDock } from "./geminidock.js";
 
 /** Thinking levels accepted by the Pi CLI. */
 export const PI_THINKING_LEVELS = [
@@ -128,6 +129,12 @@ export function nativeHome(
     return {
       home: path.join(userHome, ".gemini", "antigravity-cli"),
       sessionsRoot: path.join(dataDirectory, "sessions", "agy"),
+    };
+  }
+  if (type === "geminidock") {
+    return {
+      home: path.join(dataDirectory, "geminidock-home"),
+      sessionsRoot: path.join(dataDirectory, "sessions", "geminidock"),
     };
   }
   return {
@@ -287,6 +294,7 @@ export function prepareLaunch(input: PrepareInput): NativeLaunch {
     );
   if (input.type === "codex") return prepareCodex(input);
   if (input.type === "agy") return prepareAgy(input);
+  if (input.type === "geminidock") return prepareGeminiDock(input);
   return preparePi(input);
 }
 

@@ -1031,6 +1031,7 @@ test("settings persist configured defaults, normalize legacy rows, and validate 
     codex: true,
     "codex-magpie": false,
     agy: false,
+    geminidock: false,
   });
   assert.deepEqual(normalized.roles, {
     dsh: [],
@@ -1038,6 +1039,7 @@ test("settings persist configured defaults, normalize legacy rows, and validate 
     codex: [],
     "codex-magpie": [],
     agy: [],
+    geminidock: [],
   });
   assert.deepEqual(normalized.defaults, {
     dsh: { model: null, effort: null },
@@ -1045,6 +1047,7 @@ test("settings persist configured defaults, normalize legacy rows, and validate 
     codex: { model: null, effort: null },
     "codex-magpie": { model: null, effort: null },
     agy: { model: null, effort: null },
+    geminidock: { model: null, effort: null },
   });
   assert.deepEqual(normalized.concurrency, {
     dsh: 1,
@@ -1052,6 +1055,7 @@ test("settings persist configured defaults, normalize legacy rows, and validate 
     codex: 2,
     "codex-magpie": 1,
     agy: 1,
+    geminidock: 1,
   });
   // Legacy Magpie routing/bypass is canonicalized away from the normal Codex config.
   assert.deepEqual(normalized.codex, { env: {}, extraArgs: [] });
@@ -1082,6 +1086,7 @@ test("settings persist configured defaults, normalize legacy rows, and validate 
     codex: false,
     "codex-magpie": false,
     agy: false,
+    geminidock: false,
   });
   assert.deepEqual(saved.roles, {
     dsh: [],
@@ -1089,6 +1094,7 @@ test("settings persist configured defaults, normalize legacy rows, and validate 
     codex: ["code_review"],
     "codex-magpie": [],
     agy: [],
+    geminidock: [],
   });
   assert.deepEqual(saved.defaults, {
     dsh: { model: null, effort: null },
@@ -1096,6 +1102,7 @@ test("settings persist configured defaults, normalize legacy rows, and validate 
     codex: { model: "codex-model", effort: "xhigh" },
     "codex-magpie": { model: null, effort: null },
     agy: { model: null, effort: null },
+    geminidock: { model: null, effort: null },
   });
   assert.deepEqual(saved.codex, {
     env: { TEST_CODEX_CUSTOM: "custom-value" },

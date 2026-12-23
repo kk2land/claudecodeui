@@ -6,7 +6,7 @@ function line(event: unknown): string {
   return JSON.stringify(event) + "\n";
 }
 
-function rowsOf(type: "pi" | "codex" | "dsh" | "agy", events: unknown[]) {
+function rowsOf(type: "pi" | "codex" | "dsh" | "agy" | "geminidock", events: unknown[]) {
   const stream = createConversationStream(type);
   for (const event of events) stream.push(line(event));
   stream.flush();
@@ -715,4 +715,12 @@ test("agy ACP runs reuse the ACP conversation handler while legacy history stays
   assert.equal(rows[0]!.role, "assistant");
   assert.equal(rows[0]!.text, "agy acp answer");
   assert.equal(rows[0]!.streaming, false);
+});
+
+test("GeminiDock raw stdout is not parsed as a JSON event stream", () => {
+  const rows = rowsOf("geminidock", [
+    { type: "final", text: "would be a DSH row" },
+    { type: "error", message: "would be a DSH error" },
+  ]);
+  assert.deepEqual(rows, []);
 });

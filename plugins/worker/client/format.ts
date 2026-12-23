@@ -43,6 +43,7 @@ export const TYPE_LABELS: Record<WorkerType, string> = {
   codex: "Codex",
   "codex-magpie": "Codex Magpie",
   agy: "Antigravity",
+  geminidock: "GeminiDock",
 };
 
 export const DELIVERY_LABELS: Record<WorkerNotificationDelivery, string> = {
