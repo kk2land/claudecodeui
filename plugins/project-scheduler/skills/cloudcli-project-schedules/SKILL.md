@@ -48,6 +48,7 @@ CloudCLI 的「定时任务 → 装载当前项目」读取入库；装载只按
 - `enabled`：缺省 `true`；设为 `false` 可停用而不删除。
 - `cwd`：可选，相对项目根目录，且必须是项目内已存在的目录；缺省为项目根目录。
 - `timeoutSeconds`：整数，`0` 表示不限，最大 2147483。
+- `alertIntervalSeconds`：可选非负整数秒，默认 `3600`（最大 2147483）；同一任务两次成功发送 Telegram 告警的最小间隔，距上次成功发送须严格超过该间隔，首次立即，未到直接跳过不补发，发送失败不刷新且持久化跨重启。运行启动时快照该间隔，之后改配置或删除任务不影响该运行；普通更新保留计时，同 ID 重建首次立即；真删除时无未结束/待发运行立即清理计时，仍有运行则按旧实例保留至结束后周期回收，不写回新任务。
 - `allowConcurrent`：缺省 `false`；同一任务默认不重叠，忙碌时跳过。
 - `reuseSession`：可选布尔，仅提示词任务，缺省 `false`。设为 `true` 时每次运行接着同一会话，
   适合需要连续上下文的提示词；不能与 `allowConcurrent: true` 同时开启（同一会话不会并发）。
@@ -57,7 +58,7 @@ CloudCLI 的「定时任务 → 装载当前项目」读取入库；装载只按
 - 提示词任务：`prompt` 必填。
 - `agent`：对象，例如 `{ "provider": "codex", "model": "default" }`；`model` 缺省为 `"default"`。新建提示词任务使用 `codex`；DSH 已停止支持提示词任务，但旧配置仍可读取和保留，调度器不会自动排期、手动运行会被拒绝，需由用户主动改选 Codex。脚本任务通过 `AGENT_EXEC` 调用 DSH 的既有配置仍受支持，DSH 的 `model` 可写 `provider/model` 路由。
 - `agent.effort`：可选，使用所选 provider/model 支持的推理强度；不要假定所有模型支持相同选项。省略时仅在 provider 和 model 都与项目默认一致时继承项目 effort；`"default"` 明确使用执行器默认值。DSH 指定非默认 effort 时必须同时选定非 `"default"` 的模型。切换 provider 不继承旧 provider 的 model 或 effort。
-- 项目级 `alerts.telegram: false` 对该项目所有任务关闭 Telegram 告警；任务内没有单独的告警配置字段。
+- 项目级 `alerts.telegram: false` 对该项目所有任务关闭 Telegram 告警；任务级仅通过 `alertIntervalSeconds` 控制该任务的告警发送间隔。
 
 ## 完整示例
 

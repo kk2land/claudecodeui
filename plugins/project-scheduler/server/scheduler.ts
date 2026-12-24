@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { Cron } from "croner";
 import { nativeSessionsRoot } from "./agent.js";
 import { parseTasks } from "./configuration.js";
+import { DEFAULT_TASK_ALERT_INTERVAL_SECONDS } from "../shared/contracts.js";
 import {
   previewProjectConfiguration,
   readProjectConfiguration,
@@ -390,6 +391,9 @@ export class ProjectScheduler {
       alertStatus: "none",
       alertError: null,
       alertAttempts: 0,
+      alertIntervalSeconds:
+        task.alertIntervalSeconds ?? DEFAULT_TASK_ALERT_INTERVAL_SECONDS,
+      taskInstanceId: this.store.taskInstanceId(projectId, taskId) ?? undefined,
     };
     const sameTask = [...this.active.values()].some(
       (item) => item.run.projectId === projectId && item.run.taskId === taskId,

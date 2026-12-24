@@ -1,5 +1,6 @@
 import https from "node:https";
 import { HttpsProxyAgent } from "https-proxy-agent";
+import { DEFAULT_TASK_ALERT_INTERVAL_SECONDS } from "../shared/contracts.js";
 import type { SchedulerRun, SchedulerSettings } from "../shared/contracts.js";
 import type { SchedulerStore } from "./store.js";
 
@@ -73,6 +74,7 @@ export class TelegramNotifier {
   constructor(
     private readonly store: SchedulerStore,
     private readonly send = sendTelegram,
+    private readonly now: () => number = () => Date.now(),
   ) {}
   async flush(): Promise<void> {
     if (this.busy || this.stopped) return;
@@ -87,6 +89,32 @@ export class TelegramNotifier {
           this.store.saveRun(run);
           continue;
         }
+        const scheduled = run.source !== "resident";
+        if (scheduled) {
+          // New runs carry their startup snapshot, so rewriting/deleting the definition cannot
+          // change their interval. Legacy runs without it keep the old definition/default lookup.
+          const intervalSeconds =
+            run.alertIntervalSeconds ??
+            this.store.taskDefinition(run.projectId, run.taskId)
+              ?.alertIntervalSeconds ??
+            DEFAULT_TASK_ALERT_INTERVAL_SECONDS;
+          const lastSentAt = this.store.lastAlertSentAt(
+            run.projectId,
+            run.taskId,
+            run.taskInstanceId,
+          );
+          if (
+            lastSentAt !== null &&
+            this.now() - lastSentAt <= intervalSeconds * 1000
+          ) {
+            run.alertStatus = "none";
+            run.alertError =
+              "距上次成功告警未超过间隔（" + intervalSeconds + " 秒），已跳过";
+            this.store.saveRun(run);
+            continue;
+          }
+        }
+        let sent = false;
         while (run.alertAttempts < 3 && !this.stopped) {
           run.alertAttempts++;
           this.store.saveRun(run);
@@ -94,6 +122,7 @@ export class TelegramNotifier {
             await this.send(settings, this.message(run));
             run.alertStatus = "sent";
             run.alertError = null;
+            sent = true;
             break;
           } catch (error) {
             run.alertError = String(error).replaceAll(
@@ -109,6 +138,14 @@ export class TelegramNotifier {
         if (run.alertStatus !== "sent" && run.alertAttempts >= 3)
           run.alertStatus = "failed";
         this.store.saveRun(run);
+        // Persisted outside the send retry loop so a store error never triggers duplicate sends.
+        if (sent && scheduled)
+          this.store.recordAlertSent(
+            run.projectId,
+            run.taskId,
+            this.now(),
+            run.taskInstanceId,
+          );
       }
     } finally {
       this.busy = false;

@@ -1,9 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { defaultSettings } from "./configuration.js";
 import { ResidentStore } from "./resident-store.js";
-import { DEFAULT_RESIDENT_ROTATION } from "../shared/contracts.js";
+import {
+  DEFAULT_RESIDENT_ROTATION,
+  DEFAULT_TASK_ALERT_INTERVAL_SECONDS,
+} from "../shared/contracts.js";
 import type {
   SchedulerRun,
   SchedulerSettings,
@@ -36,8 +40,29 @@ export class SchedulerStore {
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("busy_timeout = 3000");
     this.db.exec(
-      "CREATE TABLE IF NOT EXISTS tasks (project_id TEXT NOT NULL, task_id TEXT NOT NULL, definition TEXT NOT NULL, updated_at TEXT NOT NULL, last_run TEXT, PRIMARY KEY(project_id,task_id)); CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, status TEXT NOT NULL, ended_at TEXT, body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS runs_task ON runs(project_id,task_id); CREATE INDEX IF NOT EXISTS runs_expiry ON runs(ended_at); CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS tasks (project_id TEXT NOT NULL, task_id TEXT NOT NULL, definition TEXT NOT NULL, updated_at TEXT NOT NULL, last_run TEXT, instance_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(project_id,task_id)); CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, status TEXT NOT NULL, ended_at TEXT, body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS runs_task ON runs(project_id,task_id); CREATE INDEX IF NOT EXISTS runs_expiry ON runs(ended_at); CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS task_alert_state (project_id TEXT NOT NULL, task_id TEXT NOT NULL, instance_id TEXT NOT NULL, last_sent_at INTEGER NOT NULL, PRIMARY KEY(project_id,task_id,instance_id))",
     );
+    // Task-alert state is scoped to one task incarnation, so a deleted task's unfinished run
+    // cannot write timing into a same-id replacement. Migrate pre-instance rows in place.
+    const taskColumns = this.db
+      .prepare("PRAGMA table_info(tasks)")
+      .all() as { name: string }[];
+    if (!taskColumns.some((column) => column.name === "instance_id"))
+      this.db.exec(
+        "ALTER TABLE tasks ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''",
+      );
+    this.db.exec(
+      "UPDATE tasks SET instance_id=lower(hex(randomblob(16))) WHERE instance_id=''",
+    );
+    const alertColumns = this.db
+      .prepare("PRAGMA table_info(task_alert_state)")
+      .all() as { name: string }[];
+    if (!alertColumns.some((column) => column.name === "instance_id"))
+      this.db.transaction(() => {
+        this.db.exec(
+          "CREATE TABLE task_alert_state_next (project_id TEXT NOT NULL, task_id TEXT NOT NULL, instance_id TEXT NOT NULL, last_sent_at INTEGER NOT NULL, PRIMARY KEY(project_id,task_id,instance_id)); INSERT INTO task_alert_state_next(project_id,task_id,instance_id,last_sent_at) SELECT s.project_id,s.task_id,COALESCE(t.instance_id,''),s.last_sent_at FROM task_alert_state s LEFT JOIN tasks t ON t.project_id=s.project_id AND t.task_id=s.task_id; DROP TABLE task_alert_state; ALTER TABLE task_alert_state_next RENAME TO task_alert_state",
+        );
+      })();
     // One-time upgrade of the old persisted rotation default (50 MB / 24 h) to 200 MB / no age
     // limit. json_set preserves every other field; user_version keeps a later explicit 50/24.
     if (Number(this.db.pragma("user_version", { simple: true })) < 1)
@@ -78,6 +103,16 @@ export class SchedulerStore {
       )
       .run(JSON.stringify(settings));
   }
+  private normalizeTask(raw: string): SchedulerTask {
+    const parsed = JSON.parse(raw) as SchedulerTask;
+    return {
+      ...parsed,
+      alertIntervalSeconds:
+        typeof parsed.alertIntervalSeconds === "number"
+          ? parsed.alertIntervalSeconds
+          : DEFAULT_TASK_ALERT_INTERVAL_SECONDS,
+    };
+  }
   definitions(): {
     projectId: string;
     taskId: string;
@@ -98,10 +133,52 @@ export class SchedulerStore {
     ).map((row) => ({
       projectId: row.project_id,
       taskId: row.task_id,
-      definition: JSON.parse(row.definition) as SchedulerTask,
+      definition: this.normalizeTask(row.definition),
       updatedAt: row.updated_at,
       lastRun: row.last_run ? (JSON.parse(row.last_run) as SchedulerRun) : null,
     }));
+  }
+  taskDefinition(projectId: string, taskId: string): SchedulerTask | null {
+    const row = this.db
+      .prepare("SELECT definition FROM tasks WHERE project_id=? AND task_id=?")
+      .get(projectId, taskId) as { definition: string } | undefined;
+    return row ? this.normalizeTask(row.definition) : null;
+  }
+  taskInstanceId(projectId: string, taskId: string): string | null {
+    const row = this.db
+      .prepare(
+        "SELECT instance_id FROM tasks WHERE project_id=? AND task_id=?",
+      )
+      .get(projectId, taskId) as { instance_id: string } | undefined;
+    return row ? row.instance_id : null;
+  }
+  lastAlertSentAt(
+    projectId: string,
+    taskId: string,
+    instanceId?: string,
+  ): number | null {
+    const resolved = instanceId ?? this.taskInstanceId(projectId, taskId);
+    if (resolved === null) return null;
+    const row = this.db
+      .prepare(
+        "SELECT last_sent_at FROM task_alert_state WHERE project_id=? AND task_id=? AND instance_id=?",
+      )
+      .get(projectId, taskId, resolved) as { last_sent_at: number } | undefined;
+    return row ? row.last_sent_at : null;
+  }
+  recordAlertSent(
+    projectId: string,
+    taskId: string,
+    sentAtMs: number,
+    instanceId?: string,
+  ): void {
+    const resolved =
+      instanceId ?? this.taskInstanceId(projectId, taskId) ?? "";
+    this.db
+      .prepare(
+        "INSERT INTO task_alert_state(project_id,task_id,instance_id,last_sent_at) VALUES(?,?,?,?) ON CONFLICT(project_id,task_id,instance_id) DO UPDATE SET last_sent_at=excluded.last_sent_at",
+      )
+      .run(projectId, taskId, resolved, sentAtMs);
   }
   importProject(
     projectId: string,
@@ -114,13 +191,21 @@ export class SchedulerStore {
         for (const task of this.definitions().filter(
           (task) => task.projectId === projectId,
         ))
-          if (!keep.has(task.taskId))
+          if (!keep.has(task.taskId)) {
             this.db
               .prepare("DELETE FROM tasks WHERE project_id=? AND task_id=?")
               .run(projectId, task.taskId);
+            // Keep timing for a deleted incarnation while its runs are unfinished or awaiting
+            // alert delivery; idle state is removed immediately.
+            this.db
+              .prepare(
+                "DELETE FROM task_alert_state WHERE project_id=? AND task_id=? AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.project_id=task_alert_state.project_id AND r.task_id=task_alert_state.task_id AND COALESCE(json_extract(r.body,'$.source'),'')<>'resident' AND json_extract(r.body,'$.taskInstanceId')=task_alert_state.instance_id AND (r.ended_at IS NULL OR json_extract(r.body,'$.alertStatus')='pending'))",
+              )
+              .run(projectId, task.taskId);
+          }
       }
       const upsert = this.db.prepare(
-        "INSERT INTO tasks(project_id,task_id,definition,updated_at) VALUES(?,?,?,?) ON CONFLICT(project_id,task_id) DO UPDATE SET definition=excluded.definition,updated_at=excluded.updated_at",
+        "INSERT INTO tasks(project_id,task_id,definition,updated_at,instance_id) VALUES(?,?,?,?,?) ON CONFLICT(project_id,task_id) DO UPDATE SET definition=excluded.definition,updated_at=excluded.updated_at",
       );
       for (const task of tasks)
         upsert.run(
@@ -128,6 +213,7 @@ export class SchedulerStore {
           task.id,
           JSON.stringify(task),
           new Date().toISOString(),
+          randomUUID(),
         );
     })();
   }
@@ -210,7 +296,7 @@ export class SchedulerStore {
     return (
       this.db
         .prepare(
-          "SELECT body FROM runs WHERE json_extract(body,'$.alertStatus')='pending' LIMIT 100",
+          "SELECT body FROM runs WHERE json_extract(body,'$.alertStatus')='pending' ORDER BY rowid ASC LIMIT 100",
         )
         .all() as { body: string }[]
     ).map((row) => JSON.parse(row.body) as SchedulerRun);
@@ -250,6 +336,13 @@ export class SchedulerStore {
     now = Date.now(),
     removeLogs: (id: string) => void = () => {},
   ): string[] {
+    // Deleted-task timing stays until the last unfinished/pending run finishes, then periodic
+    // maintenance removes those orphan rows without touching live task incarnations.
+    this.db
+      .prepare(
+        "DELETE FROM task_alert_state WHERE NOT EXISTS (SELECT 1 FROM tasks t WHERE t.project_id=task_alert_state.project_id AND t.task_id=task_alert_state.task_id AND t.instance_id=task_alert_state.instance_id) AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.project_id=task_alert_state.project_id AND r.task_id=task_alert_state.task_id AND COALESCE(json_extract(r.body,'$.source'),'')<>'resident' AND json_extract(r.body,'$.taskInstanceId')=task_alert_state.instance_id AND (r.ended_at IS NULL OR json_extract(r.body,'$.alertStatus')='pending'))",
+      )
+      .run();
     if (!days) return [];
     const cutoff = new Date(now - days * 86400000).toISOString();
     // Pending alerts retain their record until delivery has reached a terminal state.

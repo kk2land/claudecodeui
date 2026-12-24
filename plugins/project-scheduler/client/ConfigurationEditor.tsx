@@ -1514,6 +1514,28 @@ function TaskForm(props: {
             />
           </label>
           <label>
+            告警间隔（秒）
+            <input
+              aria-label="告警间隔（秒）"
+              type="number"
+              min="0"
+              value={numberInput(task.alertIntervalSeconds)}
+              placeholder="默认 3600 秒"
+              onChange={(event) => {
+                if (!event.target.value) {
+                  props.onField(["alertIntervalSeconds"], undefined);
+                  return;
+                }
+                const value = parseInteger(event.target.value);
+                if (value !== null && value >= 0)
+                  props.onField(["alertIntervalSeconds"], value);
+              }}
+            />
+            <small>
+              同一任务两次成功发送 Telegram 告警的最小间隔（非负整数秒，默认 3600）；未超过间隔直接跳过且不补发，留空使用默认值。
+            </small>
+          </label>
+          <label>
             allowConcurrent
             <select
               aria-label="任务 allowConcurrent"

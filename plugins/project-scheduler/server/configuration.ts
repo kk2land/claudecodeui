@@ -3,6 +3,7 @@ import path from "node:path";
 import { Cron } from "croner";
 import {
   DEFAULT_RESIDENT_ROTATION,
+  DEFAULT_TASK_ALERT_INTERVAL_SECONDS,
   environmentNameError,
 } from "../shared/contracts.js";
 import type {
@@ -261,6 +262,11 @@ export function parseTasks(
         row.timeoutSeconds,
         id + ".timeoutSeconds",
         defaultTimeout,
+      ),
+      alertIntervalSeconds: integer(
+        row.alertIntervalSeconds,
+        id + ".alertIntervalSeconds",
+        DEFAULT_TASK_ALERT_INTERVAL_SECONDS,
       ),
       cwd: realCwd,
       env,

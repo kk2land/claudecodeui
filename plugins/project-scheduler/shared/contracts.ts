@@ -60,6 +60,8 @@ export type SchedulerAgent = {
   model: string;
   effort?: string;
 };
+/** Default minimum interval (in seconds) between successful Telegram alerts for one scheduled task. */
+export const DEFAULT_TASK_ALERT_INTERVAL_SECONDS = 3600;
 /** Validated task definition, snapshotted before each invocation. */
 export type SchedulerTask = {
   id: string;
@@ -83,6 +85,11 @@ export type SchedulerTask = {
    * disabling the task or clearing this flag only stops reuse and never unlocks the old session.
    */
   reuseSession?: boolean;
+  /**
+   * Minimum interval in seconds between successful Telegram alerts for this task. Omitted on
+   * historical definitions; callers treat undefined as `DEFAULT_TASK_ALERT_INTERVAL_SECONDS` (3600).
+   */
+  alertIntervalSeconds?: number;
   notify: boolean;
 };
 /**
@@ -148,6 +155,16 @@ export type SchedulerRun = {
   alertStatus: "none" | "pending" | "sent" | "failed";
   alertError: string | null;
   alertAttempts: number;
+  /**
+   * Scheduled task only: the task's alert interval captured when the run was created. Legacy runs
+   * omit it and fall back to the current definition/default. Resident rows omit it.
+   */
+  alertIntervalSeconds?: number;
+  /**
+   * Scheduled task only: the task incarnation that created this run, so an unfinished run from a
+   * deleted task can keep its own alert timing without writing into a same-id replacement.
+   */
+  taskInstanceId?: string;
   /** Present only on resident terminal rows; omitted by every scheduled-task run. */
   source?: SchedulerRunSource;
   /** Resident binding task id; see `ResidentBindingView.taskId`. */
