@@ -231,6 +231,65 @@ test('layering: core skill indexes rare flows instead of carrying them', () => {
     assert.match(workflows, /worker_list\(\{ view: "counts" \}\)/);
 });
 
+test('auto-worktree fallback distinguishes source and committed symlink escapes', () => {
+    assert.match(
+        coordination,
+        /source-detectable escape, including one through a symlink, keeps the run queued[\s\S]*committed symlink escape,[\s\S]*WORKTREE_WRITE_ESCAPE/i,
+    );
+    assert.match(
+        coordination,
+        /removes the unstarted worktree when\s+possible,[\s\S]*worker_cleanup/i,
+    );
+    assert.match(
+        coordination,
+        /source-detectable absolute, escaping, or symlink-escaping write paths stay on the ordinary\s+queue\/lock path/i,
+    );
+});
+
+test('auto-worktree docs require independent tasks and revalidation before launch', () => {
+    for (const reference of references) {
+        assert.match(reference, /upstream/i, 'worktree guidance must exclude upstream links');
+        assert.match(reference, /downstream/i, 'worktree guidance must exclude downstream links');
+        assert.match(reference, /independent/i, 'worktree guidance must qualify eligibility');
+    }
+    assert.match(coordination, /no upstream `dependsOn`/i);
+    assert.match(coordination, /downstream consumers/i);
+    assert.match(coordination, /re-enters selection/i);
+    assert.match(coordination, /AGY quota\/model/i);
+    assert.match(pluginDocs, /`dependsOn`/);
+    assert.match(pluginDocs, /下游消费者/);
+    assert.match(pluginDocs, /`verificationKey`/);
+    assert.match(pluginDocs, /`followUp`/);
+    assert.match(pluginDocs, /复核目标项目映射/);
+    assert.match(pluginDocs, /preflight/);
+    assert.match(pluginDocs, /重新\s*进入调度选择/);
+    assert.match(pluginDocs, /含已排队任务）继续/);
+});
+
+test('GeminiDock docs cover capability, global lock, CLI, routing, and silent reminders', () => {
+    assert.match(pluginDocs, /CLOUDCLI_ENABLE_GEMINIDOCK_WORKER/);
+    assert.match(pluginDocs, /CLOUDCLI_GEMINIDOCK_PATH/);
+    assert.match(pluginDocs, /geminidockEnabled/);
+    assert.match(pluginDocs, /cloudcli-geminidock-worker\.lock/);
+    assert.match(pluginDocs, /提升之后、实际派发前获取 OS 锁/);
+    assert.match(pluginDocs, /`@geminidock`/);
+    assert.match(pluginDocs, /geminidock --dir/);
+    assert.match(pluginDocs, /--brief/);
+    assert.match(pluginDocs, /--conv-id/);
+    assert.match(pluginDocs, /--model/);
+    assert.match(pluginDocs, /--timeout/);
+    assert.match(pluginDocs, /GEMINI_APP_RUN_STATE_DIR/);
+    assert.match(pluginDocs, /\.gemini-task/);
+    assert.match(pluginDocs, /result\.md/);
+    assert.match(pluginDocs, /`DONE`/);
+    assert.match(pluginDocs, /conv_id/);
+    assert.match(pluginDocs, /CLI 不输出 JSON 事件流/);
+    assert.match(pluginDocs, /`softReminderSeconds`/);
+    assert.match(pluginDocs, /墙钟时间提醒/);
+    assert.match(pluginDocs, /仅将 GeminiDock 配置/);
+    assert.match(pluginDocs, /历史运行仍可查看/);
+});
+
 test('budget: core skill stays within the 850 o200k_base token ceiling', (t) => {
     const tokenizer = path.join(repositoryRoot, 'scripts/worker-token-benchmark/node_modules/js-tiktoken');
     if (!existsSync(tokenizer)) {

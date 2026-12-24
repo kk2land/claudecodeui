@@ -1,16 +1,17 @@
 # CloudCLI Worker 插件
 
 > **父会话范围：** CloudCLI 的 DSH app provider 已移除，因此宿主只接入 Codex app-server 父会话。
-> 插件自身以 Pi、Codex、Antigravity（`agy`）三种引擎执行子任务（agy 由插件直接启动 CLI，不依赖 app provider）。
+> 插件自身以 Pi、Codex、Codex Magpie（`codex-magpie`）、Antigravity（`agy`）和按启动能力启用的 macOS
+> GeminiDock（`geminidock`）执行子任务（agy 由插件直接启动 CLI，不依赖 app provider）。
 > DSH 已停止作为 Worker 执行引擎：旧的 DSH Worker、运行、通知、日志与原生数据保留在 SQLite/磁盘原位，
 > 但不再出现在任何 Worker 列表、历史分页或通知视图里，也不能新建配置、派发或续接。
 
-支持 Codex app-server 父会话，插件在现有「插件」页签中运行，把父会话拆出的任务交给 Pi、Codex 或
-Antigravity（`agy`）子任务执行，
-并在独立进程中记录运行、原始事件与结果。插件负责执行与记录；任务拆分、review 和 Git 集成仍由父会话
-与用户授权的主代理负责。插件保存主会话维护的 Markdown 计划；启用批任务工具时，另以内置任务账本
-记录版本、依赖、验收与产物，并按依赖自动放行就绪任务，但不做 Git 集成。旧宿主或未启用批任务时，
-仍使用原有计划与 `worker_start`/`worker_resume` 流程。
+支持 Codex app-server 父会话，插件在现有「插件」页签中运行，把父会话拆出的任务交给 Pi、Codex、
+Codex Magpie、Antigravity（`agy`）或启用时的 macOS GeminiDock（`geminidock`）子任务执行，并在独立
+进程中记录运行、原始事件与结果。插件负责执行与记录；任务拆分、review 和 Git 集成仍由父会话与用户
+授权的主代理负责。插件保存主会话维护的 Markdown 计划；启用批任务工具时，另以内置任务账本记录版本、
+依赖、验收与产物，并按依赖自动放行就绪任务，但不做 Git 集成。旧宿主或未启用批任务时，仍使用原有
+计划与 `worker_start`/`worker_resume` 流程。
 
 ## 启用与 skill 部署
 
@@ -75,15 +76,33 @@ Worker 或后续 Worker。用户明确要求只委派部分工作时，按指定
 决定委派且满足 skill/MCP 启用条件后，在开始实质工作前调用一次 `worker_context` 确认真实父会话、项目和可用状态。
 实施范围取决于调研结果时，可先派发只读调研。同一轮内复用上下文，范围变化或需要恢复上下文时再查。
 返回的 `plan` 可用于恢复计划，并须结合实际 Worker 状态核对。
-`worker_context` 只返回协调元数据，`settings` 中不包含 `codex.env` 与 `codex.legacyExtraArgs`，Codex 配置仅
-保留 `codex.modelProvider`；完整 Codex 配置仅保留在受保护 UI `GET /state`、持久化与原生执行路径中，
-避免把可能含凭证或代理配置的环境值送入父模型上下文。
+`worker_context` 只返回协调元数据；`settings` 暴露只读启动能力 `geminidockEnabled`，但不包含
+`codex.env`、`codex.legacyExtraArgs`、`blockedProjectIds` 或 `codexMagpieExtraArgs`，Codex 配置仅保留
+`codex.modelProvider`；完整配置仅保留在受保护 UI `GET /state`、持久化与原生执行路径中，避免把可能含
+凭证或代理配置的值送入父模型上下文。MCP `worker_start` 的 `type` 枚举仅在 `geminidockEnabled` 为 true
+时包含 `geminidock`；`worker_context({ view: "capabilities" })` 仍只返回 `taskGraph` 等工具能力标志。
 每次 `worker_start` 都必须显式选择工作区：
 
 - `worktree`：插件创建隔离 worktree，并在接受请求时解析 Git 基线（默认 `HEAD`）。源目录脏默认拒绝；
   只有明确传 `allowDirtySource: true` 才放行。
 - `existing`：在已存在目录（默认项目根目录）中运行。同项目共享目录下，已声明 `writePaths` 相交的
-  legacy 与批任务都会排队（FIFO，等待不占并发）；不相交的任务、独立 worktree 可并行。
+  legacy 与批任务通常按 FIFO 排队（等待不占并发）；不相交的任务、独立 worktree 可并行。若一个写任务
+  因另一个父会话在同一逻辑目标项目的主 Git 根目录占用相交写范围而排队，且它满足下文的自动 worktree
+  条件，调度会在 owner/paused、并发、AGY 额度与 Magpie profile 等门禁之后把它提升为插件 worktree；
+  其余重叠仍留在普通队列/锁路径。停用配置只阻止之后的新建和续接，已接受的运行（含已排队任务）继续。
+
+自动 worktree 提升只适用于 `existing` 主 checkout：有提交、cwd 即顶层仓库根目录、`writePaths` 非空且
+全部为仓内相对路径、无原生续接身份，且独占写冲突来自同一逻辑目标项目的另一个父会话（同会话或跨项目
+混合冲突不提升）。提升保留 Worker/Run ID，固定当前 `HEAD`，`setup: false`，允许源目录有脏改动但不复制
+其暂存/未暂存/未跟踪内容，并在提示词中告知实际 cwd、基线提交、源仓库与排除说明。批任务仅在没有上游
+`dependsOn`、同一父会话/项目范围内（跨计划）没有下游消费者、没有 `verificationKey` 且不是 `followUp`
+时才符合条件；有上游或下游链接的任务留在 existing 锁/handoff 路径，避免提升后丢弃已验收产物。提升前
+先复核目标项目映射、写入路径与任务 preflight，未通过就不创建或变更 worktree；创建后从持久化工作区重新
+进入调度选择，重新计算 AGY 额度/模型决定、FIFO 与最终启动前校验，且不会因同一运行再次提升而循环。源
+checkout 可检测的绝对/越界/
+符号链接越界保持在普通队列；只有新 checkout 才暴露的已提交符号链接越界以 `WORKTREE_WRITE_ESCAPE`
+失败，并删除未启动 worktree 或记录实际工作区供 `worker_cleanup` 管理。继续返工保留已提升 worktree，
+fresh 返工重新评估提升条件。
 
 本机其它项目通过 `workspace.projectId` 选择（`CLOUDCLI_PROJECTS_FILE` 中已启用的目录 ID），任务的
 归属仍是源项目与父会话；目标被列入设置里的 `blockedProjectIds` 时拒绝启动。新建 `worktree` 可显式传
@@ -124,6 +143,9 @@ configId)` 键下仍有并发空位的匹配项，前一个匹配项满载时顺
 
 每个 run 首次达到软预算（默认 600 秒或 20 步）时生成运行提醒，以 `status: running` 写入 outbox；
 此后每隔 `softReminderSeconds`（默认 600 秒）继续提醒，即使 Worker 正在等待没有新事件的长命令。
+GeminiDock 没有 JSON 事件流和步骤计数，guardian `started` 只把仍处于 `starting` 的运行切为 `running`，
+不会覆盖已取消或终态；没有事件时仍按 `softReminderSeconds` 墙钟时间提醒，不伪造步骤、不改变运行状态，
+也不会提前取消正在运行的 Worker。
 此前提醒已投递后才能生成下一条，避免忙碌、暂停或投递不确定时堆积通知；运行记录中的 `softReminderSentAt`
 表示最近一次提醒时间。父会话空闲且用户队列处理完后，Codex 主代理会收到提醒，提醒本身不会取消任务。
 主代理先核对当前 run，再对比上次的交付物、diff 和验证结果；有新有效产出则等待下一次自动提醒。持续无进展、重复检查或方向偏离时，
@@ -133,13 +155,14 @@ configId)` 键下仍有并发空位的匹配项，前一个匹配项满载时顺
 确认停止后再按当前可用动作处理：`rework` 创建下一尝试并保留 `taskId`，`abandon` 关闭该支线并使下游失效；
 两者都不在未确认停止时启动第二个运行。运行结束后，尚未投递的提醒转为 `held`，只自动投递终态结果，已投递的提醒保留记录。
 
-新建和续接默认省略 `timeoutSeconds`，使用对应 Worker 配置的硬超时（默认 300 秒）；
+新建和续接默认省略 `timeoutSeconds`，使用对应 Worker 配置的硬超时（默认 600 秒）；
 仅需覆盖本轮预算时显式传入，传 `null` 可关闭本轮硬超时，并须说明原因和停止条件。长工作按可验收阶段续接。
 交接提示词须约定命令预算：长命令后台执行，单次同步等待不超过 60 秒；测试已报超时但进程未退出时，
 停止该任务自己的进程并保留日志。同一失败已在未修改基线上复现后，记录限制并继续剩余交付，不再重复完整测试。
 
-父会话页面提供「当前会话 / 当前项目 / 全部」三种视图，显示 Pi/Codex/Antigravity 占额与排队数、阶段、耗时、软提醒、
-模型、cwd/worktree、真实原生 ID、结果和分页事件/stderr 日志。主屏按当前范围显示未结的账本任务及其前置：箭头
+父会话页面提供「当前会话 / 当前项目 / 全部」三种视图，显示 Pi/Codex/Antigravity/Codex Magpie/GeminiDock
+占额与排队数（GeminiDock 仅在启动能力启用时出现）、阶段、耗时、软提醒、模型、cwd/worktree、真实原生 ID、
+结果和分页事件/stderr 日志。主屏按当前范围显示未结的账本任务及其前置：箭头
 从前置指向后续，没有声明依赖的活动旧 Worker 作为独立节点。点节点或整行进入同一任务详情；无运行的任务也可
 查看依赖，老 Worker 进入对应运行详情，运行日志按需从历史尝试查看。原运行/历史详情仍显示任务记录的角色，
 缺少时显示未指定；新任务表五列不展示角色。设置页按每个 Worker 配置管理启用开关、并发、硬超时和倾向任务；配置
@@ -252,7 +275,7 @@ MCP 工具清单同时出现 `worker_task_submit`、`worker_task_update`、`work
 
 父会话用 `worker_send({ planId, to: ["api", "ui"], text: "统一使用 v2" })` 给指定任务留言。
 `to` 是字符串数组，除任务编号外还支持同计划内的分组选择器：`@all`（全部活动任务）、`@idle`
-（已成功待验收或已验收、且没有活跃原生运行的任务，不含排队及自动追问产生的任务）、`@pi`/`@codex`/`@agy`/`@codex-magpie`
+（已成功待验收或已验收、且没有活跃原生运行的任务，不含排队及自动追问产生的任务）、`@pi`/`@codex`/`@agy`/`@codex-magpie`/`@geminidock`
 （按引擎）与 `@worktree:<workerId>`（与该 Worker 实际目录相同；填 Worker 记录 ID，不是任务编号）。
 分组只给活动任务留言，发送者始终排除，重叠选择器去重，
 返回逐个接收者的投递结果或跳过原因。普通运行中的任务沿用原队列/追加行为；终态任务只能配合
@@ -264,6 +287,7 @@ Worker 共用以下投递规则；子任务用 `mail.mjs send '<目标>' '<消�
 | --- | --- |
 | Codex Magpie | 取得活动轮次 ID 后，通过 `turn/steer` 指定线程和轮次 |
 | AGY ACP | 初始化报告 Antigravity 1.5 及以上版本时，向同一活动会话追加 `session/prompt`，每轮最多原生追加一条，后续留言排队查收 |
+| GeminiDock | 无原生追加通道；留言入队，在任务检查点领取（CLI 没有实时 JSON 事件流） |
 | Codex exec、Pi CLI、尚未就绪或不支持追加的引擎 | 留言入队，在任务检查点领取 |
 
 回执的 `queued: true` 表示插件已记录消息。`delivery: steering` 表示正在追加，`queued` 表示等待领取。
@@ -411,7 +435,9 @@ AGY 报告中引用的行内代码示例不会触发提问。追加指令后若�
 
 目标目录来自本机项目注册表；`owner.projectId`、父会话、任务和通知归属仍是源项目/父会话。目标在
 `blockedProjectIds` 中时以 `WorkerFailure` 拒绝。调用者先解析目标项目路径再交给工作区解析，作用域不变。
-两个任务实际目标路径相同且 `writePaths` 相交时仍串行。跨项目依赖必须交接明确的已验收产物（路径与提交）；
+两个任务实际目标路径相同且 `writePaths` 相交时通常串行；仅同一逻辑目标项目中来自不同父会话且
+符合自动 worktree 条件的写任务可提升为独立 worktree，其余相交仍串行。跨项目依赖必须交接明确的
+已验收产物（路径与提交）；
 写任务的提交及内容需能在目标仓库校验，完全无关仓库的提交不能直接当作目标基线。上下文隔离：只有冻结的
 已验收报告跨项目，验证缓存按目标项目隔离。只读报告可以跨项目传递；写产物验证规则不放宽。
 
@@ -453,14 +479,16 @@ AGY 报告中引用的行内代码示例不会触发提问。追加指令后若�
 
 ## Worker 配置：引擎、启用、角色、并发、硬超时、模型与 Codex 服务
 
-可执行引擎为 `pi`、`codex`、`agy` 三种；`dsh` 仅作为历史存储类型保留，旧的 DSH 行不会显示，也不能再创建
-配置或运行。用户可以管理多个具名 Worker 配置；首次使用只创建并启用 `pi-default`（pi default），
-`defaultConfigId` 为 `pi-default`。Codex 与 agy 配置由用户按需添加。读取旧设置时只投影受支持引擎：
-若原默认是 DSH 或没有可用配置，则使用首个已启用的受支持配置，否则恢复或创建固定的 `pi-default`；
-不会为 DSH 单独写库、转换配置或回填历史。每个配置包含
-`id`、`name`、`type`、`enabled`、`roles`、`concurrency`、`hardTimeoutSeconds`、`model`、
-`effort`；Codex 配置另有 `codex.modelProvider`、`codex.env` 和保留的 `codex.legacyExtraArgs`。`id` 在创建时
-生成，重命名保持不变；只要该配置已被任何 worker 或 run 历史引用，就不能修改其 `type`。模型的真实能力以
+可执行引擎为 `pi`、`codex`、`codex-magpie`、`agy` 和按启动能力启用的 `geminidock`；`dsh` 仅作为历史
+存储类型保留，旧的 DSH 行不会显示，也不能再创建配置或运行。用户可以管理多个具名 Worker 配置；首次使用
+只创建并启用 `pi-default`（pi default），`defaultConfigId` 为 `pi-default`。Codex、Codex Magpie、agy
+以及能力启用时的 GeminiDock 配置由用户按需添加。读取旧设置时只投影受支持引擎：若原默认是 DSH 或没有
+可用配置，则使用首个已启用的受支持配置，否则恢复或创建固定的 `pi-default`；不会为 DSH 单独写库、转换
+配置或回填历史。每个配置包含 `id`、`name`、`type`、`enabled`、`roles`、`concurrency`、
+`hardTimeoutSeconds`、`model`、`effort`；普通 Codex 配置另有 `codex.modelProvider`、`codex.env` 和保留的
+`codex.legacyExtraArgs`；`codex-magpie` 配置不带 `codex` 对象，固定使用 Magpie 服务；GeminiDock 配置不
+支持 effort、provider 或 API key，模型为自由文本且留空沿用 Gemini.app 当前模型。`id` 在创建时生成，
+重命名保持不变；只要该配置已被任何 worker 或 run 历史引用，就不能修改其 `type`。模型的真实能力以
 执行器配置为准，插件不虚构未支持的参数。
 
 设置页按实际能力提供新增、复制、拖动排序、删除、设为默认、启停、并发和硬超时编辑，并以整份 `configs`/
@@ -472,14 +500,53 @@ AGY 报告中引用的行内代码示例不会触发提问。追加指令后若�
 仍有排队或运行中任务的配置不能删除。停用只阻止之后的新建和续接，已接受（包括已排队）的运行继续；配置
 内容保留，重新启用后继续使用。角色、模型和 reasoning 的修改只影响之后新建的任务；并发修改立即参与排队。
 
-每个配置的 `hardTimeoutSeconds` 默认为 300 秒，正整数表示本轮最长运行秒数，`null` 表示不限时；
+每个配置的 `hardTimeoutSeconds` 默认为 600 秒，正整数表示本轮最长运行秒数，`null` 表示不限时；
 设置页留空保存为 `null`。新建与续接均读取该配置当前的值，单次请求显式传入的 `timeoutSeconds` 优先，
 续接时不再默认继承上轮时限。配置修改不影响已接受的运行（包括排队任务），请求幂等重放也保留原运行时限。
+
+### Codex Magpie 引擎
+
+`codex-magpie` 是独立的 Worker 配置类型，固定使用 `magpie` 模型服务，模型/effort 来自宿主提供的 Magpie
+服务模型目录，不能改用普通 Codex 配置的 `codex.env`/`legacyExtraArgs`，配置本身也不能带 `codex` 对象。
+插件懒启动一个所有 Magpie 运行共享的专用 `codex app-server`，启动参数固定 `model_provider="magpie"`、
+`thread_unload_delay_secs=0` 和 Magpie 模型目录，并设置 `CODEX_PROXY_BYPASS=1`；每个运行仍记录固定的
+`CODEX_HOME`。顶层 `codexMagpieExtraArgs` 是共享的每行 `key=value` 额外 `-c` 覆盖（空白清除，保存时
+规范化换行）；共享进程忙碌且 home/extraArgs profile 不同时，新运行保持排队，空闲进程在切换 profile 前
+回收。默认设置不会自动创建 Magpie 配置。
+
+### GeminiDock（可选 macOS 引擎）
+
+GeminiDock 默认关闭，仅在 macOS 上配合 Gemini.app 和可用的 `geminidock` CLI 使用，由 CloudCLI 启动环境
+控制：
+
+- 仅环境变量 `CLOUDCLI_ENABLE_GEMINIDOCK_WORKER` 严格等于小写 `"true"` 才尝试启用；其他值或未设置时关闭。
+- `CLOUDCLI_GEMINIDOCK_PATH` 指定明确可执行文件时必须是绝对路径且可执行；未设置或空白时从 `PATH` 解析
+  `geminidock`。
+- 明确路径无效，或 `PATH` 中缺失/不可执行时，只禁用 GeminiDock（`geminidockEnabled: false`），其他引擎
+  不受影响；GeminiDock 的新建、续接、保存配置和相关操作会明确报错，绝不静默回退到其他引擎。
+
+能力启用后，设置页可添加一个 `type: "geminidock"` 配置，可设名称、自由文本模型、角色、默认配置、启停和
+硬超时；模型留空沿用 Gemini.app 当前模型，不支持 effort、provider、API key，也不能带 `codex`/`agy`
+配置对象。整份设置文档最多保留一个 GeminiDock 配置（启用或停用都计数）；已存在时新增、复制或把其他配置
+切换为 GeminiDock 都会被拒绝，删除后才能重建。GeminiDock 的 `concurrency` 固定为 1。
+
+GeminiDock 的并发是同一 macOS 用户跨配置、项目、父会话和 CloudCLI 实例的全局单槽：派发前通过继承给
+guardian 的 `lockf` OS 文件锁串行，锁文件为 macOS `DARWIN_USER_TEMP_DIR` 下的
+`cloudcli-geminidock-worker.lock`（解析失败时回退系统临时目录）。自动角色路由在启动选择时先检查槽位，
+空闲才预留锁，槽忙碌则跳过并尝试后续匹配配置；显式 `type`/`configId` 请求和续接不预占锁，仍按 FIFO
+排队；若发生自动 worktree 提升，则在提升之后、实际派发前获取 OS 锁，队列等待不占运行硬超时。能力关闭时
+仅将 GeminiDock 配置从设置投影隐藏，保存其他设置不会删除库中原行和已保存默认配置，历史运行仍可查看；
+关闭期间新建、续接和已排队 GeminiDock 运行都不会派发，重新启用后配置恢复显示。配置自身停用只阻止之后
+的新建/续接，已接受（含已排队）的运行继续。`worker_context` 的
+`settings.geminidockEnabled` 暴露该启动能力，且 MCP `worker_start` 的 `type` 枚举仅在能力启用时包含
+`"geminidock"`。
 
 ### 设置结构与兼容投影
 
 `GET /state` 的 `settings` 以 schema 2 的 `configs` 与 `defaultConfigId` 为唯一持久化来源，另含保留天数、
-AGY ACP 空闲关闭时间 `acpIdleTimeoutSeconds` 及由服务端管理的软提醒值。硬超时通过 `PUT /settings` 中各配置的 `hardTimeoutSeconds` 保存。
+AGY ACP 空闲关闭时间 `acpIdleTimeoutSeconds` 及由服务端管理的软提醒值，以及只读启动能力
+`geminidockEnabled`、项目黑名单 `blockedProjectIds` 和顶层 Magpie 覆盖 `codexMagpieExtraArgs`。硬超时通过
+`PUT /settings` 中各配置的 `hardTimeoutSeconds` 保存。
 `acpIdleTimeoutSeconds` 为有效秒数（默认 `300` 秒 / 5 分钟），优先级为：设置中显式保存的值 > 环境变量
 `CLOUDCLI_WORKER_ACP_IDLE_TIMEOUT_SECONDS`（缺失、格式非法或超范围时回退 300） > 默认 300 秒；从未显式保存时
 不写入持久化记录，无关设置保存不会把环境变量或默认值落库固化。
@@ -487,34 +554,39 @@ AGY ACP 空闲关闭时间 `acpIdleTimeoutSeconds` 及由服务端管理的软�
 `defaults`、`defaultWorkerType`、`codex` 是只读兼容投影：按引擎取 `defaultConfigId` 属于该引擎时的默认
 配置，否则取列表中该引擎的第一个配置；某引擎没有配置时 `enabled` 为 `false`、`roles` 为 `[]`、
 `concurrency` 为 1、`defaults` 为 null model/effort、`codex` 为空 env/args。`defaultWorkerType` 投影
-`defaultConfigId` 的类型。投影包含 agy；旧客户端仍可提交旧版映射更新，但它只能编辑三个初始固定配置；任一
-初始配置已被删除时整次更新失败。
+`defaultConfigId` 的类型。投影包含 `agy`、`codex-magpie`、`geminidock` 与历史 `dsh` 键；旧客户端仍可提交
+旧版映射更新，但它只能编辑 Pi、Codex 两个初始固定配置；任一初始配置已被删除时整次更新失败。
 
-首次使用时 `GET /state` 的 `settings` 形状示例（软提醒 600 秒 / 20 步、硬超时默认 300 秒、ACP 空闲关闭默认 300 秒）：
+首次使用时 `GET /state` 的 `settings` 形状示例（软提醒 600 秒 / 20 步、硬超时默认 600 秒、ACP 空闲关闭默认 300 秒）：
 
     {
       "schemaVersion": 2,
       "configs": [
         { "id": "pi-default", "name": "pi default", "type": "pi", "enabled": true,
-          "roles": [], "concurrency": 3, "hardTimeoutSeconds": 300, "model": null, "effort": null }
+          "roles": [], "concurrency": 3, "hardTimeoutSeconds": 600, "model": null, "effort": null }
       ],
       "defaultConfigId": "pi-default",
-      "concurrency": { "dsh": 1, "pi": 3, "codex": 1, "agy": 1 },
+      "geminidockEnabled": false,
+      "blockedProjectIds": [],
+      "codexMagpieExtraArgs": "",
+      "concurrency": { "dsh": 1, "pi": 3, "codex": 1, "codex-magpie": 1, "agy": 1, "geminidock": 1 },
       "defaultWorkerType": "pi",
-      "enabled": { "dsh": false, "pi": true, "codex": false, "agy": false },
-      "roles": { "dsh": [], "pi": [], "codex": [], "agy": [] },
+      "enabled": { "dsh": false, "pi": true, "codex": false, "codex-magpie": false, "agy": false, "geminidock": false },
+      "roles": { "dsh": [], "pi": [], "codex": [], "codex-magpie": [], "agy": [], "geminidock": [] },
       "defaults": {
         "dsh": { "model": null, "effort": null },
         "pi": { "model": null, "effort": null },
         "codex": { "model": null, "effort": null },
-        "agy": { "model": null, "effort": null }
+        "codex-magpie": { "model": null, "effort": null },
+        "agy": { "model": null, "effort": null },
+        "geminidock": { "model": null, "effort": null }
       },
       "codex": { "env": {}, "extraArgs": [] },
       "retentionDays": 1,
       "acpIdleTimeoutSeconds": 300,
       "softReminderSeconds": 600,
       "softReminderSteps": 20,
-      "hardTimeoutSeconds": 300
+      "hardTimeoutSeconds": 600
     }
 
 ### 状态与历史分页接口
@@ -531,22 +603,26 @@ AGY ACP 空闲关闭时间 `acpIdleTimeoutSeconds` 及由服务端管理的软�
 
 规范的 `PUT /settings` 整份替换 `configs`，并在保存前原子校验：`id` 唯一且非空、`name` 非空、`type` 合法、
 `enabled` 为布尔值、`roles` 只含任务角色目录中的值、`concurrency` 为正整数、`defaultConfigId` 引用已启用
-配置；每项 `hardTimeoutSeconds` 为正整数或 `null`，省略时补为 300 秒。
+配置；每项 `hardTimeoutSeconds` 为正整数或 `null`，省略时补为 600 秒。
 Pi 的 effort 必须是 CLI 支持的 thinking 级别（`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`），agy 的 effort
 必须是 ACP 支持的 `low`/`medium`/`high`/`xhigh`（已持久化配置中同 ID、同引擎且未改动的历史 `max` 允许在保存
 其他字段时原样保留，不静默改写；新建或显式改为 `max` 会被拒绝）；若 agy 模型 ID 以 `agy models` 实际公布的
 `-low`/`-medium`/`-high`/`-xhigh` 变体结尾，则 effort 必须是同一档或留空，否则保存被拒绝并指出模型与
 支持档位。没有这些后缀的 ID 不按名称猜约束，仍可带原生支持的 effort；最终由 CLI 校验。Codex 配置必须带 `codex`
-对象，`env` 为字符串到字符串映射，`legacyExtraArgs` 为字符串数组，含 `-C`/`--cd` 的项被拒绝。任一项非法
-都会让整次更新失败且不保存任何字段。`retentionDays` 为正整数，省略时保留原值；`acpIdleTimeoutSeconds` 为
+对象，`env` 为字符串到字符串映射，`legacyExtraArgs` 为字符串数组，含 `-C`/`--cd` 的项被拒绝；
+`codex-magpie` 配置不能带普通 `codex` 对象；GeminiDock 整份设置最多一个、`concurrency` 必须为 1、`effort`
+必须为空且不能带 `codex`/`agy`/provider/apiKey，能力关闭或启动路径无效时保存被拒绝。`blockedProjectIds`
+接受字符串数组并修剪去重；`codexMagpieExtraArgs` 每行必须是 `key=value`，空白行清除。任一项非法都会让整次
+更新失败且不保存任何字段，但能力关闭时隐藏的 GeminiDock 配置仍会被保留。`retentionDays` 为正整数，省略
+时保留原值；`acpIdleTimeoutSeconds` 为
 可选的 `1` 到 `2147483` 之间的整数秒，省略时保留已保存值或继续沿用环境变量/默认 300 秒回退，保存后立即应用到
-AGY 的 ACP 空闲计时器（沿用原空闲起点，缩短超时可立即回收）；`schemaVersion`
+AGY ACP 与 Codex Magpie 共享进程的空闲计时器（沿用原空闲起点，缩短超时可立即回收）；`schemaVersion`
 由服务端管理，客户端不提供。前端页面按 `GET /state` 与 `PUT /settings` 响应是否包含 `acpIdleTimeoutSeconds`
 判断后端能力：未重启的旧 schema-2 后端缺少该字段时，页面禁用该输入框且不提交该字段，其他设置仍可正常保存，
 且不假称空闲时长已保存。
 
 旧版映射更新仍兼容：`concurrency.pi` 必填且为正整数，`concurrency.codex` 可省略并保留原值，`dsh` 键被忽略；
-`defaultWorkerType` 只接受受支持引擎；`enabled` 与 `roles` 若提供必须同时包含 `pi`、`codex`，省略则保留；
+`defaultWorkerType` 只接受 `pi` 或 `codex`；`enabled` 与 `roles` 若提供必须同时包含 `pi`、`codex`，省略则保留；
 `defaults` 若提供必须含 `pi`，可含 `codex`，空白字符串按清除处理（已存 `pi-default` 的历史 `max` 原值回传时
 保留，显式改为 `max` 拒绝）；`codex`
 对象若提供必须同时含 `env` 与 `extraArgs`；同样可选传入 `acpIdleTimeoutSeconds`。旧版 `extraArgs` 中的 `-c model_provider=<id>`（或
@@ -562,7 +638,7 @@ provider 证据时标记 `legacyCodexProvider`，续接时可回退到当前配�
 之后不会重建已被删除的配置，也不会重写历史 run 记录。
 
 已有 schema 2 设置也会在读取时补齐各配置的硬超时：保留配置中已有的秒数或 `null`；缺少该字段时，
-沿用旧全局设置中的明确秒数，否则使用 300 秒。旧全局字段随后从持久化记录中移除，历史运行的时限保持不变。
+沿用旧全局设置中的明确秒数，否则使用 600 秒。旧全局字段随后从持久化记录中移除，历史运行的时限保持不变。
 
 ### 模型选择界面
 
@@ -592,6 +668,11 @@ agy 模型自带 effort（`-low`/`-medium`/`-high`/`-xhigh` 等变体就是固�
 档位也不会显示、不会阻止保存，保存一次即清理。直接通过 MCP 新建/续接仍可显式指定 effort，由原有的
 服务端兼容校验决定是否接受；这不改变配置契约，也不做持久化迁移。
 
+Codex Magpie 使用宿主提供的 Magpie 服务模型目录与 reasoning 档位，不读取普通 Codex 模型服务目录；未显式
+选择时设置页解析到目录首个模型及其首档 effort，目录不可用时保留当前已存值且不回退到其他服务。
+GeminiDock 的模型是自由文本输入，没有本地目录枚举；留空沿用 Gemini.app 当前模型，不提供 effort、provider
+或 API key 选项。
+
 Codex `env` 在每次原生 start/resume 时合并到继承环境之上，同名键以设置值覆盖继承值；`{}` 显式清除预填
 的 `CODEX_PROXY_BYPASS`。`legacyExtraArgs` 的每个元素是一个独立 argv，不拼接成 shell 字符串，不做引号或
 空格解析；空数组表示没有额外参数。`modelProvider` 是独立的模型服务选择，启动时以
@@ -605,19 +686,25 @@ Codex `env` 在每次原生 start/resume 时合并到继承环境之上，同名
 只在已启用的配置中路由，显式 `type` 先收窄候选，提供了 `taskRole` 时按 `configs` 列表顺序取第一个仍有
 并发空位的角色匹配配置，前一匹配项满载时顺延到后续匹配项（未受显式 type 或原生选项锁定时可跨引擎）；
 全部匹配项满载则在第一个匹配项排队，不占用不含该角色的配置，只有匹配项都因 AGY 额度不可用时才沿用
-后续候选回退。无角色匹配或未提供 `taskRole` 时回退到类型候选中的默认配置，不在候选中则取首个配置。
+后续候选回退。自动角色路由（未受显式 `configId`/`type` 或原生模型选项锁定）遇到 GeminiDock 全局槽正在
+使用，或本服务已预留/正在准备 GeminiDock 锁时，会跳过该匹配项并尝试后续匹配配置；后续也没有可用匹配时
+仍按首个匹配项排队。显式 `type`/`configId` 和新任务的原生选项不会跨引擎跳过，GeminiDock 请求按 FIFO
+排队，并在自动 worktree 提升之后、实际派发前获取全局锁。无角色匹配或未提供 `taskRole` 时回退到类型
+候选中的默认配置，不在候选中则取首个配置。
 并发空位按 `(parentSessionId, projectId, configId)` 计算，只统计占用中的运行和仍在准备 workspace 的
 同键受理，不把已排队或额度冷却中的任务当作占额。`worker_start`
 在接受请求时把最终 `configId`、`type`、model、provider、effort 快照到 worker/run（新建 AGY 标记
 `nativeProtocol: "acp"`）；之后修改设置不会改变已排队 run 已接受的值，原生启动（ACP 配置或 CLI argv）使用该快照。
 
-新任务的 model/effort 优先级为：请求显式值 > 所选配置的 `model`/`effort` > 执行器原生默认。provider 只有
-Codex 支持：请求显式 provider > 所选配置的 `codex.modelProvider` > Codex 原生默认；非 Codex 类型若显式
-传入非空 provider，会在幂等重放检查之后以 `PROVIDER_UNSUPPORTED` 拒绝，旧请求的幂等重放仍返回原结果。
+新任务的 model/effort 优先级为：请求显式值 > 所选配置的 `model`/`effort` > 执行器原生默认。独立 provider
+只有普通 Codex 支持：请求显式 provider > 所选配置的 `codex.modelProvider` > Codex 原生默认；
+`codex-magpie` 固定 `magpie` 并拒绝覆盖；其他引擎若显式传入非空 provider，会在幂等重放检查之后以
+`PROVIDER_UNSUPPORTED` 拒绝，旧请求的幂等重放仍返回原结果。
 Pi 将完整模型 ID 和推理级别分别通过 `--model` 与 `--thinking` 传给 CLI。AGY 通过
 ACP `session/set_config_option` 配置模型与推理级别。已知的 `-low`、`-medium`、`-high`、`-xhigh`
 模型变体拆为 `model=<base>` 和 `thought_level=<suffix>`，如 `gpt-oss-120b-medium` 这类字面 ID 原样传给模型选项。
-保存配置、创建和续接会校验模型与 effort 冲突。AGY ACP 拒绝 `max`。
+GeminiDock 通过 `--model` 传自由文本模型，留空沿用 Gemini.app 当前模型且不接受 effort。保存配置、创建和
+续接会校验模型与 effort 冲突。AGY ACP 拒绝 `max`。
 
 `worker_resume` 保持原 worker 类型与 `configId`、cwd、home 和原生会话身份，默认沿用上一次 run 记录的
 model/provider/effort，不套用当前配置；显式 model/effort（Codex 还包括 provider）仍可覆盖。旧 Pi 的独立
@@ -628,8 +715,10 @@ provider 会折叠进完整模型 ID，并按大小写不敏感的前缀去重�
 带 `nativeProtocol: "acp"`，续接均以 `nativeProtocol: "acp"` 通过 `session/resume` 传入原原生会话 ID（含旧
 `conversation_id`）。历史记录不重写，
 续接创建新的 runId。
-原类型或配置已停用时，续接请求保留原配置但按启用规则拒绝。Codex 续接使用记录的 `thread_id` 执行
-`codex exec resume --json`，每次仍读取当前配置的 Codex env 与保留的启动参数。
+原类型或配置已停用，或 GeminiDock 启动能力关闭时，续接请求保留原配置但按对应启用规则拒绝。Codex 续接
+使用记录的 `thread_id` 执行 `codex exec resume --json`，每次仍读取当前配置的 Codex env 与保留的启动参数；
+`codex-magpie` 续接固定 provider 为 `magpie` 并沿用记录的 home/thread；GeminiDock 续接使用已记录的
+`conv_id` 以 `--conv-id` 传回，显式模型可覆盖但 provider/effort 仍被拒绝，能力关闭时历史保留但不能续接。
 
 ## 原生会话保留与清理
 
@@ -646,6 +735,8 @@ provider 会折叠进完整模型 ID，并按大小写不敏感的前缀去重�
 - Codex 原生会话由宿主按 Codex 最近使用时间与 CloudCLI 最近打开时间中较晚者清理：`exec` 和精准
   Magpie Worker 标记超过 3 天可删，普通交互会话保留 30 天，恰好到期仍保留；仍有 Worker 运行记录引用时
   保护。原生会话清理与日志、运行记录保留默认相互独立。
+- GeminiDock 的会话由 Gemini.app 管理；插件只保留各 run 目录中的 `geminidock-state/` 与已核实 `conv_id`，
+  不参与原生会话文件清理。
 
 排队、启动、运行、停止中或状态未知的 Worker 引用的会话文件会跳过。Pi 在启动前记录文件路径。agy 从 run
 记录的 home 下定位 `conversations`，兼容把 `sessionsRoot` 存为插件占位路径的旧记录。恢复时没有会话身份的
@@ -654,8 +745,8 @@ provider 会折叠进完整模型 ID，并按大小写不敏感的前缀去重�
 
 ## 并发、排队与去重
 
-并发键为 `(parentSessionId, projectId, configId)`，每个配置默认 3，各自独立计数。应用会话 ID 已隐含
-provider 隔离，父会话、项目与各个配置的额度仍相互独立。`starting`、
+并发键为 `(parentSessionId, projectId, configId)`，每个配置默认 3（GeminiDock 固定 1），各自独立计数。
+应用会话 ID 已隐含 provider 隔离，父会话、项目与各个配置的额度仍相互独立。`starting`、
 `running`、`stopping`、`unknown` 都占用额度；超额请求按 FIFO 排队。同一原生会话只允许一个调用。
 start/resume 都要求调用方提供 `requestId` 作为幂等键；相同操作与载荷的重复键返回原 worker/run，不会再次
 启动 CLI。同一 `requestId` 用于不同操作或不同载荷时直接拒绝（ID 冲突），不会覆盖原记录。配置的并发
@@ -744,16 +835,51 @@ Codex：
 - 固定首次 run 记录的 home 与 worker cwd；续接不更换 cwd/home，并使用记录的 `thread_id`。当前原生实现用
   `CODEX_HOME` 注入固定 home。
 
+Codex Magpie（`codex-magpie`）：
+
+- 插件懒启动一个专用 `codex app-server`（由 `codex-magpie-guardian` 监护），跨同一 profile 的 Magpie 运行
+  复用。启动参数固定包含 `-c model_provider="magpie"`、`-c thread_unload_delay_secs=0`、Magpie 模型目录
+  和 Worker skill 配置，并设置 `CODEX_PROXY_BYPASS=1`；固定覆盖放在最后，避免被额外参数改写。每个 run
+  的 `CODEX_HOME` 固定记录。
+- 顶层 `codexMagpieExtraArgs` 每行一个 `key=value`，作为额外 `-c` 覆盖传给该共享进程，和 run home 共同
+  组成进程 profile。共享进程正处理其他 profile 时，新 profile 的运行保持排队；空闲时先回收进程，再按新
+  profile 启动。同一 profile 内多个线程可并行执行。
+- 续接使用记录的 `thread_id`（线程来源标记 `cloudcli_worker_codex_magpie`）；取消或硬超时只中断当前线程
+  与轮次，不影响同进程的其他线程。成功判定、`turn.completed`/`turn.failed` 与用量基线差分沿用 Codex
+  app-server 协议。
+
+GeminiDock（`geminidock`，仅启动能力启用时；CLI 不输出 JSON 事件流）：
+
+```sh
+geminidock --dir <实际 cwd> --brief <run 目录>/prompt.md \
+  [--conv-id <已核实会话 ID>] [--model <模型>] --timeout <分钟>
+```
+
+- 新建和续接都把提示词写入该 run 的 `prompt.md` 并作为 `--brief`；`--dir` 始终为实际 cwd。模型省略时
+  沿用 Gemini.app 当前模型。`--timeout` 由硬超时秒数除以 60 换算为分钟；未设硬超时（`null`）时传
+  `5256000` 分钟（约 10 年）以满足 CLI 的正超时要求，而不是真正无限等待。
+- 每次运行设置独立的 `GEMINI_APP_RUN_STATE_DIR=<run 目录>/geminidock-state`。上游在
+  `tasks/<task_id>-<pid>.json` 写状态，并在当前项目 `.gemini-task/<task_id>/result.md` 写结果；插件读取
+  `exit_code`、`status`、`error`、`conv_id`、状态中的 `result_path` 与 stdout 最后一个非空路径。
+- `result.md` 必须是当前 canonical cwd 下 `.gemini-task` 内的普通文件（路径与符号链接均不得越出该目录），
+  最后非空行必须是 `DONE`（允许外层 Markdown 标记）；插件去掉末尾 `DONE` 后把其余正文作为结果，并要求
+  有可核实的 `conv_id`。缺少有效 result 路径、普通文件/目录约束不符、缺少 `DONE` 或 `conv_id` 都以
+  `PROTOCOL_INVALID` 失败。
+- 退出码 124 或 `status: "timeout"` 归类 `TIMEOUT`，非零退出码或 `failed`/`cancelled` 状态归类失败；
+  已取得的部分 `result.md` 正文仍保留作诊断。GeminiDock 不提供用量统计，`usage` 保持 `null`。续接必须
+  带已核实的 `conv_id` 并以 `--conv-id` 传回；取消、硬超时、日志清理和插件 worktree 复用普通 Worker 生命周期。
+
 真实的模型与 effort 能力以执行器配置为准；插件不虚构未支持参数。原始事件与 stderr 落盘保存，日志按页
 读取。
 
 每个 run 单独保存用量字段 `inputTokens`、`outputTokens`、`cacheReadTokens`、`cacheWriteTokens`、
 `totalTokens` 以及 `scope`/`partial`。Pi 从本轮 JSON 消息事件累加用量。AGY ACP 读取
-本轮 `session/prompt` 的 `result.usage`。历史运行按保存的协议核对用量，Codex 按上述基线差分。
+本轮 `session/prompt` 的 `result.usage`。历史运行按保存的协议核对用量，Codex 与 Codex Magpie 按上述
+基线差分；GeminiDock 不上报用量，保持 `null`。
 未知或未上报的字段保持 `null`，真实 0 仍显示 0，不估算也不裁剪。失败、取消或超时的 run 对已收集用量标记
 `partial`，插件重启后无法确认停止的 `unknown` run 同样标记 `partial`，成功结果按已确认的原生数据保存。
-UI 对 Codex 显示“输入（含缓存）”，对 DSH/Pi/agy 显示“未缓存输入”，并显示缓存读取/写入、合计、统计范围与
-部分统计标记；历史记录缺少范围时显示为未标注。
+UI 对 Codex/Codex Magpie 显示“输入（含缓存）”，对 DSH/Pi/agy/GeminiDock 显示“未缓存输入”，并显示缓存
+读取/写入、合计、统计范围与部分统计标记；历史记录缺少范围时显示为未标注。
 
 ## 自动唤醒、Stop 与恢复
 
@@ -787,18 +913,27 @@ Codex 的进程停止同样等待 Worker 清理确认；失败时保留暂停的
 
 2026-10-31 长时验收使用真实 codex-proxy 调度与回收代码、Codex `0.165.0`、DSH `0.2.1-rc.2` 和构建后的 Worker 插件，模型响应由本地 HTTP 服务提供。proxy 仅通过其测试入口 `Options.AccountHome` 隔离账户目录，保留默认 10 分钟空闲阈值。未发送保活 RPC，约 600.12 秒后日志确认 `idle_timeout` 正常退出，此时原生 Worker 仍在运行。该次验收早于活动 Worker 空闲豁免；当前行为以上一节为准。完成结果随后启动新的代理并恢复同一父线程，MCP 凭证保持有效；再经 MCP 取消并续接，Worker ID 与 DSH 原生会话 ID 均保持不变，原始对话上下文仍在。该验收覆盖进程、插件与宿主桥接，不依赖真实模型账户。
 
-重启后恢复运行记录，旧任务不自动重跑。ACP 运行在发送会话请求前记录所属共享 ACP 进程代；插件重启时或稍后
-读到该同代共享 guardian 的 `groupExited: true` 证据后，即可结算原 run 并释放并发额度。缺少关联代、证据
-尚未确认或无法确认停止的 run 仍标记 `unknown` 并继续占额；必须待后续真确认，或由人工核实原生 CLI 与进程组
-已停止后通过 UI / `worker_recover` 提交说明与 `confirmedStopped: true`。恢复只写入核实记录，不重跑任务。
+重启后恢复运行记录，旧任务不自动重跑。ACP 与 Codex Magpie 运行在发送会话请求前记录所属共享 guardian
+进程代；插件重启时或稍后读到该同代共享 guardian 的 `groupExited: true` 证据后，即可结算原 run 并释放
+并发额度。缺少关联代、证据尚未确认或无法确认停止的 run 仍标记 `unknown` 并继续占额；必须待后续真确认，
+或由人工核实原生 CLI 与进程组已停止后通过 UI / `worker_recover` 提交说明与 `confirmedStopped: true`。
+恢复只写入核实记录，不重跑任务。
 
 ## 进程与清理
 
 进程监护按执行路径区分：
 
-- **单次独立原生进程（Pi、Codex 和历史 AGY CLI 排队记录）。** 每次运行有独立 Node 监护进程，
+- **单次独立原生进程（Pi、Codex exec、GeminiDock 和历史 AGY CLI 排队记录）。** 每次运行有独立 Node 监护进程，
   CLI 置于新的进程组。IPC 断开、SIGTERM、SIGINT 都触发 stop；先 TERM，2 秒后 KILL，确认进程组退出（`groupExited: true`）
   后才进入终态并释放额度。正常完成也会清理遗留子进程；不使用历史 PID 发信号。插件自身退出时由独立监护进程清理。
+  GeminiDock 的 guardian `started` IPC 仅在运行仍为 `starting` 且 PID 为正整数时切到 `running`，不会覆盖已取消
+  或终态；没有 JSON 事件流时仍按墙钟时间发送软提醒，不伪造步骤。
+- **Codex Magpie 共享 app-server。** 一个懒启动的专用 `codex app-server` 由独立 guardian 持有，退出证据位于
+  `<插件数据目录>/codex-magpie-guardian/process-<uuid>/`。同一 profile（记录 home + `codexMagpieExtraArgs`）
+  的多个线程可并行；其他 profile 的运行在进程忙碌时保持排队，空闲时回收并按新 profile 重建。取消或硬超时只
+  中断该运行的线程/轮次，不拆毁同进程的其他线程；未确认退出继续占额，待同代 guardian 确认
+  `groupExited: true` 后再结算并放行排队任务。最后一个活动任务释放后按 `acpIdleTimeoutSeconds` /
+  `CLOUDCLI_WORKER_ACP_IDLE_TIMEOUT_SECONDS`（默认 300 秒）回收，插件退出时同样经共享 guardian 回收。
 - **AGY 共享 ACP 进程。** 一个懒启动的 Node 监护进程持有 AGY 的进程组，退出证据位于
   `<插件数据目录>/agy-acp-guardian/process-<uuid>/`。插件通过 stdio 复用 JSON-RPC 会话。单轮取消、硬超时或 owner 退场只对该 run 的 `sessionId` 发送 `session/cancel` 与 `session/close`，不中断同引擎
   其他并发会话，也不拆毁共享进程。`session/prompt` 尚未开始时取消/超时会直接结束当前 run，迟到返回的 setup 跳过后续
@@ -809,9 +944,9 @@ Codex 的进程停止同样等待 Worker 清理确认；失败时保留暂停的
 - **共享监护目录清理：** 共享 `stopGuardian` 在守护实际退出并读到 `final.json` 的 `groupExited: true` 后，若已无
   活动或 `unknown` run 引用该代证据，则即时清理该代 `process-<uuid>` 目录（正常空闲回收仍即时清理，清理异常不会
   把已确认的退出结果改回 `false`）；若仍有活动/`unknown` run 引用同代证据，或 `groupExited: false`/证据不可读，
-  则保留目录。待关联 run 结算后，到期历史清理按 `retentionDays` 安全清扫 AGY 和历史 Pi ACP 的监护
-  目录，且仅删除无活动/`unknown` run 引用、`final.json` 已确认 `groupExited: true` 且 `finishedAt` 到期的目录，
-  绝不清理存活、未确认目录或原生会话。
+  则保留目录。待关联 run 结算后，到期历史清理按 `retentionDays` 安全清扫 AGY、Codex Magpie 和历史 Pi ACP
+  的监护目录，且仅删除无活动/`unknown` run 引用、`final.json` 已确认 `groupExited: true` 且 `finishedAt`
+  到期的目录，绝不清理存活、未确认目录或原生会话。
 
 `worker_cleanup` 只清理插件创建、工作区干净且已经停止的 worktree；保留分支、会话与日志，不清理 `existing`
 目录或用户手工创建的 worktree。主代理 review 并完成必要验证后，才在授权范围内合并；合并后必须执行
@@ -832,7 +967,8 @@ Worker 设置中的“日志和运行记录保留天数”同时控制日志和�
 ## 数据与边界
 
 插件数据位于宿主分配的插件数据目录（通常为 `CLOUDCLI_PLUGIN_DATA_DIR`，按宿主数据库路径隔离），包含
-运行记录、计划、任务账本、outbox 与实例会话目录 `sessions/pi`（`sessions/dsh` 仅保留历史数据，不参与列表展示）。日志与结果可能含敏感内容，只能通过
+运行记录、计划、任务账本、outbox、实例会话目录 `sessions/pi`、各 run 的 `geminidock-state/`（`sessions/dsh`
+仅保留历史数据，不参与列表展示）。日志与结果可能含敏感内容，只能通过
 受保护的 UI REST 与 MCP 读取；`worker_logs` 可传 `tail: true`：无 cursor 时从末尾读取默认 4 KiB 小窗口，
 显式 cursor 优先，运行中继续读时用返回的 `nextCursor`。计划通过所属父会话的 MCP 读取与保存；任务账本
 另可经受保护 UI 的 `/tasks` 列表与详情读取，写操作仍只经 MCP。MCP token 不进入 CLI 环境，
@@ -845,7 +981,8 @@ host UI token 不能调用 MCP 或 IPC 控制操作。宿主运行时不会自�
 - MCP 工具：`worker_context`、`worker_plan_save`、`worker_list`、`worker_start`、`worker_resume`、
   `worker_logs`、`worker_wait`、`worker_ack`、`worker_cancel`、`worker_recover`、`worker_cleanup`、`worker_yield`；
   启用批任务时另有 `worker_task_submit`、`worker_task_update`、`worker_task_snapshot`、`worker_task_result`。
-  `worker_context` 的 `capabilities.taskGraph` 为 `true` 表示宿主与插件支持任务账本。
+  `worker_context` 的 `capabilities.taskGraph` 为 `true` 表示宿主与插件支持任务账本；`settings.geminidockEnabled`
+  表示 GeminiDock 启动能力，MCP `worker_start.type` 仅在该能力为 true 时接受 `geminidock`。
   `worker_yield` 只在本回合没有独立工作、只剩等待 Worker 通知时作为最后一次工具调用使用：宿主接受后结束当前回合，
   通知到达时自动唤醒下一轮，它不代表任务完成，也不会宣称已空闲或已送达；宿主暂不能交接（如用户插话尚未落定）时先处理
   插话、只剩等待再交接，其他未接受情况按原方式简短结束回合。

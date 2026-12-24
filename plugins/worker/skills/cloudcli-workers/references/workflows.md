@@ -209,10 +209,13 @@ Markdown against the ledger, not self-reports. A task's `startFailures`, `questi
 - Handoff includes artifact path + exact commit (or `baseRef`) + verification conclusion; “done/
   tested” without evidence is insufficient. Before downstream work, confirm the artifact is in its
   cwd/baseline; independent worktrees are not auto-synced.
-- `existing` shares a directory and allows parallelism but has no file lock; write ranges must not
-  overlap. `worktree` rejects a dirty source by default. Only with authorization, no dependency on
-  uncommitted changes, and a recorded baseline may you pass `allowDirtySource: true`; dirty/
-  unresolved input versions are untrusted and do not participate in `verificationKey` reuse.
+- `existing` shares a directory; overlapping write ranges serialize, except that dispatch may
+  auto-promote an eligible cross-session root writer to a worktree (in a task graph only
+  independent tasks with no upstream or downstream links; downstream handoff stays on the existing
+  path; see [coordination.md](coordination.md)). `worktree` rejects a dirty source by default. Only
+  with authorization, no dependency on uncommitted changes, and a recorded baseline may you pass
+  `allowDirtySource: true`; dirty/unresolved input versions are untrusted and do not participate in
+  `verificationKey` reuse.
 - Do not clean the user's or other tasks' worktrees during acceptance. Clean only a plugin-created,
   stopped, clean, unoccupied worktree; keep branches, sessions, and logs.
 - On recovery, old Markdown may be stale. Trust unresolved snapshot status and result acceptance

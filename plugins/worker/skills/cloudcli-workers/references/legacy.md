@@ -57,9 +57,12 @@ or `type`/`model`/`provider`/`effort`, optional explicit `timeoutSeconds`, and a
 - Split independently acceptable results first; give one Worker one `taskRole`; read-only tasks get
   `writePaths: []`; review is a separate read-only task. Do not force three roles. For a shared
   contract, one writer owns it and others work from the sample/fixture.
-- `existing` shares a directory with no file lock: write ranges must not overlap. `worktree` starts
-  from a baseline containing accepted prerequisites; it rejects a dirty source by default. Dirty
-  source requires authorization, no dependency on uncommitted changes, a recorded baseline, and
+- `existing` shares a directory; overlapping write ranges serialize unless dispatch auto-promotes
+  an eligible cross-session root writer to a worktree. In a task graph only independent tasks with
+  no upstream (`dependsOn`) or downstream links (also no `verificationKey`/`followUp`) are
+  eligible; linked work stays on the existing handoff path. `worktree` starts from a baseline
+  containing accepted prerequisites; it rejects a dirty source by default. Dirty source requires
+  authorization, no dependency on uncommitted changes, a recorded baseline, and
   `allowDirtySource: true`; dirty input versions are untrusted and do not participate in
   `verificationKey` reuse.
 - Only when the user explicitly sets a hard timeout for this turn, pass `timeoutSeconds`; otherwise

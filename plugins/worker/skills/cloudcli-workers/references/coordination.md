@@ -179,6 +179,39 @@ Use the `runId` the task actually reports. A real start failure leaves the task 
 non-null `runId`; recovery uses `rework` with that id. `retry` with `runId: null` only applies when
 no attempt was dispatched yet.
 
+## Automatic cross-session worktree fallback
+
+After owner availability, concurrency, profile, and quota checks pass, dispatch may promote a
+queued `existing` writer at a primary Git project root into a plugin-created worktree. It does this
+only when the request has non-empty,
+in-root relative `writePaths`, no native resume identity, and an actually occupying run from another
+parent session in the same logical target project holds an overlapping path. The promotion reuses
+the Worker and run identities, pins the source checkout's current `HEAD`, keeps `setup` off, and
+records the actual workspace/cwd before launch. Dirty source files are allowed as input but are
+excluded from the new worktree; the Worker prompt states the actual cwd, base commit, and that
+exclusion. In the task graph only independent tasks are eligible: no upstream `dependsOn`, no
+downstream consumers in the shared parent/project scope across plans, no `verificationKey`, and
+no `followUp` source. Tasks with upstream or downstream links stay on the existing lock/handoff
+path so verified artifacts are not discarded. Before creating or mutating an auto worktree,
+dispatch rechecks the live target project mapping, write-path containment, and task preflight;
+after creation it persists the actual workspace and re-enters selection so AGY quota/model
+decisions, FIFO admission, and pre-launch validation run again without a promotion loop. A
+source-detectable escape, including one through a symlink, keeps the run queued on the ordinary
+lock path. If only the newly created checkout exposes a committed symlink escape, promotion fails
+with `WORKTREE_WRITE_ESCAPE`; dispatch removes the unstarted worktree when possible, or records the
+actual workspace on the Worker and task attempt so normal `worker_cleanup` can manage it.
+Cancellation while creation is in flight follows the same remove-or-record handling without
+launching.
+
+Same-session occupancy, mixed conflicts with a same-session or different-project holder, concurrency
+or AGY quota gates, a paused owner, Magpie profile mismatch, read-only/disjoint paths, earlier FIFO
+reservations alone, already-worktree runs, non-Git or linked-worktree targets, subdirectory cwd,
+and source-detectable absolute, escaping, or symlink-escaping write paths stay on the ordinary
+queue/lock path. Explicit GeminiDock OS-lock acquisition happens after an automatic promotion, not
+before it, and an already accepted queued run is not discarded because its config was later
+disabled. Continue rework keeps the promoted worktree; fresh rework starts from the original task
+request and re-evaluates promotion.
+
 ## Worktree setup and ports
 
 Automatic setup is opt-in per task with `setup: true`, and only for a newly created `worktree`:
@@ -229,7 +262,8 @@ acceptance stay with the parent. A blocked target id is rejected with a `WorkerF
 
 - The caller resolves the target project path before workspace resolution; the owner scope never
   changes.
-- Two tasks whose actual target paths collide still serialize on overlapping `writePaths`.
+- Two tasks whose actual target paths collide serialize on overlapping `writePaths` unless the
+  automatic cross-session fallback above gives an eligible writer its own worktree.
 - A read-only report may cross projects. For a write task, the commit and content must be
   verifiable in the target repository; a commit from a completely unrelated repository cannot be
   used directly as the target baseline. Cross-project dependencies need an explicit accepted

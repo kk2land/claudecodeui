@@ -42,8 +42,11 @@ before submitting.
   sample first, owned by one writer; others work in parallel against the sample/fixture. Do not
   always create a separate contract task.
 - Tasks with overlapping `writePaths`, the same file, or shared build/temp/DB must serialize or be
-  split into disjoint ranges. Serialize with `dependsOn` after the previous acceptance; do not
-  assume a runtime lock.
+  split into disjoint ranges. Dispatch may auto-isolate an eligible cross-session root writer (in a
+  task graph only independent tasks with no upstream or downstream links), but same-session/mixed/
+  unsupported overlaps still serialize; downstream handoff stays on the existing path. Do not rely
+  on automatic promotion instead of ordering with `dependsOn` where shared inputs or artifacts
+  require it.
 - Read-only review depends on a fixed diff/artifact version; tests depend on their required inputs,
   not full integration. Independent items run in parallel.
 - Acceptance releases downstream work. `rework` (from `review` or `accepted`) and `abandon`
