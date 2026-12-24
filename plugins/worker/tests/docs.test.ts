@@ -275,6 +275,7 @@ test('GeminiDock docs cover capability, global lock, CLI, routing, and silent re
     assert.match(pluginDocs, /`@geminidock`/);
     assert.match(pluginDocs, /geminidock --dir/);
     assert.match(pluginDocs, /--brief/);
+    assert.match(pluginDocs, /--allow-folder-menu/);
     assert.match(pluginDocs, /--conv-id/);
     assert.match(pluginDocs, /--model/);
     assert.match(pluginDocs, /--timeout/);

@@ -31,8 +31,9 @@ text in settings. Cross-engine role routing skips a busy GeminiDock slot, while 
 type/config selections and resumes stay queued; the OS file lock is independent of `HOME` and
 queue waiting does not consume execution timeout.
 
-Each run invokes the native runner with `--dir <cwd> --brief <prompt.md path> [--model <model>]
---timeout <minutes>`. When a config has no hard timeout (`null`), the CLI receives a 10-year
+Each run invokes the native runner with `--dir <cwd> --brief <prompt.md path> --allow-folder-menu
+[--model <model>] --timeout <minutes>`. The valueless `--allow-folder-menu` flag is passed exactly
+once on both new runs and resumes. When a config has no hard timeout (`null`), the CLI receives a 10-year
 timeout instead of waiting forever. The result is read from
 `.gemini-task/<task_id>/result.md`, `conv_id` supports resume, and cancellation, timeout, logs,
 and plugin worktrees follow the normal Worker lifecycle.

@@ -68,6 +68,7 @@ export function prepareGeminiDock(input: GeminiDockPrepareInput): NativeLaunch {
     projectDirectory,
     "--brief",
     briefPath,
+    "--allow-folder-menu",
   ];
   if (convId) argv.push("--conv-id", convId);
   const model = input.run.model?.trim();

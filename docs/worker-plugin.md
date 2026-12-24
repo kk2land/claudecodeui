@@ -851,12 +851,13 @@ Codex Magpie（`codex-magpie`）：
 GeminiDock（`geminidock`，仅启动能力启用时；CLI 不输出 JSON 事件流）：
 
 ```sh
-geminidock --dir <实际 cwd> --brief <run 目录>/prompt.md \
+geminidock --dir <实际 cwd> --brief <run 目录>/prompt.md --allow-folder-menu \
   [--conv-id <已核实会话 ID>] [--model <模型>] --timeout <分钟>
 ```
 
 - 新建和续接都把提示词写入该 run 的 `prompt.md` 并作为 `--brief`；`--dir` 始终为实际 cwd。模型省略时
-  沿用 Gemini.app 当前模型。`--timeout` 由硬超时秒数除以 60 换算为分钟；未设硬超时（`null`）时传
+  沿用 Gemini.app 当前模型。`--allow-folder-menu` 是无值开关，新建和续接都固定传一次。`--timeout` 由
+  硬超时秒数除以 60 换算为分钟；未设硬超时（`null`）时传
   `5256000` 分钟（约 10 年）以满足 CLI 的正超时要求，而不是真正无限等待。
 - 每次运行设置独立的 `GEMINI_APP_RUN_STATE_DIR=<run 目录>/geminidock-state`。上游在
   `tasks/<task_id>-<pid>.json` 写状态，并在当前项目 `.gemini-task/<task_id>/result.md` 写结果；插件读取
