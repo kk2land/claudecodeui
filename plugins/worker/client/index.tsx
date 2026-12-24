@@ -1484,7 +1484,7 @@ function WorkerPanel({ host }: { host: WorkerHost }) {
                     .filter((config) => config.enabled)
                     .map((config) =>
                       config.type === "geminidock"
-                        ? config.name + " 全局 1"
+                        ? config.name + " 全局 " + config.concurrency
                         : config.name + " " + config.concurrency,
                     )
                     .join(" / ") || "无启用配置"

@@ -289,6 +289,16 @@ test('GeminiDock docs cover capability, global lock, CLI, routing, and silent re
     assert.match(pluginDocs, /墙钟时间提醒/);
     assert.match(pluginDocs, /仅将 GeminiDock 配置/);
     assert.match(pluginDocs, /历史运行仍可查看/);
+    assert.match(pluginDocs, /`concurrency` 是可在设置页编辑的正整数/);
+    assert.match(pluginDocs, /新增或切换为 GeminiDock 时默认为 1/);
+    assert.match(pluginDocs, /各实例[\s\S]*建议设置一致/);
+    assert.match(pluginDocs, /降低上限不会[\s\S]*打断已运行任务/);
+    assert.doesNotMatch(pluginDocs, /`concurrency` 固定为 1/);
+    assert.doesNotMatch(pluginDocs, /GeminiDock 固定 1/);
+    assert.doesNotMatch(pluginDocs, /全局单槽/);
+    const pluginReadme = read('plugins/worker/README.md');
+    assert.match(pluginReadme, /defaults to \*\*1\*\* when added or switched/);
+    assert.doesNotMatch(pluginReadme, /concurrency is fixed at/i);
 });
 
 test('budget: core skill stays within the 850 o200k_base token ceiling', (t) => {

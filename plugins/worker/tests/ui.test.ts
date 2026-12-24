@@ -2170,6 +2170,30 @@ async function openSettings(mounted: Mounted) {
   );
 }
 
+test("DOM: wheel blurs focused concurrency without changing its value or blocking scroll", async () => {
+  const mounted = await mountPlugin();
+  try {
+    await openSettings(mounted);
+    configCards(mounted.container)[0]!.querySelector("summary")!.click();
+    const input = byLabel(mounted.container, "配置 1 并发") as HTMLInputElement;
+    input.focus();
+    await typeInto(input, "5");
+    assert.ok(input.ownerDocument.activeElement === input);
+
+    const wheel = new mounted.dom.window.WheelEvent("wheel", {
+      bubbles: true,
+      cancelable: true,
+      deltaY: 100,
+    });
+    input.dispatchEvent(wheel);
+    assert.ok(input.ownerDocument.activeElement !== input);
+    assert.equal(input.value, "5");
+    assert.equal(wheel.defaultPrevented, false);
+  } finally {
+    mounted.unmount();
+  }
+});
+
 test("DOM: configs can be added, cloned with hidden Codex values, deleted before save and saved whole", async () => {
   const mounted = await mountPlugin();
   try {
@@ -2418,13 +2442,9 @@ test("DOM: GeminiDock config is enabled by capability and saves only supported f
       "配置 4 模型",
     ) as HTMLInputElement;
     assert.equal(name.value, "geminidock#1");
-    assert.equal(concurrency?.tagName, "SPAN");
-    assert.equal(textOf(concurrency).trim(), "1");
-    assert.equal(
-      mounted.container.querySelector('input[aria-label="配置 4 并发"]'),
-      null,
-      "GeminiDock concurrency is fixed text, not an input",
-    );
+    assert.equal(concurrency?.tagName, "INPUT");
+    assert.equal((concurrency as HTMLInputElement).value, "1");
+    assert.ok(textOf(mounted.container).includes("建议各实例设置一致"));
     assert.equal(model.tagName, "INPUT");
     assert.equal(model.type, "text");
     assert.equal(byLabel(mounted.container, "配置 4 reasoning"), null);
@@ -2471,43 +2491,90 @@ test("DOM: GeminiDock config is enabled by capability and saves only supported f
   }
 });
 
-test("DOM: GeminiDock rejects a non-1 concurrency instead of saving it", async () => {
-  const invalid = {
+test("DOM: GeminiDock saves concurrency 2 and echoes it in settings and overview footer", async () => {
+  const existing = geminidockConfig({
     id: "geminidock-default",
     name: "GeminiDock default",
-    type: "geminidock",
-    enabled: true,
-    roles: [],
     concurrency: 2,
-    hardTimeoutSeconds: 600,
-    model: null,
-    effort: null,
-  };
+  });
   const mounted = await mountPlugin({
     state: () =>
       snapshot({
         settings: {
           ...snapshot().settings,
           geminidockEnabled: true,
-          configs: [invalid],
-          defaultConfigId: invalid.id,
+          configs: [...configDefaults(), existing],
+          defaultConfigId: "agy-default",
         },
       }),
   });
   try {
     await openSettings(mounted);
-    const concurrency = byLabel(mounted.container, "配置 1 并发");
-    assert.equal(concurrency?.tagName, "SPAN");
-    assert.equal(textOf(concurrency).trim(), "1");
-    assert.equal(
-      mounted.container.querySelector('input[aria-label="配置 1 并发"]'),
-      null,
-    );
+    assert.ok(textOf(mounted.container).includes("GeminiDock 全局并发上限为 2"));
+    const concurrency = byLabel(mounted.container, "配置 4 并发");
+    assert.equal(concurrency?.tagName, "INPUT");
+    assert.equal((concurrency as HTMLInputElement).value, "2");
+    assert.ok(textOf(mounted.container).includes("全局并发 2"));
+    assert.equal(button(mounted.container, "保存设置").disabled, false);
+    button(mounted.container, "保存设置").click();
     await waitFor(
-      () => textOf(mounted.container).includes("GeminiDock 全局并发固定为 1。"),
-      "GeminiDock 并发校验",
+      () => callsTo(mounted, "/settings").length === 1,
+      "保存 GeminiDock 并发 2",
     );
-    assert.equal(button(mounted.container, "保存设置").disabled, true);
+    const body = callsTo(mounted, "/settings")[0]!.body as {
+      configs: Array<Record<string, unknown>>;
+    };
+    const saved = body.configs.find((item) => item.type === "geminidock")!;
+    assert.equal(saved.concurrency, 2);
+    button(mounted.container, "返回列表").click();
+    await waitFor(
+      () =>
+        textOf(
+          mounted.container.querySelector<HTMLElement>(
+            ".worker-list-view .worker-footer",
+          )!,
+        ).includes("GeminiDock default 全局 2"),
+      "概览页脚显示 GeminiDock 真实全局并发",
+    );
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test("DOM: GeminiDock rejects non-positive or non-integer concurrency", async () => {
+  const existing = geminidockConfig({
+    id: "geminidock-default",
+    name: "GeminiDock default",
+    concurrency: 1,
+  });
+  const mounted = await mountPlugin({
+    state: () =>
+      snapshot({
+        settings: {
+          ...snapshot().settings,
+          geminidockEnabled: true,
+          configs: [...configDefaults(), existing],
+          defaultConfigId: "agy-default",
+        },
+      }),
+  });
+  try {
+    await openSettings(mounted);
+    const concurrency = byLabel(
+      mounted.container,
+      "配置 4 并发",
+    ) as HTMLInputElement;
+    assert.equal(concurrency.tagName, "INPUT");
+    assert.equal(concurrency.value, "1");
+    for (const invalid of ["0", "-1", "1.5"]) {
+      await typeInto(concurrency, invalid);
+      await waitFor(
+        () => textOf(mounted.container).includes("并发必须是大于 0 的整数。"),
+        "GeminiDock 非法并发提示 " + invalid,
+      );
+      assert.equal(button(mounted.container, "保存设置").disabled, true);
+    }
+    assert.equal(callsTo(mounted, "/settings").length, 0);
   } finally {
     mounted.unmount();
   }
@@ -2632,8 +2699,8 @@ test("DOM: switching another config to GeminiDock is allowed only while none exi
       "切换到 GeminiDock 引擎",
     );
     const concurrency = byLabel(mounted.container, "配置 1 并发");
-    assert.equal(concurrency?.tagName, "SPAN");
-    assert.equal(textOf(concurrency).trim(), "1");
+    assert.equal(concurrency?.tagName, "INPUT");
+    assert.equal((concurrency as HTMLInputElement).value, "1");
     assert.equal(
       (byLabel(mounted.container, "新增 GeminiDock 配置") as HTMLButtonElement)
         .disabled,

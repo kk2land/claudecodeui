@@ -646,8 +646,9 @@ export type WorkerCodexSettings = {
  * is `[]`, `concurrency` is 1, `defaults` is null model/effort, and `codex` is empty env/args.
  * `defaultWorkerType` projects the type of `defaultConfigId`. Writers must update `configs`.
  *
- * Concurrency applies per `(parentSessionId, projectId, configId)` key. The first soft reminder
- * defaults to 600 seconds / 20 steps, followed by timed reviews every `softReminderSeconds`.
+ * Concurrency applies per `(parentSessionId, projectId, configId)` key, except GeminiDock which
+ * applies its config's limit to the total occupancy of the same macOS user across projects and
+ * instances. The first soft reminder defaults to 600 seconds / 20 steps, followed by timed reviews every `softReminderSeconds`.
  * Each config defaults to a 600-second hard timeout; explicit per-run timeouts override it.
  *
  * A config's `enabled` gates both newly accepted starts and newly accepted resumes; a run that

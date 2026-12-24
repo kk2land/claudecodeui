@@ -528,13 +528,15 @@ GeminiDock 默认关闭，仅在 macOS 上配合 Gemini.app 和可用的 `gemini
 能力启用后，设置页可添加一个 `type: "geminidock"` 配置，可设名称、自由文本模型、角色、默认配置、启停和
 硬超时；模型留空沿用 Gemini.app 当前模型，不支持 effort、provider、API key，也不能带 `codex`/`agy`
 配置对象。整份设置文档最多保留一个 GeminiDock 配置（启用或停用都计数）；已存在时新增、复制或把其他配置
-切换为 GeminiDock 都会被拒绝，删除后才能重建。GeminiDock 的 `concurrency` 固定为 1。
+切换为 GeminiDock 都会被拒绝，删除后才能重建。GeminiDock 的 `concurrency` 是可在设置页编辑的正整数，
+新增或切换为 GeminiDock 时默认为 1，非法值会被拒绝保存。
 
-GeminiDock 的并发是同一 macOS 用户跨配置、项目、父会话和 CloudCLI 实例的全局单槽：派发前通过继承给
-guardian 的 `lockf` OS 文件锁串行，锁文件为 macOS `DARWIN_USER_TEMP_DIR` 下的
-`cloudcli-geminidock-worker.lock`（解析失败时回退系统临时目录）。自动角色路由在启动选择时先检查槽位，
-空闲才预留锁，槽忙碌则跳过并尝试后续匹配配置；显式 `type`/`configId` 请求和续接不预占锁，仍按 FIFO
-排队；若发生自动 worktree 提升，则在提升之后、实际派发前获取 OS 锁，队列等待不占运行硬超时。能力关闭时
+GeminiDock 的全局并发按本配置的上限判断同一 macOS 用户跨项目、父会话和 CloudCLI 实例的总占用（各实例
+建议设置一致），派发前通过继承给 guardian 的编号 `lockf` OS 文件锁占位，锁文件为 macOS
+`DARWIN_USER_TEMP_DIR` 下的 `cloudcli-geminidock-worker.lock`（解析失败时回退系统临时目录）。降低上限不会
+打断已运行任务。自动角色路由在启动选择时先检查全局占用是否达到上限，未满才预留锁，满载则跳过并尝试后续
+匹配配置；显式 `type`/`configId` 请求和续接不预占锁，仍按 FIFO 排队；若发生自动 worktree 提升，则在
+提升之后、实际派发前获取 OS 锁，队列等待不占运行硬超时。能力关闭时
 仅将 GeminiDock 配置从设置投影隐藏，保存其他设置不会删除库中原行和已保存默认配置，历史运行仍可查看；
 关闭期间新建、续接和已排队 GeminiDock 运行都不会派发，重新启用后配置恢复显示。配置自身停用只阻止之后
 的新建/续接，已接受（含已排队）的运行继续。`worker_context` 的
@@ -686,10 +688,10 @@ Codex `env` 在每次原生 start/resume 时合并到继承环境之上，同名
 只在已启用的配置中路由，显式 `type` 先收窄候选，提供了 `taskRole` 时按 `configs` 列表顺序取第一个仍有
 并发空位的角色匹配配置，前一匹配项满载时顺延到后续匹配项（未受显式 type 或原生选项锁定时可跨引擎）；
 全部匹配项满载则在第一个匹配项排队，不占用不含该角色的配置，只有匹配项都因 AGY 额度不可用时才沿用
-后续候选回退。自动角色路由（未受显式 `configId`/`type` 或原生模型选项锁定）遇到 GeminiDock 全局槽正在
-使用，或本服务已预留/正在准备 GeminiDock 锁时，会跳过该匹配项并尝试后续匹配配置；后续也没有可用匹配时
+后续候选回退。自动角色路由（未受显式 `configId`/`type` 或原生模型选项锁定）遇到 GeminiDock 全局占用已达
+上限，或本服务已预留/正在准备 GeminiDock 锁位时，会跳过该匹配项并尝试后续匹配配置；后续也没有可用匹配时
 仍按首个匹配项排队。显式 `type`/`configId` 和新任务的原生选项不会跨引擎跳过，GeminiDock 请求按 FIFO
-排队，并在自动 worktree 提升之后、实际派发前获取全局锁。无角色匹配或未提供 `taskRole` 时回退到类型
+排队，并在自动 worktree 提升之后、实际派发前获取全局锁位。无角色匹配或未提供 `taskRole` 时回退到类型
 候选中的默认配置，不在候选中则取首个配置。
 并发空位按 `(parentSessionId, projectId, configId)` 计算，只统计占用中的运行和仍在准备 workspace 的
 同键受理，不把已排队或额度冷却中的任务当作占额。`worker_start`
@@ -745,7 +747,8 @@ provider 会折叠进完整模型 ID，并按大小写不敏感的前缀去重�
 
 ## 并发、排队与去重
 
-并发键为 `(parentSessionId, projectId, configId)`，每个配置默认 3（GeminiDock 固定 1），各自独立计数。
+并发键为 `(parentSessionId, projectId, configId)`，每个配置默认 3、各自独立计数；GeminiDock 默认 1，
+按本配置上限统计同一 macOS 用户跨项目与实例的总占用。
 应用会话 ID 已隐含 provider 隔离，父会话、项目与各个配置的额度仍相互独立。`starting`、
 `running`、`stopping`、`unknown` 都占用额度；超额请求按 FIFO 排队。同一原生会话只允许一个调用。
 start/resume 都要求调用方提供 `requestId` 作为幂等键；相同操作与载荷的重复键返回原 worker/run，不会再次

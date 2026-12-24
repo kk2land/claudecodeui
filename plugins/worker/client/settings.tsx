@@ -748,15 +748,10 @@ export function SettingsView({
       : geminidockCount > 1
         ? "只能保留一个 GeminiDock 配置。"
         : draft.configs.some(
-              (config) =>
-                config.type === "geminidock" && config.concurrency !== 1,
-            )
-          ? "GeminiDock 全局并发固定为 1。"
-          : draft.configs.some(
-                (config) =>
-                  !Number.isSafeInteger(config.concurrency) || config.concurrency < 1,
-              )
-            ? "并发必须是大于 0 的整数。"
+            (config) =>
+              !Number.isSafeInteger(config.concurrency) || config.concurrency < 1,
+          )
+          ? "并发必须是大于 0 的整数。"
             : draft.configs.some(
                   (config) => config.hardTimeoutSeconds !== null &&
                     (!Number.isSafeInteger(config.hardTimeoutSeconds) || config.hardTimeoutSeconds < 1),
@@ -920,7 +915,7 @@ export function SettingsView({
             type: config.type,
             enabled: config.enabled,
             roles: [...config.roles],
-            concurrency: 1,
+            concurrency: config.concurrency,
             hardTimeoutSeconds: config.hardTimeoutSeconds,
             model: config.model?.trim() || null,
             effort: null,
@@ -1238,7 +1233,7 @@ export function SettingsView({
                   </span>
                   <span>
                     {config.type === "geminidock"
-                      ? "全局并发 1"
+                      ? "全局并发 " + config.concurrency
                       : "并发 " + config.concurrency}
                   </span>
                   <span>硬超时 {config.hardTimeoutSeconds === null ? "不限时" : `${config.hardTimeoutSeconds} 秒`}</span>
@@ -1301,30 +1296,22 @@ export function SettingsView({
                 </label>
                 <label>
                   并发
-                  {config.type === "geminidock" ? (
-                    <span
-                      className="worker-concurrency-fixed"
-                      aria-label={"配置 " + position + " 并发"}
-                    >
-                      1
-                    </span>
-                  ) : (
-                    <input
-                      type="number"
-                      min="1"
-                      step="1"
-                      aria-label={"配置 " + position + " 并发"}
-                      value={String(config.concurrency)}
-                      onChange={(event) =>
-                        update(config.id, {
-                          concurrency: Number(event.target.value),
-                        })
-                      }
-                    />
-                  )}
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    aria-label={"配置 " + position + " 并发"}
+                    value={String(config.concurrency)}
+                    onWheel={(event) => event.currentTarget.blur()}
+                    onChange={(event) =>
+                      update(config.id, {
+                        concurrency: Number(event.target.value),
+                      })
+                    }
+                  />
                   {config.type === "geminidock" ? (
                     <small>
-                      同一 macOS 用户全局并发固定为 1，跨配置、项目与实例共享；等待队列不计入执行超时。
+                      默认 1。上限按本配置计算同一 macOS 用户跨项目、跨实例的总占用（不限于当前配置），建议各实例设置一致；降低上限不打断已运行任务，等待队列不计入执行超时。
                     </small>
                   ) : null}
                 </label>
@@ -1926,7 +1913,7 @@ export function SettingsView({
         <footer className="worker-settings-footer">
           <p>
             {settings.geminidockEnabled
-              ? "GeminiDock 使用同一 macOS 用户全局并发 1；其余配置的并发按 (父会话, 项目, 配置) 独立计算。"
+              ? `GeminiDock 全局并发上限为 ${settings.configs.find((config) => config.type === "geminidock")?.concurrency ?? 1}，按同一 macOS 用户跨项目与实例的总占用计算（各实例建议设一致）；其余配置的并发按 (父会话, 项目, 配置) 独立计算。`
               : "每个配置的并发按 (父会话, 项目, 配置) 独立计算；"}
             启动中、运行中、停止中和状态未知的 run 都占用额度，超过额度按 FIFO 排队。
             角色只影响新任务选择哪个配置，按列表顺序取第一个命中项；

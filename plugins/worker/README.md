@@ -20,16 +20,18 @@ Other engines remain available, and GeminiDock never falls back to another engin
 
 After setting or changing these variables, restart the CloudCLI service. In **Worker settings**,
 add a **GeminiDock** config and optionally set its name, default model, task roles, default-config
-selection, enabled state, and hard timeout. The model is a free-form CLI model name; leaving it
-blank uses the model currently selected in Gemini.app. GeminiDock does not expose reasoning
-effort, provider, or API-key controls.
+selection, enabled state, concurrency, and hard timeout. The model is a free-form CLI model name;
+leaving it blank uses the model currently selected in Gemini.app. GeminiDock does not expose
+reasoning effort, provider, or API-key controls.
 
 Only one GeminiDock config may exist per settings document (enabled or disabled); add, copy, and
-engine switch are blocked until it is deleted. GeminiDock concurrency is fixed at **1** for the
-same macOS user across all configs, projects, and CloudCLI instances and appears as fixed plain
-text in settings. Cross-engine role routing skips a busy GeminiDock slot, while explicit
-type/config selections and resumes stay queued; the OS file lock is independent of `HOME` and
-queue waiting does not consume execution timeout.
+engine switch are blocked until it is deleted. GeminiDock `concurrency` is an editable positive
+integer that defaults to **1** when added or switched. Each instance judges the total occupancy
+of the same macOS user across all projects and CloudCLI instances against its own configured
+limit, so set the same value on every instance. Lowering the limit does not interrupt running
+tasks. Cross-engine role routing skips a busy GeminiDock limit, while explicit type/config
+selections and resumes stay queued; the OS file locks are independent of `HOME` and queue waiting
+does not consume execution timeout.
 
 Each run invokes the native runner with `--dir <cwd> --brief <prompt.md path> --allow-folder-menu
 [--model <model>] --timeout <minutes>`. The valueless `--allow-folder-menu` flag is passed exactly

@@ -411,6 +411,8 @@ export class WorkerService {
   private geminidockLockDirectoryValue: string | null = null;
   /** Open lock-file descriptors acquired for runs that have not yet handed them to a guardian. */
   private readonly geminidockLocks = new Map<string, number>();
+  /** Slot indexes held for locally tracked GeminiDock runs; keeps unknown runs from double-counting. */
+  private readonly geminidockRunSlots = new Map<string, number>();
   private geminidockRetryTimer: NodeJS.Timeout | null = null;
   private closing = false;
   private recovering = false;
@@ -1152,11 +1154,6 @@ export class WorkerService {
       if (this.geminidockStartupError) throw this.geminidockStartupError;
       if (!this.geminidockEnabled)
         throw new WorkerFailure("WORKER_TYPE_DISABLED", "GeminiDock Worker 未启用");
-      if (config.concurrency !== 1)
-        throw new WorkerFailure(
-          "INVALID_SETTINGS",
-          "geminidock 配置的 concurrency 固定为 1",
-        );
       if (effort !== null)
         throw new WorkerFailure(
           "INVALID_SETTINGS",
@@ -1423,7 +1420,7 @@ export class WorkerService {
     // Resolve the target checkout before creating any row: a bad local project id, a blocked
     // target, or a conflicting actual path fails the request instead of leaving a placeholder.
     const targetProjectPath = this.resolveProjectPath(owner, input.workspace);
-    const { config, plan, geminidockLockFd } = this.resolveStartConfig(
+    const { config, plan, geminidockLock } = this.resolveStartConfig(
       input,
       settings,
       owner,
@@ -1453,14 +1450,16 @@ export class WorkerService {
         this.nativeEnvironment(type, config),
       );
     } catch (error) {
-      if (geminidockLockFd !== undefined)
-        this.closeGeminidockLock(geminidockLockFd);
+      if (geminidockLock)
+        this.closeGeminidockLock(geminidockLock.fd);
       throw error;
     }
     const id = randomUUID();
     const runId = randomUUID();
-    if (geminidockLockFd !== undefined)
-      this.geminidockLocks.set(runId, geminidockLockFd);
+    if (geminidockLock) {
+      this.geminidockLocks.set(runId, geminidockLock.fd);
+      this.geminidockRunSlots.set(runId, geminidockLock.slot);
+    }
     const createdAt = new Date(this.now()).toISOString();
     const placeholderWorkspace: WorkerWorkspace = {
       mode: input.workspace.mode,
@@ -1534,6 +1533,7 @@ export class WorkerService {
         if (binding) this.associateTaskRun(binding, runId, id, worker.configId);
       });
     } catch (error) {
+      this.geminidockRunSlots.delete(runId);
       this.releaseGeminidockLock(runId);
       throw error;
     }
@@ -1960,11 +1960,10 @@ export class WorkerService {
    * Role matches are the eligible prefix. One pass spends this owner's synchronous
    * `(parentSessionId, projectId, configId)` capacity snapshot only on runnable matches, spilling
    * across matching engines when the request is not type- or native-locked. A matching GeminiDock
-   * config whose fixed global slot is busy (including any same-service busy or pending-admission
-   * GeminiDock run under another config) is skipped in the same pass. If every runnable match is
-   * full, the first one keeps the existing FIFO queue rather than moving the task to a config that
-   * does not list the role; only when no match is runnable does the pre-existing non-matching
-   * fallback apply.
+   * config whose global occupancy has reached its configured limit is skipped in the same pass.
+   * If every runnable match is full, the first one keeps the existing FIFO queue rather than
+   * moving the task to a config that does not list the role; only when no match is runnable does
+   * the pre-existing non-matching fallback apply.
    */
   private resolveStartConfig(
     input: WorkerStartInput,
@@ -1973,7 +1972,7 @@ export class WorkerService {
   ): {
     config: WorkerConfig;
     plan: AgyStartPlan | null;
-    geminidockLockFd?: number;
+    geminidockLock?: { fd: number; slot: number };
   } {
     const configs = settings.configs;
     if (input.configId !== undefined) {
@@ -2053,20 +2052,9 @@ export class WorkerService {
         lockedType === null
       ) {
         if (geminidockBusy === null) {
-          geminidockBusy =
-            this.geminidockLocks.size > 0 ||
-            this.store.activeWorkers().some(
-              (worker) =>
-                worker.type === "geminidock" &&
-                worker.latestRun !== null &&
-                (OCCUPYING.includes(worker.latestRun.status) ||
-                  this.pendingAdmissions.has(worker.latestRun.id)),
-            );
-          if (!geminidockBusy) {
-            const lock = this.acquireGeminidockLock();
-            if (lock === "busy") geminidockBusy = true;
-            else return { config, plan, geminidockLockFd: lock };
-          }
+          const lock = this.acquireGeminidockLock(config.concurrency);
+          if (lock === "busy") geminidockBusy = true;
+          else return { config, plan, geminidockLock: lock };
         }
         if (geminidockBusy) {
           queueTarget ??= { config, plan };
@@ -2499,21 +2487,24 @@ export class WorkerService {
         if (worker.type === "pi") delete selected.nativeProtocol;
         if (worker.type === "geminidock") {
           if (!this.geminidockLocks.has(selected.id)) {
-            let lockFd: number | "busy";
+            let lock: { fd: number; slot: number } | "busy";
             try {
-              lockFd = this.acquireGeminidockLock();
+              lock = this.acquireGeminidockLock(
+                configs.get(worker.configId)?.concurrency ?? 1,
+              );
             } catch (error) {
               this.finishAdmissionFailure(selected, error);
               continue;
             }
-            if (lockFd === "busy") {
-              // Another GeminiDock run (any config/project/instance) holds the OS lock. Keep this
-              // run queued and retry before starting; the queue wait stays outside its timeout.
+            if (lock === "busy") {
+              // GeminiDock global occupancy already reached the configured limit. Keep this run
+              // queued and retry before starting; the queue wait stays outside its timeout.
               skipped.add(selected.id);
               this.scheduleGeminidockRetry();
               continue;
             }
-            this.geminidockLocks.set(selected.id, lockFd);
+            this.geminidockLocks.set(selected.id, lock.fd);
+            this.geminidockRunSlots.set(selected.id, lock.slot);
           }
           const latest = this.store.run(selected.id);
           if (
@@ -2696,19 +2687,72 @@ export class WorkerService {
   }
 
   /**
-   * Acquires the macOS per-user GeminiDock worker lock on an inherited descriptor. `lockf` takes
-   * the BSD flock on fd 3 and exits; the lock remains held on the open file description shared
-   * with this process until every copy is closed. Returns "busy" (lockf exit 75) without waiting.
+   * Scans numbered slots once in ascending order, keeping the first free fd reserved while counting
+   * later busy slots. Returns that reservation when occupancy (busy slots plus locally untracked
+   * occupying runs, including `unknown` ones with no fd) is below `limit`; otherwise releases it.
+   * Slot 0 keeps the original lock file name and guardian fd 3 inheritance.
    */
-  private acquireGeminidockLock(): number | "busy" {
-    let fd: number | null = null;
-    let acquired = false;
+  private acquireGeminidockLock(
+    limit: number,
+  ): { fd: number; slot: number } | "busy" {
+    let reservation: { fd: number; slot: number } | null = null;
     try {
       const directory = this.geminidockLockDirectory();
       fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-      const lockPath = path.join(directory, "cloudcli-geminidock-worker.lock");
-      const lockFd = fs.openSync(lockPath, "a", 0o600);
-      fd = lockFd;
+      const slots = new Set<number>([0]);
+      for (const name of fs.readdirSync(directory)) {
+        const match = /^cloudcli-geminidock-worker(?:-(\d+))?\.lock$/.exec(name);
+        if (match) {
+          const slot = match[1] ? Number(match[1]) : 0;
+          if (Number.isSafeInteger(slot)) slots.add(slot);
+        }
+      }
+      const ordered = [...slots].sort((a, b) => a - b);
+      const busySlots = new Set<number>();
+      for (const slot of ordered) {
+        const fd = this.tryGeminidockSlot(directory, slot);
+        if (fd === "busy") busySlots.add(slot);
+        else if (!reservation) reservation = { fd, slot };
+        else this.closeGeminidockLock(fd);
+      }
+      const countedSlots = new Set<number>();
+      let untracked = 0;
+      for (const run of this.store.occupyingRuns()) {
+        if (this.store.worker(run.workerId)?.type !== "geminidock") continue;
+        const slot = this.geminidockRunSlots.get(run.id);
+        if (slot !== undefined && busySlots.has(slot) && !countedSlots.has(slot))
+          countedSlots.add(slot);
+        else untracked++;
+      }
+      if (!reservation && busySlots.size + untracked < limit) {
+        const slot = ordered[ordered.length - 1]! + 1;
+        const fd = this.tryGeminidockSlot(directory, slot);
+        if (fd !== "busy") reservation = { fd, slot };
+      }
+      if (reservation && busySlots.size + untracked < limit) return reservation;
+      if (reservation) this.closeGeminidockLock(reservation.fd);
+      return "busy";
+    } catch (error) {
+      if (reservation) this.closeGeminidockLock(reservation.fd);
+      if (error instanceof WorkerFailure) throw error;
+      throw new WorkerFailure(
+        "GEMINIDOCK_LOCK_FAILED",
+        "GeminiDock 全局锁获取失败：" +
+          (error instanceof Error ? error.message : String(error)),
+      );
+    }
+  }
+
+  private tryGeminidockSlot(directory: string, slot: number): number | "busy" {
+    const lockPath = path.join(
+      directory,
+      slot === 0
+        ? "cloudcli-geminidock-worker.lock"
+        : `cloudcli-geminidock-worker-${slot}.lock`,
+    );
+    const lockFd = fs.openSync(lockPath, "a", 0o600);
+    let acquired = false;
+    try {
       const result = spawnSync(
         "/usr/bin/lockf",
         ["-t", "0", "3"],
@@ -2726,15 +2770,8 @@ export class WorkerService {
           (result.status ?? `signal ${result.signal}`) +
           "）",
       );
-    } catch (error) {
-      if (error instanceof WorkerFailure) throw error;
-      throw new WorkerFailure(
-        "GEMINIDOCK_LOCK_FAILED",
-        "GeminiDock 全局锁获取失败：" +
-          (error instanceof Error ? error.message : String(error)),
-      );
     } finally {
-      if (fd !== null && !acquired) this.closeGeminidockLock(fd);
+      if (!acquired) this.closeGeminidockLock(lockFd);
     }
   }
 
@@ -4279,6 +4316,7 @@ export class WorkerService {
     run.progress.phase = status;
     run.progress.currentTool = null;
     this.store.saveRun(run, newAgySessionId);
+    if (status !== "unknown") this.geminidockRunSlots.delete(runId);
     // Settle a rate-limit cooldown before dispatch can release the next queued item.
     if (worker.type === "agy" && status === "failed")
       this.registerAgyCooldown(
@@ -4382,6 +4420,7 @@ export class WorkerService {
   }
 
   private finishAdmissionFailure(run: WorkerRun, failure: unknown): void {
+    this.geminidockRunSlots.delete(run.id);
     this.releaseGeminidockLock(run.id);
     const current = this.store.run(run.id);
     if (!current || TERMINAL.includes(current.status)) return;
@@ -5596,6 +5635,7 @@ export class WorkerService {
       message: "排队中的运行已取消",
     },
   ): void {
+    this.geminidockRunSlots.delete(run.id);
     this.releaseGeminidockLock(run.id);
     const worker = this.store.worker(run.workerId);
     run.status = "cancelled";
@@ -6202,6 +6242,7 @@ export class WorkerService {
     }
     for (const runId of [...this.geminidockLocks.keys()])
       this.releaseGeminidockLock(runId);
+    this.geminidockRunSlots.clear();
     clearInterval(this.reminderTimer);
     clearInterval(this.retentionTimer);
     if (this.nativeRetentionTimer) {

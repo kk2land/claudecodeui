@@ -226,13 +226,21 @@ function readSpec(
 }
 
 function probeLock(lockDir: string) {
+  return probeSlotLock(lockDir, 0);
+}
+
+function probeSlotLock(lockDir: string, slot: number) {
+  const name =
+    slot === 0
+      ? "cloudcli-geminidock-worker.lock"
+      : `cloudcli-geminidock-worker-${slot}.lock`;
   return spawnSync(
     "/usr/bin/lockf",
     [
       "-k",
       "-t",
       "0",
-      path.join(lockDir, "cloudcli-geminidock-worker.lock"),
+      path.join(lockDir, name),
       "/usr/bin/true",
     ],
     { encoding: "utf8" },
@@ -777,7 +785,8 @@ test("geminidock rejects unsupported config fields and start selections", async 
   const h = createHarness(t, "worker-geminidock-config-");
   const base = h.service.settings();
   const invalidConfigs: Array<[string, Record<string, unknown>]> = [
-    ["concurrency", { ...geminidockConfig(), concurrency: 2 }],
+    ["concurrency", { ...geminidockConfig(), concurrency: 0 }],
+    ["fractional concurrency", { ...geminidockConfig(), concurrency: 1.5 }],
     ["effort", { ...geminidockConfig(), effort: "low" }],
     ["provider", { ...geminidockConfig(), provider: "openai" }],
     ["apiKey", { ...geminidockConfig(), apiKey: "secret" }],
@@ -805,6 +814,18 @@ test("geminidock rejects unsupported config fields and start selections", async 
     h.service.settings().configs.some((item) => item.type === "geminidock"),
     false,
   );
+  const savedTwo = addGeminidock(h.service, { concurrency: 2 });
+  assert.equal(
+    h.service.settings().configs.find((item) => item.id === savedTwo.id)
+      ?.concurrency,
+    2,
+  );
+  h.service.updateSettings({
+    configs: h.service
+      .settings()
+      .configs.filter((item) => item.id !== savedTwo.id),
+    defaultConfigId: base.defaultConfigId,
+  });
   addGeminidock(h.service);
   await assert.rejects(
     h.service.start(
@@ -1884,4 +1905,256 @@ test("geminidock worktree artifacts are preserved and block unsafe cleanup", req
     /cloudcli-worker\//,
   );
   assert.equal(h.service.get(worker.id).runs.length, 1);
+});
+
+test("geminidock limit 2 runs two across instances/projects, refills released slots, and honors lowered high slots", requiresMacLockf, async (t) => {
+  const lockRoot = temporaryRoot("worker-geminidock-conc2-");
+  t.after(() => fs.rmSync(lockRoot, { recursive: true, force: true }));
+  const lockDir = path.join(lockRoot, "locks");
+  const eventLog = path.join(lockRoot, "events.log");
+  const a = createHarness(
+    t,
+    "worker-geminidock-conc2-a-",
+    {
+      TEST_GEMINIDOCK_SCENARIO: "hang",
+      TEST_GEMINIDOCK_EVENT_LOG: eventLog,
+      TEST_GEMINIDOCK_CAPTURE_DIR: path.join(lockRoot, "caps"),
+    },
+    { geminidockLockDirectory: lockDir },
+  );
+  const b = createHarness(
+    t,
+    "worker-geminidock-conc2-b-",
+    {
+      TEST_GEMINIDOCK_SCENARIO: "hang",
+      TEST_GEMINIDOCK_EVENT_LOG: eventLog,
+      TEST_GEMINIDOCK_CAPTURE_DIR: path.join(lockRoot, "caps"),
+    },
+    { geminidockLockDirectory: lockDir },
+  );
+  addGeminidock(a.service, { concurrency: 2 }, true);
+  addGeminidock(b.service, { concurrency: 2 }, true);
+  assert.notEqual(a.project, b.project);
+  assert.notEqual(a.data, b.data);
+
+  const first = await a.service.start(
+    "owner-1",
+    startInput({ type: "geminidock", requestId: "conc2-a1" }),
+  );
+  await waitStatus(a.service, first.worker.id, ["running"]);
+  assert.equal(probeSlotLock(lockDir, 0).status, 75);
+  assert.equal(probeSlotLock(lockDir, 1).status, 0);
+
+  const second = await b.service.start(
+    "owner-1",
+    startInput({ type: "geminidock", requestId: "conc2-b1" }),
+  );
+  await waitStatus(b.service, second.worker.id, ["running"]);
+  assert.equal(probeSlotLock(lockDir, 0).status, 75);
+  assert.equal(probeSlotLock(lockDir, 1).status, 75);
+
+  const third = await b.service.start(
+    "owner-1",
+    startInput({ type: "geminidock", requestId: "conc2-b2" }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.equal(b.service.get(third.worker.id).worker.latestRun?.status, "queued");
+  assert.equal(readEvents(eventLog).filter((e) => e.event === "start").length, 2);
+
+  await a.service.cancel({ workerIds: [first.worker.id] }, "ui", "owner-1");
+  await waitStatus(a.service, first.worker.id, ["cancelled"]);
+  await waitStatus(b.service, third.worker.id, ["running"]);
+  assert.equal(probeSlotLock(lockDir, 0).status, 75);
+  assert.equal(probeSlotLock(lockDir, 1).status, 75);
+  const captures = await waitFor(
+    () => readCaptures(path.join(lockRoot, "caps")),
+    (items) => items.length >= 3,
+    5000,
+  );
+  assert.equal(captures.length, 3);
+  assert.ok(captures.every((capture) => capture.lockFdOpen));
+
+  await b.service.cancel({ workerIds: [third.worker.id] }, "ui", "owner-1");
+  await waitStatus(b.service, third.worker.id, ["cancelled"]);
+  await waitFor(() => probeSlotLock(lockDir, 0).status, (code) => code === 0, 5000);
+  assert.equal(probeSlotLock(lockDir, 1).status, 75);
+
+  // Only high slot 1 remains occupied; lowering to 1 must still queue a new run even with slot 0 free.
+  addGeminidock(a.service, { concurrency: 1 }, true);
+  addGeminidock(b.service, { concurrency: 1 }, true);
+  const lowered = await a.service.start(
+    "owner-1",
+    startInput({ type: "geminidock", requestId: "conc2-lowered" }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.equal(a.service.get(lowered.worker.id).worker.latestRun?.status, "queued");
+  assert.equal(probeSlotLock(lockDir, 0).status, 0);
+
+  addGeminidock(a.service, { concurrency: 2 }, true);
+  await waitStatus(a.service, lowered.worker.id, ["running"]);
+  assert.equal(probeSlotLock(lockDir, 0).status, 75);
+  assert.equal(probeSlotLock(lockDir, 1).status, 75);
+
+  await b.service.cancel({ workerIds: [second.worker.id] }, "ui", "owner-1");
+  await a.service.cancel({ workerIds: [lowered.worker.id] }, "ui", "owner-1");
+  await Promise.all([
+    waitStatus(b.service, second.worker.id, ["cancelled"]),
+    waitStatus(a.service, lowered.worker.id, ["cancelled"]),
+  ]);
+  await waitFor(() => probeLock(lockDir).status, (code) => code === 0, 5000);
+  assert.equal(probeSlotLock(lockDir, 1).status, 0);
+});
+
+test("geminidock limit 2 automatic role routing reserves slots and falls back when full", requiresMacLockf, async (t) => {
+  const h = createHarness(t, "worker-geminidock-auto2-", {
+    TEST_GEMINIDOCK_DELAY_MS: "1500",
+  });
+  h.service.updateSettings({
+    configs: [
+      geminidockConfig({
+        id: "dock-auto2",
+        name: "Dock auto 2",
+        roles: ["testing"],
+        concurrency: 2,
+      }),
+      piConfig({ id: "pi-match2", name: "Pi match 2", roles: ["testing"] }),
+    ],
+    defaultConfigId: "pi-match2",
+  });
+
+  const one = await h.service.start(
+    "owner-1",
+    startInput({
+      type: undefined,
+      taskRole: "testing",
+      requestId: "auto2-1",
+    }),
+  );
+  assert.equal(one.worker.type, "geminidock");
+  await waitStatus(h.service, one.worker.id, ["running"]);
+  assert.equal(probeSlotLock(h.lockDir, 0).status, 75);
+
+  const two = await h.service.start(
+    "owner-1",
+    startInput({
+      type: undefined,
+      taskRole: "testing",
+      requestId: "auto2-2",
+    }),
+  );
+  assert.equal(two.worker.type, "geminidock");
+  await waitStatus(h.service, two.worker.id, ["running"]);
+  assert.equal(probeSlotLock(h.lockDir, 1).status, 75);
+
+  const three = await h.service.start(
+    "owner-1",
+    startInput({
+      type: undefined,
+      taskRole: "testing",
+      requestId: "auto2-3",
+    }),
+  );
+  assert.equal(three.worker.type, "pi");
+  assert.equal(three.worker.configId, "pi-match2");
+  await Promise.all([
+    waitStatus(h.service, one.worker.id, ["completed"]),
+    waitStatus(h.service, two.worker.id, ["completed"]),
+    waitStatus(h.service, three.worker.id, ["completed"]),
+  ]);
+  assert.equal(probeLock(h.lockDir).status, 0);
+  assert.equal(probeSlotLock(h.lockDir, 1).status, 0);
+});
+
+test("geminidock concurrent starts never exceed limit 1 across shared lock slots", requiresMacLockf, async (t) => {
+  const lockRoot = temporaryRoot("worker-geminidock-race-");
+  t.after(() => fs.rmSync(lockRoot, { recursive: true, force: true }));
+  const lockDir = path.join(lockRoot, "locks");
+  const a = createHarness(
+    t,
+    "worker-geminidock-race-a-",
+    { TEST_GEMINIDOCK_SCENARIO: "hang" },
+    { geminidockLockDirectory: lockDir },
+  );
+  const b = createHarness(
+    t,
+    "worker-geminidock-race-b-",
+    { TEST_GEMINIDOCK_SCENARIO: "hang" },
+    { geminidockLockDirectory: lockDir },
+  );
+  addGeminidock(a.service, { concurrency: 1 }, true);
+  addGeminidock(b.service, { concurrency: 1 }, true);
+
+  const fromA = [
+    a.service.start("owner-1", startInput({ type: "geminidock", requestId: "race-a1" })),
+    a.service.start("owner-1", startInput({ type: "geminidock", requestId: "race-a2" })),
+  ];
+  const fromB = [
+    b.service.start("owner-1", startInput({ type: "geminidock", requestId: "race-b1" })),
+    b.service.start("owner-1", startInput({ type: "geminidock", requestId: "race-b2" })),
+  ];
+  const [startedA, startedB] = await Promise.all([
+    Promise.all(fromA),
+    Promise.all(fromB),
+  ]);
+  await waitFor(() => probeLock(lockDir).status, (code) => code === 75, 5000);
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const statuses = [
+    ...startedA.map((item) => a.service.get(item.worker.id).worker.latestRun?.status),
+    ...startedB.map((item) => b.service.get(item.worker.id).worker.latestRun?.status),
+  ];
+  assert.equal(
+    statuses.filter((status) => status === "starting" || status === "running").length,
+    1,
+    `expected exactly 1 active run under limit 1, got ${statuses.join(",")}`,
+  );
+  assert.equal(probeSlotLock(lockDir, 1).status, 0);
+  await Promise.all(startedA.map((item) => a.service.cancel({ workerIds: [item.worker.id] }, "ui", "owner-1")));
+  await Promise.all(startedB.map((item) => b.service.cancel({ workerIds: [item.worker.id] }, "ui", "owner-1")));
+  await waitFor(() => probeLock(lockDir).status, (code) => code === 0, 5000);
+});
+
+function insertUnknownRun(h: Harness, seedWorkerId: string, seedRunId: string, idSuffix: string) {
+  const worker = h.service.get(seedWorkerId).worker;
+  const baseRun = h.service.store.run(seedRunId)!;
+  h.service.store.createWorker(
+    { ...worker, id: `unk-worker-${idSuffix}`, configId: `geminidock-sim-${idSuffix}`, latestRun: null },
+    {
+      ...baseRun,
+      id: `unk-run-${idSuffix}`,
+      workerId: `unk-worker-${idSuffix}`,
+      status: "unknown",
+      finishedAt: null,
+      exitCode: null,
+    },
+    `req-unk-${idSuffix}`,
+    `req-unk-${idSuffix}`,
+    "start",
+    "fp",
+  );
+}
+
+test("geminidock counts local unknown runs without fds toward global limit", requiresMacLockf, async (t) => {
+  const h = createHarness(t, "worker-geminidock-unknown-occupy-");
+  addGeminidock(h.service, { concurrency: 2 });
+  const dockId = h.service.settings().configs.find((c) => c.type === "geminidock")!.id;
+  const seed = await h.service.start(
+    "owner-1",
+    startInput({ configId: dockId, type: "geminidock", requestId: "unk-seed" }),
+  );
+  await waitStatus(h.service, seed.worker.id, ["completed"]);
+  insertUnknownRun(h, seed.worker.id, seed.run.id, "a");
+  insertUnknownRun(h, seed.worker.id, seed.run.id, "b");
+
+  const queued = await h.service.start(
+    "owner-1",
+    startInput({ configId: dockId, type: "geminidock", requestId: "unk-blocked" }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.equal(h.service.get(queued.worker.id).worker.latestRun?.status, "queued");
+
+  const row = h.service.store.run("unk-run-a")!;
+  h.service.store.saveRun({ ...row, status: "completed", finishedAt: new Date().toISOString() });
+  await waitStatus(h.service, queued.worker.id, ["running"]);
+  await h.service.cancel({ workerIds: [queued.worker.id] }, "ui", "owner-1");
+  await waitStatus(h.service, queued.worker.id, ["cancelled"]);
 });
