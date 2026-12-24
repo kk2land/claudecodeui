@@ -1455,6 +1455,24 @@ export class TaskLedger {
     });
   }
 
+  /** Records the actual auto-promoted workspace/base on the bound attempt before launch. */
+  recordAttemptWorkspace(
+    scope: WorkerTaskScope,
+    input: {
+      taskId: string;
+      version: number;
+      runId: string;
+      workspace: WorkerWorkspace;
+    },
+  ): void {
+    const attempt = this.attempt(scope, input.taskId, input.version);
+    if (!attempt || attempt.runId !== input.runId) return;
+    attempt.workspace = input.workspace;
+    if (input.workspace.baseCommit) attempt.baseCommit = input.workspace.baseCommit;
+    attempt.updatedAt = this.timestamp();
+    this.saveAttempt(scope, attempt);
+  }
+
   /**
    * Records a terminal run result without accepting it. A late packet for a version that an
    * upstream rework already superseded still records the attempt's verbatim result, but never

@@ -861,6 +861,42 @@ export class TaskDispatcher {
   }
 
   /**
+   * Task-graph auto-promotion is limited to independent, non-verification tasks with no downstream
+   * consumers in the shared parent/project scope: promoting either end of a handoff to a HEAD
+   * worktree would discard verified artifacts. Direct start runs have no binding and stay eligible.
+   */
+  allowsAutoWorktree(worker: WorkerRecord, runId: string): boolean {
+    const scope = scopeOfWorker(worker);
+    const binding = this.bindingForRun(worker, runId);
+    if (!binding) return true;
+    const task = binding.task;
+    const detail = this.ledger.panelResult(scope, task.taskId);
+    return (
+      task.dependsOn.length === 0 &&
+      detail?.downstream.length === 0 &&
+      !task.verificationKey &&
+      !task.followUp
+    );
+  }
+
+  /** Keeps a task attempt's persisted workspace/base consistent with an auto promotion. */
+  recordAttemptWorkspace(
+    worker: WorkerRecord,
+    runId: string,
+    workspace: WorkerWorkspace,
+  ): void {
+    const scope = scopeOfWorker(worker);
+    const binding = this.ledger.attemptForRun(scope, runId);
+    if (!binding) return;
+    this.ledger.recordAttemptWorkspace(scope, {
+      taskId: binding.task.taskId,
+      version: binding.attempt.version,
+      runId,
+      workspace,
+    });
+  }
+
+  /**
    * Right before a real spawn, re-verify (1) that the task version/run association is still
    * current, (2) that the trusted input version still matches the actual checkout, and (3) that
    * dependency artifacts are readable from the actual workspace. A lost association or input

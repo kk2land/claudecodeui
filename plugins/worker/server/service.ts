@@ -320,6 +320,14 @@ type RunHandle = {
   stopTimer?: NodeJS.Timeout;
 };
 
+type HeldWriteScope = {
+  runId: string;
+  parentSessionId: string;
+  targetProjectId: string;
+  targetProjectRoot: string;
+  paths: string[];
+};
+
 export type WorkerServiceOptions = {
   dataDirectory: string;
   environment?: NodeJS.ProcessEnv;
@@ -395,6 +403,7 @@ export class WorkerService {
     "claude-gpt": "unknown",
   };
   private dispatching = false;
+  private dispatchRerun = false;
   private readonly geminidockEnabled: boolean;
   private readonly geminidockExecutable: string | null;
   /** Explicit reason kept when GeminiDock was requested but its executable is invalid. */
@@ -2270,13 +2279,22 @@ export class WorkerService {
   //------------------ DISPATCH AND GUARDIAN ----------------
 
   private async dispatch(): Promise<void> {
-    if (this.dispatching || this.closing || this.recovering) return;
+    if (this.closing || this.recovering) return;
+    if (this.dispatching) {
+      this.dispatchRerun = true;
+      return;
+    }
     this.dispatching = true;
     try {
       const skipped = new Set<string>();
       for (;;) {
         const queued = this.store.queuedRuns().filter((run) => !skipped.has(run.id));
-        if (!queued.length) return;
+        if (!queued.length) {
+          if (!this.dispatchRerun || this.closing || this.recovering) return;
+          this.dispatchRerun = false;
+          skipped.clear();
+          continue;
+        }
         const settings = this.store.settings();
         const configs = new Map(
           settings.configs.map((config) => [config.id, config]),
@@ -2292,9 +2310,10 @@ export class WorkerService {
           counts.set(key, (counts.get(key) ?? 0) + 1);
         }
         let selected: WorkerRun | null = null;
+        let heldConflicts: HeldWriteScope[] = [];
         // Actual write scopes of everything already occupying admission. Unknown and unconfirmed
         // stops keep occupying, while read-only runs and disjoint worktrees never conflict.
-        const heldScopes: { runId: string; paths: string[] }[] = [];
+        const heldScopes: HeldWriteScope[] = [];
         for (const active of occupied) {
           const activeWorker = this.store.worker(active.workerId);
           if (!activeWorker) continue;
@@ -2303,25 +2322,34 @@ export class WorkerService {
           if (activeWorker.type === "dsh") continue;
           heldScopes.push({
             runId: active.id,
+            parentSessionId: activeWorker.parentSessionId,
+            targetProjectId:
+              activeWorker.workspace.projectId ?? activeWorker.projectId,
+            targetProjectRoot: this.workspaceRoot(activeWorker),
             paths: this.tasks.writeScope(activeWorker),
           });
         }
         for (const run of queued) {
-          // Worktree admission is still resolving; never spawn from a placeholder cwd.
-          if (this.pendingAdmissions.has(run.id)) continue;
-          const worker = this.store.worker(run.workerId);
-          if (!worker) {
+          const currentRun = this.store.run(run.id);
+          if (!currentRun || currentRun.status !== "queued") {
             skipped.add(run.id);
+            continue;
+          }
+          // Worktree admission is still resolving; never spawn from a placeholder cwd.
+          if (this.pendingAdmissions.has(currentRun.id)) continue;
+          const worker = this.store.worker(currentRun.workerId);
+          if (!worker) {
+            skipped.add(currentRun.id);
             continue;
           }
           if (worker.type === "dsh") {
             // Retired DSH rows stay untouched and never occupy admission.
-            skipped.add(run.id);
+            skipped.add(currentRun.id);
             continue;
           }
           if (worker.type === "geminidock" && !this.geminidockEnabled) {
             // Capability off forbids dispatch but keeps the queued row and history intact.
-            skipped.add(run.id);
+            skipped.add(currentRun.id);
             continue;
           }
           if (worker.type === "codex-magpie") {
@@ -2329,7 +2357,7 @@ export class WorkerService {
             // busy, leave runs admitted under another profile queued so a matching run or another
             // engine can start; the late lease release wakes this loop again.
             const profile: CodexMagpieProfile = {
-              home: run.home,
+              home: currentRun.home,
               extraArgs: settings.codexMagpieExtraArgs ?? "",
             };
             const active = this.codexMagpieProfile;
@@ -2338,7 +2366,7 @@ export class WorkerService {
               !this.sameCodexMagpieProfile(active, profile) &&
               this.codexMagpieProcess?.hasTasks
             ) {
-              skipped.add(run.id);
+              skipped.add(currentRun.id);
               continue;
             }
           }
@@ -2346,36 +2374,63 @@ export class WorkerService {
           // other engine keep their own queues. Re-planning here lets a queued automatic run be
           // taken by this config's other pool instead of waiting for the closed one.
           if (worker.type === "agy") {
-            const decision = planAgyDispatch(this.agyContext(), run);
+            const decision = planAgyDispatch(this.agyContext(), currentRun);
             if (decision.blockedUntil !== null) {
-              skipped.add(run.id);
+              skipped.add(currentRun.id);
               continue;
             }
-            run.model = decision.model;
+            currentRun.model = decision.model;
           }
           const registered = this.owners.get(worker.ownerId);
           if (!registered || registered.owner.paused) {
-            skipped.add(run.id);
+            skipped.add(currentRun.id);
             continue;
           }
           const key = [worker.parentSessionId, worker.projectId, worker.configId].join("\u0000");
           const limit = configs.get(worker.configId)?.concurrency ?? 1;
           if ((counts.get(key) ?? 0) >= limit) continue;
-          // Cross-session mutual exclusion inside one project: a run may not start while another
-          // conflicted run (legacy or task) still holds an overlapping write path. Admission is
-          // FIFO inside the project, so an earlier admitted run whose workspace is still resolving
-          // reserves its declared paths and a later overlapping run cannot overtake it. Other
-          // projects, disjoint paths, and read-only runs stay parallel; waiting costs no slot.
+          // A cross-session writer in a Git project root may leave the shared checkout before
+          // launch. Every earlier gate above (profile, quota, owner, concurrency) still runs first.
+          // An actual eligible conflict selects for deferred promotion before queued FIFO
+          // reservations, because its future worktree paths will not overlap those reservations.
+          const queuedRunId = currentRun.id;
           const writeScope = this.tasks.writeScope(worker);
-          if (
+          heldConflicts = writeScope.length
+            ? heldScopes.filter(
+                (held) =>
+                  held.runId !== queuedRunId &&
+                  TaskDispatcher.overlaps(writeScope, held.paths),
+              )
+            : [];
+          if (heldConflicts.length) {
+            if (
+              !this.autoWorktreeEligible(
+                worker,
+                currentRun,
+                writeScope,
+                heldConflicts,
+              )
+            )
+              continue;
+          } else if (
             writeScope.length &&
-            this.writeScopeBlocked(run, writeScope, queued, skipped, heldScopes)
+            this.queuedWriteReservation(
+              currentRun.id,
+              writeScope,
+              queued,
+              skipped,
+            )
           )
             continue;
-          selected = run;
+          selected = currentRun;
           break;
         }
-        if (!selected) return;
+        if (!selected) {
+          if (!this.dispatchRerun || this.closing || this.recovering) return;
+          this.dispatchRerun = false;
+          skipped.clear();
+          continue;
+        }
         const worker = this.store.worker(selected.workerId);
         const owner = worker ? this.owners.get(worker.ownerId)?.owner : null;
         if (!worker || !owner) {
@@ -2425,6 +2480,19 @@ export class WorkerService {
             code: preflight.code,
             message: preflight.message,
           });
+          continue;
+        }
+        if (heldConflicts.length > 0) {
+          try {
+            await this.autoWorktree(worker, selected);
+          } catch (error) {
+            this.finishAdmissionFailure(selected, error);
+          }
+          if (this.closing || this.recovering) return;
+          // Re-enter selection from the persisted worktree so AGY quota/model decisions and all
+          // launch checks are recomputed instead of carrying a stale pre-promotion snapshot.
+          this.dispatchRerun = false;
+          skipped.clear();
           continue;
         }
         // Queued Pi runs created by an older plugin also launch through the CLI.
@@ -2479,31 +2547,148 @@ export class WorkerService {
           this.releaseGeminidockLock(runId);
       }
       this.dispatching = false;
+      this.dispatchRerun = false;
     }
   }
 
-  /** True when an occupying run or an earlier admission already holds overlapping absolute paths. */
-  private writeScopeBlocked(
+  /**
+   * Whether a queued existing-root writer can safely move to a plugin worktree. The source must
+   * be the main checkout at the logical target root, every declared path must stay inside it, and
+   * every actual conflicting holder must be another session in that same logical project. Mixed
+   * conflicts deliberately stay on the ordinary lock path.
+   */
+  private autoWorktreeEligible(
+    worker: WorkerRecord,
     run: WorkerRun,
+    writeScope: string[],
+    heldConflicts: HeldWriteScope[],
+  ): boolean {
+    if (
+      !writeScope.length ||
+      !heldConflicts.length ||
+      worker.workspace.mode !== "existing" ||
+      run.nativeSessionId
+    )
+      return false;
+    const targetRoot = realPath(this.workspaceRoot(worker));
+    const targetProjectId = worker.workspace.projectId ?? worker.projectId;
+    if (
+      heldConflicts.some(
+        (held) =>
+          held.parentSessionId === worker.parentSessionId ||
+          held.targetProjectId !== targetProjectId ||
+          realPath(held.targetProjectRoot) !== targetRoot,
+      )
+    )
+      return false;
+    const declared = worker.writePaths
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    if (!declared.length || declared.some((entry) => path.isAbsolute(entry)))
+      return false;
+    if (realPath(worker.cwd) !== targetRoot) return false;
+    if (this.tasks.workspaceRequest(worker, run.id)) return false;
+    if (!this.tasks.allowsAutoWorktree(worker, run.id)) return false;
+    if (writeScope.some((entry) => !pathWithin(targetRoot, entry))) return false;
+    return mainGitRoot(targetRoot) === targetRoot && gitHead(targetRoot) !== null;
+  }
+
+  /**
+   * Creates the plugin worktree for one eligible queued writer. If the run stopped being queued
+   * while creation was in flight, remove the unstarted worktree; if removal fails, persist it so
+   * normal worker cleanup can manage it.
+   */
+  private async autoWorktree(
+    worker: WorkerRecord,
+    run: WorkerRun,
+  ): Promise<void> {
+    const projectPath = this.workspaceRoot(worker);
+    const targetRoot = realPath(projectPath);
+    const projectId = worker.workspace.projectId;
+    const persist = (workspace: WorkerWorkspace): void =>
+      this.persistAutoWorktreeWorkspace(
+        worker,
+        run,
+        workspace,
+        projectPath,
+        projectId,
+      );
+    this.pendingAdmissions.add(run.id);
+    try {
+      const head = gitHead(targetRoot);
+      if (!head)
+        throw new WorkerFailure("NOT_A_REPOSITORY", "无法解析自动 worktree 基线提交");
+      const workspace = await this.workspace.resolve(worker.id, projectPath, {
+        mode: "worktree",
+        baseRef: head,
+        allowDirtySource: true,
+        setup: false,
+      });
+      const currentRun = this.store.run(run.id);
+      if (!currentRun || currentRun.status !== "queued") {
+        try {
+          await this.workspace.cleanup({ ...worker, workspace });
+        } catch {
+          persist(workspace);
+        }
+        return;
+      }
+      const scope = this.tasks.writeScope({
+        ...worker,
+        cwd: workspace.path,
+        workspace,
+      });
+      if (scope.some((entry) => !pathWithin(workspace.path, entry))) {
+        try {
+          await this.workspace.cleanup({ ...worker, workspace });
+        } catch {
+          persist(workspace);
+        }
+        throw new WorkerFailure(
+          "WORKTREE_WRITE_ESCAPE",
+          "自动 worktree 的写入路径越出工作区",
+        );
+      }
+      persist(workspace);
+    } finally {
+      this.pendingAdmissions.delete(run.id);
+    }
+  }
+
+  private persistAutoWorktreeWorkspace(
+    worker: WorkerRecord,
+    run: WorkerRun,
+    workspace: WorkerWorkspace,
+    targetProjectPath: string,
+    projectId: string | undefined,
+  ): void {
+    if (!this.store.worker(worker.id)) return;
+    workspace.projectPath = targetProjectPath;
+    if (projectId !== undefined) workspace.projectId = projectId;
+    this.store.replaceWorkspace(worker.id, workspace);
+    const saved = this.store.worker(worker.id);
+    if (saved) this.tasks.recordAttemptWorkspace(saved, run.id, saved.workspace);
+  }
+
+  /** Earlier queued existing-root paths retain FIFO order without triggering worktree promotion. */
+  private queuedWriteReservation(
+    runId: string,
     writeScope: string[],
     queued: WorkerRun[],
     skipped: Set<string>,
-    heldScopes: { runId: string; paths: string[] }[],
   ): boolean {
-    // Scopes are already canonical absolute paths, so equality, nesting, and symlinks compare
-    // correctly even when two owners name the same checkout through different roots.
-    const conflict = (other: { paths: string[] }): boolean =>
-      TaskDispatcher.overlaps(writeScope, other.paths);
-    if (heldScopes.some((held) => held.runId !== run.id && conflict(held))) return true;
     for (const earlier of queued) {
-      if (earlier.id === run.id) break;
+      if (earlier.id === runId) break;
       if (skipped.has(earlier.id)) continue;
-      const earlierWorker = this.store.worker(earlier.workerId);
+      const current = this.store.run(earlier.id);
+      if (!current || current.status !== "queued") continue;
+      const earlierWorker = this.store.worker(current.workerId);
       if (!earlierWorker) continue;
       if (
-        conflict({
-          paths: this.tasks.writeScope(earlierWorker),
-        })
+        TaskDispatcher.overlaps(
+          writeScope,
+          this.tasks.writeScope(earlierWorker),
+        )
       )
         return true;
     }
@@ -2616,6 +2801,19 @@ export class WorkerService {
     const assignedPort = worker.workspace.port;
     if (typeof assignedPort === "number")
       prompt += `\n\n本机可用端口：${assignedPort}。执行需要时请自行设置环境变量 PORT=${assignedPort}。`;
+    if (worker.workspace.mode === "worktree" && worker.workspace.createdByPlugin) {
+      const source = worker.workspace.sourcePath
+        ? `；源仓库：${worker.workspace.sourcePath}`
+        : "";
+      const copied =
+        worker.workspace.setup === true
+          ? "源仓库中已暂存、未暂存和未跟踪的改动不会整体复制到这个 worktree；只有本机预设 copy 列出的文件会按初始化规则复制。"
+          : "源仓库中已暂存、未暂存和未跟踪的改动均未复制到这个 worktree。";
+      prompt +=
+        `\n\n独立工作区说明：实际 cwd=${worker.cwd}；基线提交=${
+          worker.workspace.baseCommit ?? "未记录"
+        }${source}。${copied}`;
+    }
     if (this.mailPort) {
       const binding = this.taskLedger.attemptForRun(taskScopeOf(worker), run.id);
       if (binding) {
@@ -6314,6 +6512,62 @@ function realPath(value: string): string {
     return fs.realpathSync(value);
   } catch {
     return path.resolve(value);
+  }
+}
+
+/** True when a canonical target stays at or below the canonical root. */
+function pathWithin(root: string, target: string): boolean {
+  const relative = path.relative(root, target);
+  return (
+    relative === "" ||
+    (relative !== ".." &&
+      !relative.startsWith(".." + path.sep) &&
+      !path.isAbsolute(relative))
+  );
+}
+
+/**
+ * Canonical root only when cwd is the top-level checkout of a primary repository, not a plain
+ * directory, subdirectory, or an external linked worktree whose Git dirs differ.
+ */
+function mainGitRoot(cwd: string): string | null {
+  const git = (args: string[]): string =>
+    execFileSync("git", ["-C", cwd, ...args], {
+      encoding: "utf8",
+      timeout: 5_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  try {
+    const top = git(["rev-parse", "--show-toplevel"]);
+    if (!top) return null;
+    const root = realPath(path.resolve(cwd, top));
+    if (root !== realPath(cwd)) return null;
+    const gitDir = git(["rev-parse", "--git-dir"]);
+    const commonDir = git(["rev-parse", "--git-common-dir"]);
+    if (
+      !gitDir ||
+      !commonDir ||
+      realPath(path.resolve(cwd, gitDir)) !==
+        realPath(path.resolve(cwd, commonDir))
+    )
+      return null;
+    return root;
+  } catch {
+    return null;
+  }
+}
+
+function gitHead(cwd: string): string | null {
+  try {
+    return (
+      execFileSync("git", ["-C", cwd, "rev-parse", "--verify", "HEAD^{commit}"], {
+        encoding: "utf8",
+        timeout: 5_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim() || null
+    );
+  } catch {
+    return null;
   }
 }
 
