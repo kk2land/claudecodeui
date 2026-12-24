@@ -1025,6 +1025,9 @@ test("geminidock automatic admission keeps its lock through AGY quota refresh wh
     await workspaceGate;
     return originalResolve(...args);
   };
+  const lockPath = path.join(lockDir, "cloudcli-geminidock-worker.lock");
+  fs.mkdirSync(lockDir, { recursive: true });
+  fs.writeFileSync(lockPath, "previous-run");
   const starting = first.service.start(
     "owner-1",
     startInput({
@@ -1035,6 +1038,7 @@ test("geminidock automatic admission keeps its lock through AGY quota refresh wh
   );
   try {
     assert.equal(probeLock(lockDir).status, 75);
+    assert.equal(fs.readFileSync(lockPath, "utf8"), "");
     await first.service.refreshAgyQuota();
     const competing = await second.service.start(
       "owner-1",
@@ -1411,6 +1415,19 @@ test("geminidock task graph @geminidock group selects only the GeminiDock task",
       },
     ],
   );
+});
+
+test("geminidock refuses a symlink slot without overwriting its target", requiresMacLockf, async (t) => {
+  const h = createHarness(t, "worker-geminidock-link-");
+  addGeminidock(h.service);
+  fs.mkdirSync(h.lockDir, { recursive: true });
+  const target = path.join(h.root, "target");
+  fs.writeFileSync(target, "unchanged");
+  fs.symlinkSync(target, path.join(h.lockDir, "cloudcli-geminidock-worker.lock"));
+  const started = await h.service.start("owner-1", startInput({ type: "geminidock" }));
+  const failed = await waitStatus(h.service, started.worker.id, ["failed"]);
+  assert.equal(failed.latestRun?.error?.code, "GEMINIDOCK_LOCK_FAILED");
+  assert.equal(fs.readFileSync(target, "utf8"), "unchanged");
 });
 
 test("geminidock treats only lockf exit 75 as busy and reports other lockf failures", requiresMacLockf, async (t) => {
@@ -2132,6 +2149,63 @@ function insertUnknownRun(h: Harness, seedWorkerId: string, seedRunId: string, i
     "fp",
   );
 }
+
+test("geminidock counts a surviving guardian and its restart unknown once at limit 2", requiresMacLockf, async (t) => {
+  const h = createHarness(t, "worker-geminidock-restart-", {
+    TEST_GEMINIDOCK_SCENARIO: "hang",
+  });
+  addGeminidock(h.service, { concurrency: 2 });
+  const first = await h.service.start("owner-1", startInput({ type: "geminidock" }));
+  await waitStatus(h.service, first.worker.id, ["running"]);
+
+  // Recover the same database with fresh in-memory state, leaving the original guardian alive.
+  const restarted = buildService(h.data, h.env, { geminidockLockDirectory: h.lockDir });
+  try {
+    restarted.recoverFromDisk();
+    assert.equal(restarted.store.run(first.run.id)?.status, "unknown");
+    assert.equal(probeLock(h.lockDir).status, 75);
+    // A different parent keeps the third run below its per-parent limit.
+    restarted.registerOwner(
+      { ...owner(h.project), id: "owner-2", parentSessionId: "parent-2" },
+      "token-2",
+    );
+    const second = await restarted.start("owner-2", startInput({ type: "geminidock" }));
+    await waitStatus(restarted, second.worker.id, ["running"], 5000);
+    assert.equal(probeSlotLock(h.lockDir, 1).status, 75);
+    const third = await restarted.start("owner-2", startInput({ type: "geminidock" }));
+    assert.equal(third.run.status, "queued");
+    assert.equal(restarted.store.run(first.run.id)?.status, "unknown");
+    assert.equal(probeLock(h.lockDir).status, 75);
+    await restarted.cancel({ workerIds: [second.worker.id] }, "ui", "owner-2");
+    await waitStatus(restarted, third.worker.id, ["running"]);
+  } finally {
+    await h.service.cancel({ workerIds: [first.worker.id] }, "ui", "owner-1");
+    await restarted.close();
+  }
+});
+
+test("geminidock counts an unknown separately when another instance reuses its slot", requiresMacLockf, async (t) => {
+  const h = createHarness(t, "worker-geminidock-reuse-");
+  addGeminidock(h.service, { concurrency: 2 });
+  const seed = await h.service.start("owner-1", startInput({ type: "geminidock" }));
+  await waitStatus(h.service, seed.worker.id, ["completed"]);
+  insertUnknownRun(h, seed.worker.id, seed.run.id, "reuse");
+  const lockPath = path.join(h.lockDir, "cloudcli-geminidock-worker.lock");
+  fs.writeFileSync(lockPath, "unk-run-reuse");
+
+  const other = createHarness(t, "worker-geminidock-other-", {
+    TEST_GEMINIDOCK_SCENARIO: "hang",
+  }, { geminidockLockDirectory: h.lockDir });
+  addGeminidock(other.service, { concurrency: 2 });
+  const held = await other.service.start("owner-1", startInput({ type: "geminidock" }));
+  await waitStatus(other.service, held.worker.id, ["running"]);
+  assert.equal(probeLock(h.lockDir).status, 75);
+  assert.equal(fs.readFileSync(lockPath, "utf8"), held.run.id);
+  const waiting = await h.service.start("owner-1", startInput({ type: "geminidock" }));
+  assert.equal(waiting.run.status, "queued");
+  h.service.recover({ workerId: "unk-worker-reuse", confirmedStopped: true, notes: "stopped" });
+  await waitStatus(h.service, waiting.worker.id, ["completed"]);
+});
 
 test("geminidock counts local unknown runs without fds toward global limit", requiresMacLockf, async (t) => {
   const h = createHarness(t, "worker-geminidock-unknown-occupy-");
