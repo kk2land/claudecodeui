@@ -45,5 +45,16 @@ export function LLMProviderLogo({
     );
   }
 
+  if (provider === 'geminidock') {
+    // Unmodified Gemini homepage icon from https://www.gstatic.com/lamda/images/gemini_sparkle_aurora_33f86dc0c0257da337c63.svg
+    return (
+      <img
+        src={`${import.meta.env?.BASE_URL ?? '/'}icons/gemini.svg`}
+        alt="GeminiDock"
+        className={className}
+      />
+    );
+  }
+
   return <ClaudeLogo className={className} />;
 }

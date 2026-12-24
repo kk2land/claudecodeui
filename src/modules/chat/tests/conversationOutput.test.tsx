@@ -221,8 +221,9 @@ describe('ConversationOutput rendering', () => {
     expect(text).not.toMatch(/\d{1,2}:\d{2}:\d{2}/);
   });
 
-  test('renders Antigravity, Pi and Codex assistant headers and icons without falling back to Claude', () => {
+  test('renders GeminiDock, Antigravity, Pi and Codex assistant headers and icons without falling back to Claude', () => {
     const cases: Array<{ provider: string; expectedLabel: string; iconSrc?: string }> = [
+      { provider: 'geminidock', expectedLabel: 'GeminiDock', iconSrc: '/icons/gemini.svg' },
       { provider: 'agy', expectedLabel: 'Antigravity', iconSrc: '/icons/antigravity.svg' },
       { provider: 'pi', expectedLabel: 'Pi' },
       { provider: 'codex', expectedLabel: 'Codex' },
@@ -250,18 +251,15 @@ describe('ConversationOutput rendering', () => {
             toolInput: { Path: 'src/b.ts' },
             toolOutput: 'ok',
           },
+          { id: `${provider}-u-2`, role: 'user', text: '改动完成了吗？' },
           { id: `${provider}-a-1`, role: 'assistant', text: '已完成改动。' },
         ],
         provider,
         createScroller(),
       );
 
-      // Expand the first tool group as well, since its first child also renders the assistant header.
-      fireEvent.click(view.getByRole('button', { name: /edit_file/ }));
-
-      const text = view.container.textContent ?? '';
-      expect(text).toContain(expectedLabel);
-      expect(text).not.toContain('Claude');
+      // Check the standalone reply before the tool group can contribute its own header.
+      expect(view.container.textContent).toContain(expectedLabel);
       if (iconSrc) {
         const icon = view.container.querySelector<HTMLImageElement>(`img[alt="${expectedLabel}"]`);
         expect(icon).not.toBeNull();
@@ -269,6 +267,8 @@ describe('ConversationOutput rendering', () => {
       } else {
         expect(view.container.querySelector(`svg[aria-label="${expectedLabel}"]`)).not.toBeNull();
       }
+      fireEvent.click(view.getByRole('button', { name: /edit_file/ }));
+      expect(view.container.textContent).not.toContain('Claude');
       expect(view.container.querySelector('svg[aria-label="Claude"]')).toBeNull();
       view.unmount();
     }

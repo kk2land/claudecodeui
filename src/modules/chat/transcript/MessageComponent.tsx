@@ -148,8 +148,8 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
     (!isGrouped && (Boolean(formattedTime) || Boolean(message.model)));
   // Header name of the provider that produced this row. Providers without a
   // translated name fall back to their own English name, which keeps
-  // Worker-only providers such as Pi and Antigravity readable without claiming
-  // native support.
+  // Worker-only providers such as Pi, Antigravity and GeminiDock readable
+  // without claiming native support.
   const providerLabel = provider === 'cursor'
     ? t('messageTypes.cursor')
     : provider === 'codex'
@@ -160,7 +160,9 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
           ? t('messageTypes.pi', { defaultValue: 'Pi' })
           : provider === 'agy'
             ? t('messageTypes.agy', { defaultValue: 'Antigravity' })
-            : t('messageTypes.claude');
+            : provider === 'geminidock'
+              ? t('messageTypes.geminidock', { defaultValue: 'GeminiDock' })
+              : t('messageTypes.claude');
 
   if (shouldHideThinkingMessage) {
     return null;
