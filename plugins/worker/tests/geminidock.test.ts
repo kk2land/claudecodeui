@@ -701,6 +701,78 @@ test("geminidock kills a hanging CLI at the exact one second hard timeout", requ
   assert.equal(probeLock(h.lockDir).status, 0);
 });
 
+test("geminidock marks a silent hang running and sends a timed soft reminder before its hard timeout", requiresMacLockf, async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let now = Date.parse("2026-12-24T00:00:00.000Z");
+  const h = createHarness(
+    t,
+    "worker-geminidock-silent-reminder-",
+    { TEST_GEMINIDOCK_SCENARIO: "hang" },
+    { now: () => now },
+  );
+  const eventLog = path.join(h.root, "events.log");
+  h.env.TEST_GEMINIDOCK_EVENT_LOG = eventLog;
+  addGeminidock(h.service, { hardTimeoutSeconds: 1200 }, true);
+  const started = await h.service.start(
+    "owner-1",
+    startInput({
+      type: "geminidock",
+      timeoutSeconds: 1200,
+      requestId: "dock-silent-reminder",
+    }),
+  );
+  await waitFor(
+    () => readEvents(eventLog),
+    (events) => events.some((item) => item.event === "start"),
+    5000,
+  );
+  const runDir = runDirectory(h.data, started.worker.id, started.run.id);
+  const eventsPath = path.join(runDir, "events.log");
+  assert.equal(
+    fs.existsSync(eventsPath) ? fs.readFileSync(eventsPath, "utf8") : "",
+    "",
+    "the hanging CLI produces no output",
+  );
+  const running = await waitStatus(h.service, started.worker.id, ["running"], 5000);
+  const run = running.latestRun!;
+  assert.equal(run.status, "running");
+  assert.equal(run.finishedAt, null);
+  assert.equal(h.service.notifications().length, 0);
+
+  now += 599_000;
+  t.mock.timers.tick(1000);
+  assert.equal(
+    h.service.get(started.worker.id).worker.latestRun?.progress.softReminderSentAt,
+    null,
+    "no reminder before the soft budget is reached",
+  );
+  assert.equal(h.service.notifications().length, 0);
+
+  now += 2_000;
+  t.mock.timers.tick(1000);
+  const current = h.service.get(started.worker.id).worker.latestRun!;
+  assert.equal(current.status, "running", "a reminder never cancels the run");
+  assert.equal(
+    current.progress.softReminderSentAt,
+    new Date(now).toISOString(),
+  );
+  assert.equal(
+    current.progress.hardTimeoutAt,
+    new Date(Date.parse(run.startedAt!) + 1_200_000).toISOString(),
+  );
+  assert.ok(Date.parse(current.progress.hardTimeoutAt!) > now);
+  assert.equal(current.finishedAt, null);
+  const reminders = h.service.notifications();
+  assert.equal(reminders.length, 1);
+  const reminder = reminders[0]!;
+  assert.equal(reminder.runId, started.run.id);
+  assert.equal(reminder.workerId, started.worker.id);
+  assert.equal(reminder.status, "running");
+  assert.equal(reminder.delivery, "pending");
+  assert.equal(reminder.createdAt, new Date(now).toISOString());
+  assert.match(reminder.summary, /soft budget reached \(601s elapsed/);
+});
+
 test("geminidock rejects unsupported config fields and start selections", async (t) => {
   const h = createHarness(t, "worker-geminidock-config-");
   const base = h.service.settings();

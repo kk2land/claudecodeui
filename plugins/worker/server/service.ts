@@ -2731,9 +2731,23 @@ export class WorkerService {
       // Guardian diagnostics stay in the plugin stderr, never in the user-facing event log.
       process.stderr.write(chunk);
     });
-    child.on("message", (message: { type?: string; line?: string }) => {
+    child.on("message", (message: { type?: string; line?: string; pid?: unknown }) => {
       if (message?.type === "line" && typeof message.line === "string")
         this.onEventLine(handle, message.line);
+      if (
+        message?.type !== "started" ||
+        worker.type !== "geminidock" ||
+        typeof message.pid !== "number" ||
+        !Number.isSafeInteger(message.pid) ||
+        message.pid <= 0 ||
+        this.storeClosed
+      )
+        return;
+      const current = this.store.run(run.id);
+      if (!current || current.status !== "starting") return;
+      current.status = "running";
+      this.store.saveRun(current);
+      this.emitChanged(worker.id);
     });
     child.once("error", (error) => {
       if (this.storeClosed) return;
